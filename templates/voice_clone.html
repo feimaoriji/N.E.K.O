@@ -11,6 +11,9 @@
     <link rel="stylesheet" href="/static/css/voice_clone.css?v={{ static_asset_version|default('0', true) }}">
     <link rel="stylesheet" href="/static/css/window_controls.css?v={{ static_asset_version|default('0', true) }}">
     <link rel="stylesheet" href="/static/css/dark-mode.css">
+    <!-- 主题工坊（本体内置）：界面主题加载器。只读 /api/theme_studio/theme.json。 -->
+    {% if theme_loader_css_version is defined %}<link rel="stylesheet" href="/static/theme-studio/loader/neko-theme-studio.css?v={{ theme_loader_css_version }}">
+    <script src="/static/theme-studio/loader/neko-theme-studio.js?v={{ theme_loader_js_version }}" defer></script>{% endif %}
     <script src="/static/theme-manager.js"></script>
     <script src="/static/js/window_controls.js?v={{ static_asset_version|default('0', true) }}" defer></script>
     <link rel="stylesheet" href="/static/libs/driver.min.css?v={{ static_asset_version|default('0', true) }}">
@@ -58,7 +61,7 @@
                     </div>
                 </div>
                 <div id="provider-notice" class="alibaba-api-notice" style="display: none;">
-                    <span data-i18n="voice.alibabaApiRequired">此功能只支持特定语音模型，请在API密钥设置页中保存对应API Key（不要求启用辅助API）或配置本地语音服务器</span>
+                    <span data-i18n="voice.alibabaApiRequired">此功能只支持特定语音模型，请在API密钥设置页中保存对应API Key（不需要把通用模型供应商选成对应服务商）或配置本地语音服务器</span>
                 </div>
                 <div id="workshopVoiceSource" class="workshop-source-card" style="display: none;">
                     <div class="workshop-source-header">

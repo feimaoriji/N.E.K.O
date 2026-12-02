@@ -37,6 +37,7 @@ from ._shared import (
     _TEXT_SESSION_INPUT_TYPES,
     _IMAGE_INPUT_TYPES,
     _LIVE_VISION_STREAM_INPUT_TYPES,
+    _LIVE_VISION_RECENT_SECONDS,
     _is_live_share_frame,
     FRONTEND_START_SESSION_TIMEOUT_SECONDS,
     logger,
@@ -303,6 +304,20 @@ class StreamingMixin:
                     exc_info=True,
                 )
 
+    def _live_vision_recent(self) -> bool:
+        """Whether the session took in a live screen or camera frame moments ago.
+
+        True while a share is on (frames keep arriving) and for a short
+        while after the last one; false once the frontend reported the
+        share stopped. Memory uses it only as a note on what the user said
+        meanwhile: such a line may be about what was on the screen.
+        """
+        last = getattr(self, "_last_live_vision_frame_at", 0.0)
+        return (
+            last > getattr(self, "_live_share_stopped_at", 0.0)
+            and time.monotonic() - last <= _LIVE_VISION_RECENT_SECONDS
+        )
+
     def _should_drop_live_vision_stream(self, input_type: str | None) -> bool:
         """Deliberately checked at each stream boundary; callers may enter below stream_data."""
         return input_type in _LIVE_VISION_STREAM_INPUT_TYPES and self.is_goodbye_silent()
@@ -357,6 +372,7 @@ class StreamingMixin:
             if (
                 getattr(self, "_pending_input_flush_active", False)
                 or getattr(self, "_pending_input_flush_scheduled", None) is not None
+                or getattr(self, "_deferred_pending_input_flush_count", 0) > 0
             ):
                 # Replay owns ordering until its current batch finishes. Queue
                 # live input behind it instead of racing the same offline
@@ -1011,6 +1027,35 @@ class StreamingMixin:
                                 chat_input_source=_original_source,
                             )
 
+                        def _release_deferred_pending_flush(*, schedule_async: bool) -> None:
+                            nonlocal defer_pending_flush
+                            if not defer_pending_flush:
+                                return
+                            defer_pending_flush = False
+                            self._deferred_pending_input_flush_count = max(
+                                0,
+                                getattr(self, "_deferred_pending_input_flush_count", 1) - 1,
+                            )
+                            if (
+                                schedule_async
+                                and self._deferred_pending_input_flush_count == 0
+                                and self.is_active
+                                and isinstance(self.session, OmniOfflineClient)
+                                and self.pending_input_data
+                                and getattr(self, "_pending_input_flush_scheduled", None) is None
+                            ):
+                                scheduler = getattr(self, "_schedule_session_input_flush", None)
+                                if (
+                                    callable(scheduler)
+                                    and hasattr(self, "_bg_tasks")
+                                    and hasattr(self, "_connection_records")
+                                ):
+                                    reservation = object()
+                                    self._pending_input_flush_scheduled = reservation
+                                    scheduler(reservation)
+                                else:
+                                    self._fire_task(self._flush_pending_input_data())
+
                         stream_text_kwargs = {
                             "system_prefix": _agent_cb_ctx or None,
                             "thinking_on": _focus_thinking,
@@ -1018,6 +1063,10 @@ class StreamingMixin:
                             "response_done_callback": response_done_callback,
                             "reply_owner": reply_turn,
                         }
+                        if defer_pending_flush:
+                            stream_text_kwargs["on_generation_started"] = (
+                                lambda: _release_deferred_pending_flush(schedule_async=True)
+                            )
                         def _mark_cb_turn_committed() -> None:
                             nonlocal _cb_turn_committed
                             _cb_turn_committed = True
@@ -1165,6 +1214,8 @@ class StreamingMixin:
                                     "_visual_input_consent_epoch"
                                 ),
                             )
+                            if image_accepted:
+                                self._last_live_vision_frame_at = time.monotonic()
                             # Keep the active Realtime adapter's provider-neutral
                             # latest-frame cache warm for proactive observation,
                             # without sending the image to the provider. Once a
@@ -1274,6 +1325,8 @@ class StreamingMixin:
                                 image_accepted = bool(
                                     getattr(stage_result, "accepted", False)
                                 )
+                                if image_accepted:
+                                    self._last_live_vision_frame_at = time.monotonic()
                             else:
                                 logger.info(
                                     "[%s] one-shot image kept out of realtime "
@@ -1309,6 +1362,7 @@ class StreamingMixin:
             await self.send_status(json.dumps({"code": "API_UNKNOWN_ERROR", "details": {"msg": error_message}}))
         finally:
             if defer_pending_flush:
+                defer_pending_flush = False
                 self._deferred_pending_input_flush_count = max(
                     0,
                     getattr(self, "_deferred_pending_input_flush_count", 1) - 1,

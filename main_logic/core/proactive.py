@@ -51,6 +51,7 @@ from main_logic.proactive_delivery import (
 from config import ANTI_REPEAT_EXEMPT_SOURCE_TAGS
 from utils.language_utils import normalize_language_code, get_global_language_full
 from utils.desktop_capture import capture_desktop_screenshot
+from utils.loopback import is_direct_loopback_peer
 import main_logic.core as _core_facade
 from uuid import uuid4
 from ._shared import (
@@ -151,6 +152,21 @@ class ProactiveMixin:
                         exc_info=True,
                     )
 
+    def invalidate_proactive_vision_rounds(self) -> None:
+        """End the screen access of proactive rounds already in flight.
+
+        The frontend sends this when Proactive Chat or its Screen Share option
+        turns proactive vision off while privacy mode still allows it. Those
+        switches only gate new requests in the browser; a round that already
+        started (a voice nudge with vision, a text round with a screenshot)
+        compares this epoch on every visual step and drops its screen once it
+        moved. Unlike a consent revocation, consent stays granted and no frame
+        cache is cleared: the switches do not govern manual screen sharing.
+        """
+        self._proactive_vision_revocation_epoch = (
+            getattr(self, "_proactive_vision_revocation_epoch", 0) + 1
+        )
+
     def _proactive_round_owned(self, round_id: str | None) -> bool:
         """Whether ``round_id`` still owns the proactive round; ``None`` opts out.
 
@@ -206,11 +222,13 @@ class ProactiveMixin:
 
     # Called by main service to update Agent-mode switches.
     def update_agent_flags(self, flags: dict):
+        was_on = bool((getattr(self, "agent_flags", None) or {}).get('agent_enabled', False))
         try:
             for k in [
                 'agent_enabled',
                 'computer_use_enabled',
                 'browser_use_enabled',
+                'headless_browser_enabled',
                 'user_plugin_enabled',
             ]:
                 if k in flags and isinstance(flags[k], bool):
@@ -219,7 +237,7 @@ class ProactiveMixin:
             # Malformed flags payload — keep the current flags.
             pass
         # The two task tools follow the switches: they are offered to the
-        # model only while NekoClaw is on, so a session without it does not
+        # model only while NekoPower is on, so a session without it does not
         # pay for their definitions. Only an actual change touches the live
         # session's tool list.
         try:
@@ -227,6 +245,21 @@ class ProactiveMixin:
                 self._fire_task(self._sync_tools_to_active_session())
         except Exception:
             logger.debug("[%s] task tools not re-registered after a flag update", self.lanlan_name, exc_info=True)
+        # Switched on while a session is up (the panel, or the enable_nekopower card): that
+        # session opened with NekoPower off and says so, and Gemini Live fixes its tools at
+        # connect. It is renewed (owner, 2026-11-27). The switch is written here before the
+        # agent process takes the command; taken back (or switched off again) meanwhile, the
+        # renewal is dropped with the session it prepared.
+        try:
+            now_on = bool(self.agent_flags.get('agent_enabled'))
+            if not was_on and now_on:
+                self._nekopower_on_count = getattr(self, "_nekopower_on_count", 0) + 1
+                if self.session is not None and self.is_active:
+                    self._renew_for_nekopower_on()
+            elif was_on and not now_on:
+                self._drop_nekopower_renewal()
+        except Exception:
+            logger.debug("[%s] session not renewed after NekoPower came on", self.lanlan_name, exc_info=True)
 
     # ------------------------------------------------------------------
     # Voice-chat proactive text trigger (dedicated path)
@@ -237,6 +270,7 @@ class ProactiveMixin:
         *,
         language: str | None = None,
         allow_vision: bool = True,
+        vision_consent_epoch: int | None = None,
     ) -> bool:
         """Inject a text prompt to nudge the voice model into speaking.
 
@@ -251,13 +285,21 @@ class ProactiveMixin:
         source; the cached frame then stays out of this turn. Live consent is
         re-checked inside ``prompt_ephemeral`` on every visual step.
 
+        ``vision_consent_epoch`` is the revocation epoch the proactive request
+        started under (the HTTP entry); a revocation or a switch-off since then
+        already counts. None: start from the current epoch.
+
         Returns True if the text turn was sent, False if skipped.
         """
         # Same rule as the text path's consent checker: a revocation during
         # this nudge, including while it waits for the lock below, ends its
         # vision for good, even if consent is granted again before the frame
         # would be sent.
-        vision_epoch = getattr(self, "_proactive_vision_revocation_epoch", 0)
+        vision_epoch = (
+            getattr(self, "_proactive_vision_revocation_epoch", 0)
+            if vision_consent_epoch is None
+            else vision_consent_epoch
+        )
         # Share the callback-inject lock so a scheduled nudge cannot register a
         # second no-id fallback while an agent callback inject is unresolved.
         async with self._voice_proactive_inject_lock:
@@ -328,10 +370,15 @@ class ProactiveMixin:
         if not scoped:
             request_id = uuid4().hex
             self._proactive_screenshot_request_id = request_id
+        # A revocation while capturing ends this request for good, even if consent
+        # is granted again before the image would be returned (same rule as the
+        # round-level consent checker).
+        vision_epoch = getattr(self, "_proactive_vision_revocation_epoch", 0)
 
         def still_owned() -> bool:
             return (
                 getattr(self, "_proactive_screenshot_request_id", None) == request_id
+                and getattr(self, "_proactive_vision_revocation_epoch", 0) == vision_epoch
                 and (not scoped or getattr(getattr(self, "state", None), "proactive_round_id", request_id) == request_id)
             )
 
@@ -411,7 +458,16 @@ class ProactiveMixin:
         try:
             ws = self.websocket
             if ws and hasattr(ws, 'client') and ws.client:
-                is_local = ws.client.host in ('127.0.0.1', '::1', 'localhost')
+                # Same entry point as the screenshot route; imported lazily like
+                # manager.py does, since main_logic.activity's package init is heavy.
+                from main_logic.activity.system_signals import is_remote_backend_deployment
+                # Same policy as the backend screenshot route: a direct loopback
+                # peer (dual-stack ::ffff:127.0.0.1 included), no proxy-forwarded
+                # connection in proxy mode, and never in remote deployments.
+                is_local = (
+                    is_direct_loopback_peer(ws.client.host, getattr(ws, 'headers', None) or {})
+                    and not is_remote_backend_deployment()
+                )
         except Exception:
             # Introspection failure just means "not local" — keep the False default.
             pass
@@ -496,6 +552,14 @@ class ProactiveMixin:
                 for timestamp in activity_times
             )
 
+        def _user_engaged_recently() -> bool:
+            now = time.time()
+            timestamp = self.last_user_engagement_time
+            return (
+                timestamp is not None
+                and now - float(timestamp) < min_idle_secs
+            )
+
         def _round_owned() -> bool:
             return ProactiveMixin._proactive_round_owned(self, round_id)
 
@@ -527,9 +591,13 @@ class ProactiveMixin:
         except Exception:
             # ws state introspection failed — fall through to the remaining gates.
             pass
+        auto_started_session = False
+        auto_start_activity_baseline = None
         if not self.session or not hasattr(self.session, '_conversation_history'):
             try:
                 await self.start_session(self.websocket, new=False, input_mode='text')
+                auto_started_session = True
+                auto_start_activity_baseline = self.last_user_activity_time
             except asyncio.CancelledError as exc:
                 if not self._consume_start_retirement_cancellation(exc):
                     raise
@@ -560,7 +628,14 @@ class ProactiveMixin:
                 return False
             # UI-only engagement does not rotate the proactive SID, so repeat
             # the shared idle check after session startup and lock waiting.
-            if _user_active_recently():
+            if auto_started_session:
+                user_active_before_claim = _user_engaged_recently() or (
+                    self.last_user_activity_time != auto_start_activity_baseline
+                    and _user_active_recently()
+                )
+            else:
+                user_active_before_claim = _user_active_recently()
+            if user_active_before_claim:
                 logger.info(
                     "[%s] prepare_proactive_delivery: user active before claim",
                     self.lanlan_name,
@@ -1199,6 +1274,7 @@ class ProactiveMixin:
                     if not cb.get(DELIVERY_RETRACTED_KEY)
                 ]
                 if not voice_snapshot:
+                    self.proactive_manager.release_inflight_noop()
                     return False
                 # NOTE: the callback instruction is built AFTER the media-stream
                 # gate + retraction re-filter below (right before inject), so it
@@ -1392,6 +1468,7 @@ class ProactiveMixin:
                     voice_snapshot
                 )
                 if not voice_snapshot:
+                    self.proactive_manager.release_inflight_noop()
                     return False
                 # Callback delivery bypasses prompt_ephemeral(), so it owns the
                 # same external-TTS turn boundary. Rotate before persisting any
@@ -1661,6 +1738,7 @@ class ProactiveMixin:
                         lanlan_name=self.lanlan_name,
                         master_name=self.master_name,
                         passive=False,
+                        spoken=True,
                     )
                     delivered_ids = {
                         cb.get("_callback_delivery_id")

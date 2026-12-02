@@ -91,6 +91,11 @@ _CHARACTER_WRITE_ROUTES: tuple[tuple[str, frozenset[str]], ...] = (
     # Only PUT writes; GET reads sidecars and bypasses fencing.
     # Callers already treat 409 as retryable (cloud-save maintenance fences also return it).
     ("/prompt-locale/", frozenset({"PUT"})),
+    # Memory Browser character-scoped writers (cache files & safety snapshots).
+    ("/internal/memory/browser/imprint_note/", frozenset({"POST"})),
+    ("/internal/memory/browser/star_map/label_clusters/", frozenset({"POST"})),
+    ("/internal/memory/browser/snapshots/create/", frozenset({"POST"})),
+    ("/internal/memory/browser/snapshots/restore/", frozenset({"POST"})),
 )
 # Group-memory writes use /internal/memory/{lanlan_name}/<op>, ultimately writing the character's
 # FactStore / TimeIndexedMemory. Missing fences neither reject nor drain these requests during deletion,
@@ -112,6 +117,9 @@ _CHARACTER_SCOPED_WRITE_OPS = frozenset({
     "habitual_phrases/recompute",
     # Restoring what the one-time duplicate cleanup folded away rewrites facts.json.
     "legacy_dedup/restore",
+    # Shared-experience cards written by Main (a finished mini game, a
+    # watch-together video) rewrite shared_experiences.json.
+    "experiences/upsert",
 })
 _admitted_character_context: ContextVar[frozenset[str]] = ContextVar(
     "admitted_character_context",
@@ -316,7 +324,12 @@ async def storage_limited_mode_guard(request: Request, call_next):
 
 # Global inbound-body guard (issue #1586): mirror main_server; memory_server endpoints
 # (chat cache / reflections, etc.) use small JSON, so apply the same consistent guard.
-app.add_middleware(InboundBodySizeLimitMiddleware)
+# Raw package ZIPs have a larger bounded transport contract; other memory
+# endpoints retain the global 16 MiB request guard.
+from utils.http.knowledge_proxy import PACK_BODY_MAX_BYTES
+app.add_middleware(InboundBodySizeLimitMiddleware, json_path_limits={
+    "/internal/knowledge/packs/import": PACK_BODY_MAX_BYTES,
+})
 from utils.instance_access import InstanceAccessMiddleware
 app.add_middleware(InstanceAccessMiddleware)
 app.add_middleware(HostOriginGuardMiddleware)
@@ -377,6 +390,12 @@ fact_dedup_resolver = None
 # persona manager on reload; its file locks are module-level, so in-flight
 # writes on the old instance still serialize against the new one.
 pinned_fact_store = None
+# Shared experiences (memory/experiences.py): written by the recent-history
+# compression and the structured channels, read by recall. One instance for
+# the life of the process: it keeps no data in memory (every write re-reads
+# the file under its per-character lock), so a reload or a cloud-save restore
+# has nothing of it to drop, and keeping the instance keeps those locks.
+experience_store = None
 
 # Lock protecting reloads.
 _reload_lock = asyncio.Lock()
@@ -520,7 +539,7 @@ async def reload_memory_components(
     extreme last-writer-wins case at most one cursor advance is lost — the next tick
     recovers it.
     """
-    global recent_history_manager, settings_manager, time_manager, fact_store, persona_manager, reflection_engine, cursor_store, outbox, event_log, reconciler, fact_dedup_resolver, pinned_fact_store
+    global recent_history_manager, settings_manager, time_manager, fact_store, persona_manager, reflection_engine, cursor_store, outbox, event_log, reconciler, fact_dedup_resolver, pinned_fact_store, experience_store
     requested_resume_names = set(resume_derived_task_names or ())
     capture_characters = None
     requested_resume_generations = dict(resume_derived_task_generations or {})
@@ -536,6 +555,10 @@ async def reload_memory_components(
             locale_state.invalidate_prompt_locale_caches()
             # Create all replacement instances first.
             new_recent = CompressedRecentHistoryManager()
+            if experience_store is None:
+                from memory.experiences import ExperienceStore
+                experience_store = ExperienceStore(_config_manager)
+            new_recent.experience_store = experience_store
             new_settings = ImportantSettingsManager()
             new_time = TimeIndexedMemory(
                 new_recent,
@@ -563,6 +586,11 @@ async def reload_memory_components(
             _register_evidence_handlers(new_reconciler, new_persona, new_reflection)
             from .long_term_sync import register_replay
             register_replay(new_reconciler, new_persona, new_facts)
+            from memory.analytics.snapshots import register_snapshot_restore_replay
+            register_snapshot_restore_replay(
+                new_reconciler, persona_manager=new_persona, fact_store=new_facts,
+                reflection_engine=new_reflection,
+            )
             # P2 step 2: rebind the existing fact_dedup_resolver to the
             # NEW FactStore in place rather than constructing a new
             # resolver. Going via rebind_fact_store preserves the
@@ -943,7 +971,7 @@ _BACKGROUND_TASKS: set[asyncio.Task] = set()
 async def _reset_confirmed_at_for_all_characters() -> int:
     """On→off migration: reset the confirmed_at anchor of every character's confirmed reflections.
 
-    Called by update_powerful_memory_config in main_routers/memory_router.py — only
+    Called by update_powerful_memory_config in main_routers/memory_router/settings.py — only
     runs on the prev=True, new=False transition. Lets the time-driven fallback run
     the full 14-day clock, avoiding the jarring "old confirmed entries get bulk
     promoted immediately after switching off" experience.
@@ -1100,6 +1128,7 @@ async def _bootstrap_embedding_worker() -> None:
                 get_character_names=_current_catgirl_names,
                 warmup_delay_seconds=VECTORS_WARMUP_DELAY_SECONDS,
                 get_dedup_resolver=lambda: fact_dedup_resolver,
+                get_experience_store=lambda: experience_store,
                 # The same barrier brackets reload and scoped forget. A sweep
                 # that captured old managers must finish saving before either
                 # operation can erase through replacement instances.
@@ -1133,7 +1162,7 @@ async def ensure_memory_server_runtime_initialized(*, reason: str = "") -> bool:
 
     global recent_history_manager, settings_manager, time_manager, fact_store
     global persona_manager, reflection_engine, cursor_store, outbox, event_log, reconciler
-    global embedding_warmup_worker, fact_dedup_resolver, pinned_fact_store
+    global embedding_warmup_worker, fact_dedup_resolver, pinned_fact_store, experience_store
     global _memory_runtime_init_completed, _memory_background_tasks_started, _recent_sync_wake_task
 
     if _memory_runtime_init_completed:
@@ -1164,6 +1193,9 @@ async def ensure_memory_server_runtime_initialized(*, reason: str = "") -> bool:
             logger.warning(f"[Memory] 目录迁移失败: {_e}")
 
         recent_history_manager = CompressedRecentHistoryManager()
+        from memory.experiences import ExperienceStore
+        experience_store = ExperienceStore(_config_manager)
+        recent_history_manager.experience_store = experience_store
         settings_manager = ImportantSettingsManager()
         time_manager = TimeIndexedMemory(
             recent_history_manager,
@@ -1190,6 +1222,11 @@ async def ensure_memory_server_runtime_initialized(*, reason: str = "") -> bool:
         _register_evidence_handlers(reconciler, persona_manager, reflection_engine)
         from .long_term_sync import register_replay
         register_replay(reconciler, persona_manager, fact_store)
+        from memory.analytics.snapshots import register_snapshot_restore_replay
+        register_snapshot_restore_replay(
+            reconciler, persona_manager=persona_manager, fact_store=fact_store,
+            reflection_engine=reflection_engine,
+        )
 
         try:
             from utils.token_tracker import TokenTracker, install_hooks
@@ -1229,11 +1266,39 @@ async def ensure_memory_server_runtime_initialized(*, reason: str = "") -> bool:
             character_data = await _config_manager.aload_characters()
             catgirl_names = list(character_data.get('猫娘', {}).keys())
             if catgirl_names:
+                # A Memory Browser restore interrupted by a crash is finished
+                # before the persona check below can rewrite persona.json
+                # (card sync, cold-copy drop); its replay handler would then
+                # see a third version and leave memories from two points in
+                # time. The full reconcile further down replays it again as a
+                # no-op and advances the sentinel.
+                from memory.event_log import EVT_MEMORY_SNAPSHOT_RESTORED
+
+                async def _finish_pending_restore(n: str) -> bool:
+                    try:
+                        if await reconciler.arun_pending_ahead(n, EVT_MEMORY_SNAPSHOT_RESTORED):
+                            logger.info(f"[Memory] {n}: 已补完上次被打断的快照恢复")
+                        return True
+                    except Exception as e:
+                        logger.warning(
+                            f"[Memory] {n}: 补完被打断的快照恢复失败，本次启动不做 persona 检查，"
+                            f"留待下次启动续做: {e}"
+                        )
+                        return False
+
+                finished = await asyncio.gather(
+                    *(_finish_pending_restore(n) for n in catgirl_names),
+                )
+                # Best effort: a character whose restore could not be finished
+                # skips this check, so it does not rewrite persona.json now.
+                # Later steps (reconcile, migrations, card sync on first use)
+                # may still write it before the next start retries.
+                checked = [n for n, ok in zip(catgirl_names, finished) if ok]
                 results = await asyncio.gather(
-                    *(persona_manager.aensure_persona(n) for n in catgirl_names),
+                    *(persona_manager.aensure_persona(n) for n in checked),
                     return_exceptions=True,
                 )
-                for name, result in zip(catgirl_names, results):
+                for name, result in zip(checked, results):
                     if isinstance(result, Exception):
                         logger.warning(
                             f"[Memory] Persona 迁移检查失败: {name}: {result}",
@@ -1372,9 +1437,56 @@ async def ensure_memory_server_runtime_initialized(*, reason: str = "") -> bool:
         except Exception as e:
             logger.warning(f"[Memory] knowledge runtime 启动失败（不影响记忆）: {e}")
 
+        # Warm the default tiktoken encoder off-loop in memory_server's own process
+        # so multi-process deployments do not pay cold load inside budgeted queries.
+        try:
+            from utils.module_warmup import start_memory_server_warmup
+            start_memory_server_warmup()
+        except Exception as e:
+            logger.debug("[Memory] tokenize warmup skipped: %s", e)
+
         _memory_runtime_init_completed = True
         logger.info("[Memory] 运行态初始化完成 (reason=%s)", reason or "manual")
         return True
+
+
+def _log_startup_identity(stage: str = "startup") -> None:
+    """One info line identifying this build and where it reads memory from.
+
+    Logged at ``startup`` (before the storage gate, so limited mode has it
+    too) and again at ``continue`` when a limited-mode boot is released and
+    the runtime actually initializes, so the release moment is visible in
+    the log. ``_config_manager`` is a process-wide singleton, so both lines
+    carry the same paths.
+
+    The install dir (``sys.executable``'s folder) tells apart launches that
+    share the same version and data root, e.g. a Steam install versus a
+    standalone launcher. Paths only, no conversation content, so logger is ok.
+    Never raises: a diagnostics line must not block startup.
+    """
+    try:
+        import os
+        import sys
+
+        from config import APP_VERSION
+
+        # Same detection as launcher_core.bootstrap.IS_FROZEN (PyInstaller
+        # sets sys.frozen, Nuitka injects __compiled__).
+        frozen = bool(getattr(sys, "frozen", False)) or "__compiled__" in globals()
+        install_dir = (
+            os.path.dirname(os.path.abspath(sys.executable)) if sys.executable else "unknown"
+        )
+        logger.info(
+            "[Memory] N.E.K.O %s stage=%s frozen=%s install_dir=%s data_root=%s memory_dir=%s",
+            APP_VERSION,
+            stage,
+            frozen,
+            install_dir,
+            getattr(_config_manager, "app_docs_dir", None),
+            getattr(_config_manager, "memory_dir", None),
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[Memory] startup identity log failed (stage=%s): %s", stage, exc)
 
 
 @app.on_event("startup")
@@ -1383,6 +1495,8 @@ async def startup_event_handler():
     # Same floor as the main server: Python's default (cpu + 4) leaves low-end machines
     # with a handful of workers shared by every to_thread read and lock wait.
     configure_default_executor(asyncio.get_running_loop(), logger=logger)
+    # Logged before the storage gate so limited-mode boots carry it too.
+    _log_startup_identity()
     blocking_reason = get_storage_startup_blocking_reason(_config_manager)
     if blocking_reason:
         logger.info(
@@ -1414,6 +1528,10 @@ async def continue_storage_startup(payload: ContinueStorageStartupRequest | None
             reason=str(getattr(payload, "reason", "") or "storage_selection_continue_current_session"),
         )
         _memory_storage_blocked_after_init = False
+        if initialized:
+            # Log the identity again when the limited-mode release actually
+            # initializes the runtime, to mark the release moment in the log.
+            _log_startup_identity(stage="continue")
         return {
             "ok": True,
             "initialized": bool(initialized),
@@ -1447,7 +1565,7 @@ async def internal_reset_confirmed_at():
     """Powerful-memory ON→OFF migration: reset the confirmed_at anchor of every
     character's confirmed reflections to now.
 
-    main_routers/memory_router.py triggers this endpoint over HTTP — the helper
+    main_routers/memory_router/settings.py triggers this endpoint over HTTP — the helper
     ``_reset_confirmed_at_for_all_characters`` depends on this process's
     ``reflection_engine`` global, and must run inside the memory_server process to
     get the correct instance (the main_server process can import the
@@ -1533,6 +1651,27 @@ async def shutdown_event_handler():
         await release_embedding_service()
     except Exception as e:
         logger.warning("[Memory] embedding service release 失败: %s", e)
+    try:
+        from utils.http.pool_utils import is_loop_pool_cleanup_deferred
+
+        defer_pool_cleanup = is_loop_pool_cleanup_deferred()
+    except Exception:
+        defer_pool_cleanup = False
+    if not defer_pool_cleanup:
+        try:
+            from utils.llm_client.warm_pool import close_warm_chat_llms
+
+            async with asyncio.timeout(2.0):
+                await close_warm_chat_llms()
+        except Exception as e:
+            logger.debug("[Memory] llm_warm_pool 清理失败: %s", e)
+        try:
+            from utils.decision_client.adapters import aclose_decision_http_clients
+
+            async with asyncio.timeout(2.0):
+                await aclose_decision_http_clients()
+        except Exception as e:
+            logger.debug("[Memory] decision_http_client 清理失败: %s", e)
     # Waited for only now, so persistence cannot delay worker stop or
     # embedding/SQLite cleanup; it was queued before them (see above). The wait
     # is bounded (a stuck fsync, or a periodic report queued ahead of it) and

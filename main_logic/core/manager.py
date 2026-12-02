@@ -316,6 +316,7 @@ class LLMSessionManager(
             'agent_enabled': False,
             'computer_use_enabled': False,
             'browser_use_enabled': False,
+            'headless_browser_enabled': False,
             'user_plugin_enabled': False,
         }
         # What the current turn has noted about its tool calls (TurnMixin.
@@ -384,6 +385,8 @@ class LLMSessionManager(
         # Every queued text chunk resets timer; done enqueue / interruption / teardown cancels it.
         self._tts_soft_flush_task: Optional[asyncio.Task] = None
         self._tts_soft_flush_supported: bool = False  # Set by _start_tts_thread using provider capabilities.
+        # Worker opens the next speech's socket when a reply's LLM request starts (request_tts_preconnect).
+        self._tts_preconnect_supported: bool = False  # Set by _start_tts_thread from the worker callable.
         # Keep one utterance ledger so a replacement worker can replay consumed text.
         # Raw-text ledger already submitted to current worker. On configured-provider runtime failure,
         # replay this turn's text + done to replacement, avoiding a wholly silent response.
@@ -422,6 +425,10 @@ class LLMSessionManager(
         # Monotonic time of the last frontend ``screen_share_stopped``; live share
         # frames that reached the router before it are stale.
         self._live_share_stopped_at = 0.0
+        # Monotonic time of the last live screen / camera frame the session
+        # accepted; a user line said shortly after is marked as said while
+        # sharing (see StreamingMixin._live_vision_recent).
+        self._last_live_vision_frame_at = 0.0
         self.pending_context_appends: list[dict] = []
         self._context_append_sequence = 0
         self._context_append_request_ids: OrderedDict[tuple[Any, ...], float] = OrderedDict()

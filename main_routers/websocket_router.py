@@ -37,10 +37,12 @@ import sys
 import uuid
 import asyncio
 import time
+from contextlib import nullcontext
 
 from utils.conversation_settings_constants import (
     normalize_independent_asr_provider_preference_handshake,
 )
+from main_logic import nekopower_enable
 from utils.logger_config import get_module_logger
 from utils.chat_avatar_connections import register_chat_avatar_connection, unregister_chat_avatar_connection
 from utils.language_utils import is_supported_language_code, normalize_language_code
@@ -83,6 +85,64 @@ _VOICE_BINARY_HEADER_BYTES = 8
 # control: the sibling JSON branch below carries the same materialization and
 # is bounded separately (MIC_PCM_FRAME_TOO_LONG in the Core bridge).
 _VOICE_BINARY_MAX_DURATION_MS = 120
+
+
+async def _flush_reviewed_input_activity(websocket, manager, lanlan_name, previous):
+    """Keep only the newest trailing activity, without blocking the receive loop."""
+    try:
+        while previous.get("pending") is not None:
+            remaining = 500 - (time.monotonic() * 1000 - previous.get("sent_at", float("-inf")))
+            if remaining > 0:
+                await asyncio.sleep(remaining / 1000)
+            async with (getattr(manager, "websocket_lock", None) or nullcontext()):
+                timestamp = previous.get("pending")
+                now = time.time() * 1000
+                if (manager.websocket is not websocket or timestamp is None
+                        or not now - 5000 <= timestamp <= now):
+                    previous.pop("pending", None)
+                    return
+                if time.monotonic() * 1000 - previous.get("sent_at", float("-inf")) < 500:
+                    continue
+                previous.pop("pending", None)
+                if timestamp <= previous.get("timestamp", 0):
+                    continue
+                await websocket.send_json({"type": "reviewed_input_activity",
+                                           "lanlan_name": lanlan_name, "timestamp": timestamp})
+                previous.update(timestamp=timestamp, sent_at=time.monotonic() * 1000)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        previous.pop("pending", None)
+        logger.debug("Input activity relay ended before its trailing notification")
+
+
+async def _relay_reviewed_input_activity(websocket, manager, message, lanlan_name, previous):
+    """Echo bounded UI activity on the existing display socket, never into AI input."""
+    timestamp = message.get("timestamp")
+    now = time.time() * 1000
+    if (message.get("lanlan_name") != lanlan_name
+            or type(timestamp) not in (int, float)
+            or not now - 5000 <= timestamp <= now
+            or timestamp <= max(previous.get("timestamp", 0), previous.get("pending", 0))):
+        return
+    async with (getattr(manager, "websocket_lock", None) or nullcontext()):
+        now = time.time() * 1000
+        if manager.websocket is not websocket or not now - 5000 <= timestamp <= now:
+            return
+        # A delayed sender may have won while this message waited for the lock.
+        if timestamp <= max(previous.get("timestamp", 0), previous.get("pending", 0)):
+            return
+        if time.monotonic() * 1000 - previous.get("sent_at", float("-inf")) < 500:
+            previous["pending"] = timestamp
+            task = previous.get("task")
+            if task is None or task.done():
+                previous["task"] = asyncio.create_task(_flush_reviewed_input_activity(websocket, manager, lanlan_name, previous))
+            return
+        previous.pop("pending", None)
+        await websocket.send_json({"type": "reviewed_input_activity",
+                                   "lanlan_name": lanlan_name, "timestamp": timestamp})
+        previous.update(timestamp=timestamp, sent_at=time.monotonic() * 1000)
+
 
 
 def _log_voice_lifecycle_request(message, *, connection_id, is_current):
@@ -139,6 +199,21 @@ def _decode_binary_audio_frame(payload: bytes) -> dict[str, object]:
 
 router = APIRouter(tags=["websocket"])
 logger = get_module_logger(__name__, "Main")
+
+
+async def _show_waiting_enable_card(websocket, lanlan_name: str) -> None:
+    """Show again the enable_nekopower card that waits, on a page that has just (re)connected.
+
+    The card lives in this process, not the agent process: the page gets it whether
+    or not the agent process's question list (/api/agent/questions) can be read.
+    """
+    enable_card = nekopower_enable.card_frame(lanlan_name)
+    if enable_card is None:
+        return
+    try:
+        await websocket.send_json(enable_card)
+    except Exception as e:
+        logger.debug("[%s] enable_nekopower card not sent on connect: %s", lanlan_name, type(e).__name__)
 
 # Lock for session management
 _lock = asyncio.Lock()
@@ -667,23 +742,19 @@ async def websocket_endpoint(websocket: WebSocket, lanlan_name: str):
     # If the character does not exist, notify frontend and close the connection.
     if lanlan_name not in session_manager:
         logger.warning(f"❌ 角色 {lanlan_name} 不存在，当前可用角色: {list(session_manager.keys())}")
-        # Get the currently correct character name.
-        current_catgirl = None
         if session_manager:
-            current_catgirl = next(iter(session_manager))
-        # Tell frontend to switch to the correct character.
-        if current_catgirl:
             try:
-                # session_manager does not exist yet, so user language is unavailable; use the default.
-                message = {
-                    "type": "catgirl_switched",
-                    "new_catgirl": current_catgirl,
-                    "old_catgirl": lanlan_name
-                }
-                await websocket.send_text(json.dumps(message))
-                logger.info(f"已通知前端切换到正确的角色: {current_catgirl}")
-                # Briefly allow client message handling so onclose cannot precede onmessage.
-                await asyncio.sleep(0.5)
+                from .characters_router.crud import current_catgirl_switch_snapshot
+                current_catgirl, switch_revision = await current_catgirl_switch_snapshot(_config_manager)
+                if current_catgirl in session_manager:
+                    # Redirect only to the committed role, never an arbitrary live session.
+                    await websocket.send_text(json.dumps({
+                        "type": "catgirl_switched", "new_catgirl": current_catgirl,
+                        "old_catgirl": lanlan_name, "switch_revision": switch_revision,
+                    }))
+                    logger.info(f"已通知前端切换到正确的角色: {current_catgirl}")
+                    # Briefly allow client message handling so onclose cannot precede onmessage.
+                    await asyncio.sleep(0.5)
             except Exception as e:
                 logger.warning(f"通知前端失败: {e}")
         await websocket.close()
@@ -702,6 +773,7 @@ async def websocket_endpoint(websocket: WebSocket, lanlan_name: str):
     mgr = session_manager[lanlan_name]
     mgr.websocket = websocket
     logger.info(f"✅ 已设置 {lanlan_name} 的WebSocket连接")
+    await _show_waiting_enable_card(websocket, lanlan_name)
 
     # Engagement-deferred voice-input claim. Claiming the manager-wide voice
     # connection identity at accept time would let a second socket for the
@@ -923,6 +995,7 @@ async def websocket_endpoint(websocket: WebSocket, lanlan_name: str):
     # finally must read this variable on every path, including BaseException interrupting
     # try-else; SystemExit/KeyboardInterrupt bypass else.
     _ws_disconnect_reason = "unknown"
+    reviewed_input_activity = {}
     try:
         register_chat_avatar_connection(websocket)
         # Count active connections and always decrement in finally. greeting_check uses this to exclude
@@ -1002,6 +1075,16 @@ async def websocket_endpoint(websocket: WebSocket, lanlan_name: str):
                     if _owns_voice_connection():
                         session_manager[lanlan_name].handle_screen_share_stopped()
                     continue
+                if message.get("action") == "reviewed_input_activity":
+                    # UI activity carries no authority and must not close an active recorder.
+                    continue
+                if message.get("action") == "proactive_vision_invalidate":
+                    # Every open window runs the switch sync, a superseded
+                    # one included. Ending in-flight screen access only takes
+                    # access away, so apply it; closing this socket over it
+                    # would add a close (and a reconnect) to each toggle.
+                    session_manager[lanlan_name].invalidate_proactive_vision_rounds()
+                    continue
                 if _is_voice_path_message(message) and _owns_voice_connection():
                     await _dispatch_voice_message_while_superseded(message)
                     continue
@@ -1039,6 +1122,11 @@ async def websocket_endpoint(websocket: WebSocket, lanlan_name: str):
                 continue
             action = message.get("action")
 
+            if action == "reviewed_input_activity":
+                await _relay_reviewed_input_activity(websocket, session_manager[lanlan_name],
+                    message, lanlan_name, reviewed_input_activity)
+                continue
+
             if action == "reply_tail_capabilities":
                 websocket.state.reply_tail_version = 1 if message.get("version") == 1 else 0
                 continue
@@ -1072,6 +1160,12 @@ async def websocket_endpoint(websocket: WebSocket, lanlan_name: str):
                 session_manager[lanlan_name].update_proactive_vision_consent(
                     message.get("enabled")
                 )
+                continue
+
+            if action == "proactive_vision_invalidate":
+                # Proactive Chat or its Screen Share option went off: rounds
+                # already in flight must stop using the screen.
+                session_manager[lanlan_name].invalidate_proactive_vision_rounds()
                 continue
 
             if action == "screen_share_stopped":
@@ -1800,6 +1894,9 @@ async def websocket_endpoint(websocket: WebSocket, lanlan_name: str):
     finally:
         unregister_chat_avatar_connection(websocket)
         control_cancellation = None
+        activity_task = reviewed_input_activity.get("task")
+        if activity_task is not None:
+            voice_control_tasks.add(activity_task)
         for task in tuple(voice_control_tasks):
             task.cancel()
         if voice_control_tasks:

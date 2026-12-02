@@ -31,7 +31,7 @@ description: 改插件宿主和插件框架（`plugin/core`、`plugin/server`、
 
 7. **hosted surface 调插件入口只能走 `api.call` 桥，并且只能调标了 `@ui.action` 的入口。** surface 跑在没有同源权限的沙箱 iframe 里，直接 `fetch('/runs')` 在浏览器里会被 CORS 拦掉。详见 `references/hosted-ui-host-side.md`。
 
-8. **任务大脑（NekoClaw）挑插件时只看正在运行的插件。** 所以内置插件 `auto_start` 的默认值直接决定它会不会每次都进选择提示词。给一个带很多入口的内置插件开自启动之前，先算这笔开销。详见 `references/host-boundaries.md`。
+8. **任务大脑（NekoPower）挑插件时只看正在运行的插件。** 所以内置插件 `auto_start` 的默认值直接决定它会不会每次都进选择提示词。给一个带很多入口的内置插件开自启动之前，先算这笔开销。详见 `references/host-boundaries.md`。
 
 9. **新增的 SDK 语义一律做成 opt-in。** 不带新参数的既有调用方，行为要逐字节不变。判断「是不是回归」要去翻现有调用方的代码，不要只靠推理。详见 `references/host-boundaries.md`。
 
@@ -39,8 +39,8 @@ description: 改插件宿主和插件框架（`plugin/core`、`plugin/server`、
 
 ## 测试和 CI 覆盖到哪
 
-- `plugin/**` 有改动且 PR 的目标分支是 `main` 时，`.github/workflows/plugin-tests.yml` 跑 `uv run pytest plugin/tests -q`（Windows）和一组进程启动用例（Linux）。目标分支不是 `main` 的 PR 不会自动跑，要手动触发：`gh workflow run plugin-tests.yml --ref <分支>`。
-- `frontend/plugin-manager` 的 vitest（`npm run test:unit`）和启动 e2e（`npm run test:boot:e2e`）在 `.github/workflows/unit-tests.yml` 里。
+- `plugin/**` 有改动且 PR 的目标分支是 `main` 时，`.github/workflows/plugin-tests.yml` 在 Windows（`uv run pytest plugin/tests -n 4 --dist loadfile`，临时目录在 runner 工作盘）和 Linux（`uv run pytest plugin/tests -n auto --dist loadfile`）上各跑一遍整个 `plugin/tests`。目标分支不是 `main` 的 PR 不会自动跑，要手动触发：`gh workflow run plugin-tests.yml --ref <分支>`。
+- `frontend/plugin-manager` 的 vitest（`npm run test:unit`）、类型检查（`npm run type-check`）和启动 e2e（`npm run test:boot:e2e`）在 `.github/workflows/unit-tests.yml` 里。
 - ⚠️ 这几条**没有任何 workflow 会跑**，改了相关代码要自己在本地跑：`npm run check-hosted-tsx`、`npm run test:hosted-script`、`npm run test:hosted:e2e`、`scripts/check-hosted-ui.sh`。
 - plugin-manager 的 `vite.config.ts` 在 `VITEST === 'true'` 时关掉 Element Plus 组件自动导入。原因：自动导入会把模板里的 `<el-tabs>` 编译成显式 import，绕过测试里用 `app.component()` 注册的全局桩。别在测试环境把它打开。
 - 跑 `check --release --market-release` 的测试必须先清掉 `GITHUB_REPOSITORY`、`GITHUB_REF_NAME`、`GITHUB_REF`，否则本地绿、CI 红。详见 `references/import-and-roots.md`。
@@ -80,7 +80,7 @@ description: 改插件宿主和插件框架（`plugin/core`、`plugin/server`、
 常用命令：
 
 - 整个插件子系统：`uv run pytest plugin/tests -q`；unit + integration：`uv run pytest -c plugin/tests/pytest.ini plugin/tests/unit plugin/tests/integration -q`
-- e2e 要显式打开：`uv run pytest -c plugin/tests/pytest.ini plugin/tests/e2e --run-plugin-e2e -q`（连已启动的实例时加 `PLUGIN_E2E_BASE_URL=http://127.0.0.1:48911/ui`）
+- `plugin/tests` 下目前没有浏览器 e2e 用例（`plugin/tests/e2e` 已删除）；`--run-plugin-e2e` 开关和 `plugin_e2e` 标记还保留，以后新加的 e2e 用例默认跳过，要加这个开关才跑。
 - 对内置插件跑仓库规范脚本时要显式传路径，例如 `uv run python scripts/check_async_blocking.py plugin/plugins/<id>`。很多规范脚本默认排除 `plugin/plugins`，因为那里可能放第三方代码。
 - hosted UI 全套检查目前只针对 MCP Adapter 的夹具：`scripts/check-hosted-ui.sh`。
 

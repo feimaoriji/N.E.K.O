@@ -14,11 +14,13 @@ from plugin._types.plugin_types import SCAFFOLDABLE_PLUGIN_TYPES
 
 from ..paths import CliDefaults
 from ..repo_action_migration import ActionFileStatus, migrate_github_actions
+from ..git_env import git_env
 from ..repo_state import git_output
 from ..templates import agent_kit
 from ..templates.generator import PluginSpec, generate_repo_support_files
 from ..core.plugin_source import load_plugin_source
 from ..core.project import create_project
+from . import release_cmd
 from ._resolve import parse_github_repository_remote
 
 _MARKET_PLUGIN_ID_RE = re.compile(r"^[a-z][a-z0-9_]*$")
@@ -518,15 +520,19 @@ def _existing_origin_url(plugin_dir: Path) -> str | None:
 
 
 def _git_command(plugin_dir: Path, arguments: str) -> str:
-    return f'git -C "{plugin_dir}" {arguments}'
+    return f"git -C {release_cmd._plugin_dir_argument(plugin_dir, '')} {arguments}"
+
+
+def _push_step(plugin_dir: Path) -> tuple[str, release_cmd.PushHint]:
+    """The push command, and the hint it came from for the placeholder note."""
+    hint = release_cmd._push_hint(_current_branch(plugin_dir))
+    return _git_command(plugin_dir, hint.command.removeprefix("git ")), hint
 
 
 def _current_branch(plugin_dir: Path) -> str:
-    branch = (
-        git_output(plugin_dir, "symbolic-ref", "--short", "-q", "HEAD")
-        if _has_own_repository(plugin_dir)
-        else None
-    )
+    # Not --short: it gives heads/main when a tag is also named main.
+    ref = git_output(plugin_dir, "symbolic-ref", "-q", "HEAD") if _has_own_repository(plugin_dir) else None
+    branch = ref.removeprefix("refs/heads/") if ref and ref.startswith("refs/heads/") else None
     return branch or "main"
 
 
@@ -565,11 +571,34 @@ def _print_push_next_step(plugin_dir: Path) -> None:
             "ブランチを push して上流ブランチを設定します：",
         )
     )
-    for command in [
-        *_first_commit_steps(plugin_dir),
-        _git_command(plugin_dir, f"push -u origin {_current_branch(plugin_dir)}"),
-    ]:
+    push, push_hint = _push_step(plugin_dir)
+    _print_git_commands(
+        plugin_dir,
+        [*_first_commit_steps(plugin_dir), push],
+        push_hint=push_hint,
+    )
+
+
+def _print_git_commands(
+    plugin_dir: Path, commands: list[str], *, push_hint: release_cmd.PushHint | None = None
+) -> None:
+    for command in commands:
         print(f"       {command}")
+    fill_in = release_cmd._placeholder_path(plugin_dir)
+    if fill_in and commands:
+        # The commands show "<plugin directory>": say which one it is.
+        print(
+            "       "
+            + _tri(
+                f"(plugin directory: {fill_in})",
+                f"（插件目录：{fill_in}）",
+                f"（プラグインディレクトリ：{fill_in}）",
+            )
+        )
+    if push_hint is not None and push_hint.fill_in is not None:
+        # Likewise for a branch name no Windows quoting keeps literal.
+        english, chinese, japanese = release_cmd._push_hint_notes(push_hint)
+        print("       " + _tri(english, chinese, japanese))
 
 
 def _gh_available() -> bool:
@@ -658,6 +687,8 @@ def _gh_create_repository(plugin_dir: Path, *, slug: str, private: bool) -> None
         completed = subprocess.run(
             ["gh", "repo", "create", slug, visibility, "--source", ".", "--remote", "origin"],
             cwd=plugin_dir,
+            # gh runs git in --source to add the remote.
+            env=git_env(),
             encoding="utf-8",
             errors="replace",
             stdout=subprocess.PIPE,
@@ -702,12 +733,16 @@ def _print_manual_repo_steps(plugin_dir: Path, *, repo_name: str) -> None:
             "その URL をコピーして origin に設定し、push します：",
         )
     )
-    for command in [
-        *_first_commit_steps(plugin_dir),
-        _git_command(plugin_dir, "remote add origin <repository-url>"),
-        _git_command(plugin_dir, f"push -u origin {_current_branch(plugin_dir)}"),
-    ]:
-        print(f"       {command}")
+    push, push_hint = _push_step(plugin_dir)
+    _print_git_commands(
+        plugin_dir,
+        [
+            *_first_commit_steps(plugin_dir),
+            _git_command(plugin_dir, f"remote add origin {release_cmd._REMOTE_PLACEHOLDER}"),
+            push,
+        ],
+        push_hint=push_hint,
+    )
 
 
 def _resolve_plugins_root(args: argparse.Namespace, *, defaults: CliDefaults) -> Path:
@@ -754,9 +789,14 @@ def _preflight_git_request(target_dir: Path, *, initialize_git: bool, remote: st
 
 
 def _existing_repository_remote_message(target_dir: Path, remote: str) -> str:
+    remote_argument = release_cmd._shell_argument(remote, release_cmd._REMOTE_PLACEHOLDER)
+    # Name what a placeholder stands for, as for the directory.
+    remote_note = f" (repository URL: {remote})" if remote_argument == release_cmd._REMOTE_PLACEHOLDER else ""
     return (
         "--remote can only be used when initializing a new git repository; "
-        f"to add origin to the existing one run: {_git_command(target_dir, f'remote add origin {remote}')}"
+        "to add origin to the existing one run: "
+        f"{_git_command(target_dir, f'remote add origin {remote_argument}')}"
+        f"{release_cmd._placeholder_note(target_dir)}{remote_note}"
     )
 
 
@@ -765,6 +805,7 @@ def _run_git(command: list[str], *, cwd: Path) -> None:
         subprocess.run(
             ["git", *command],
             cwd=cwd,
+            env=git_env(),
             check=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

@@ -81,6 +81,13 @@ class RpcDeadlineExceededError(TimeoutError):
     code = "DEADLINE_EXCEEDED"
 
 
+class RpcDeadlineExpiredBeforeSendError(RpcDeadlineExceededError):
+    """The budget expired before the request was handed to the transport:
+    the peer never received it, so nothing was applied there."""
+
+    sent = False
+
+
 class RpcTransportError(RuntimeError):
     code = "TRANSPORT_ERROR"
 
@@ -156,6 +163,18 @@ class RpcRemoteError(RuntimeError):
         else:
             self.code, self.message, self.details = "REQUEST_FAILED", str(error), None
         super().__init__(self.message)
+
+
+def remote_error_details(exc: BaseException) -> dict[str, object]:
+    """Details the peer attached to the remote error that caused ``exc``.
+
+    Callers merge these under their own identifying keys, so local values such
+    as ``plugin_id`` always win over what the peer reported.
+    """
+    cause = exc.__cause__
+    if isinstance(cause, RpcRemoteError) and isinstance(cause.details, Mapping):
+        return dict(cause.details)
+    return {}
 
 
 @dataclass
@@ -252,6 +271,21 @@ def current_request_id() -> str | None:
     return parent.request_id
 
 
+def narrow_scope_deadline(deadline: float) -> None:
+    """Lower the active invocation's deadline to ``deadline`` if that is earlier.
+
+    Call it inside the ``request_scope`` opened for the invocation whose
+    deadline this is: the scope object is changed in place, so tasks that
+    already share it see the new deadline too. It only ever moves the deadline
+    earlier. A closed or missing scope is left alone.
+    """
+    current = _scope.get()
+    if current is None or current.closed:
+        return
+    if current.deadline is None or deadline < current.deadline:
+        current.deadline = deadline
+
+
 @contextmanager
 def request_scope(request: Mapping[str, Any]):
     """Carry one local control call's deadline and trace into nested requests."""
@@ -335,6 +369,10 @@ class RpcPeer:
             request["_request_deadline_monotonic"] = deadline
         loop = asyncio.get_running_loop()
         future = loop.create_future()
+        # Set just before the send starts, so a request whose send was started
+        # but not finished counts as sent (the safe side); while it is False a
+        # deadline means the peer never saw the request.
+        send_started = False
         with self._lock:
             if self._closed:
                 raise RpcClosedError("Plugin RPC connection is closed")
@@ -343,12 +381,14 @@ class RpcPeer:
             self._pending[request_id] = loop, future
 
         async def exchange():
+            nonlocal send_started
             if future.done():
                 return future.result()
             budget = remaining_budget(timeout, deadline)
             if budget is not None and budget <= 0:
-                raise RpcDeadlineExceededError("Request deadline expired before send")
+                raise RpcDeadlineExpiredBeforeSendError("Request deadline expired before send")
             request["timeout"] = budget
+            send_started = True
             send_task = asyncio.create_task(self._send(request, budget))
             try:
                 await asyncio.wait(
@@ -394,6 +434,15 @@ class RpcPeer:
                         "code": "TRANSPORT_TIMEOUT",
                         "message": f"{operation} transport timed out",
                     }
+                ) from None
+            if not send_started:
+                # The peer never saw this request: nothing to cancel there.
+                self._logger.warning(
+                    f"RPC not sent, deadline expired: operation={operation}, request_id={request_id}, "
+                    f"trace_id={request['_rpc_trace_id']}"
+                )
+                raise RpcDeadlineExpiredBeforeSendError(
+                    f"{operation} not sent: the request deadline expired before send"
                 ) from None
             self._logger.error(
                 f"RPC timed out: operation={operation}, request_id={request_id}, "

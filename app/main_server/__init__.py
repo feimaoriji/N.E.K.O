@@ -34,6 +34,10 @@ _repo_root = os.path.dirname(
 if sys.path[0:1] != [_repo_root]:
     sys.path.insert(0, _repo_root)
 
+# Takes the tool registration credential out of the environment before this
+# process starts any child process.
+from utils import tool_registration_credential as _tool_registration_credential  # noqa: F401,E402
+
 # Wire DI bindings (config._runtime resolvers ← utils.language_utils /
 # utils.tokenize). Under launcher this is also done by app/__init__.py's
 # side effect when ``from app import main_server`` runs. The explicit call is
@@ -127,6 +131,7 @@ from utils.logger_config import install_httpx_filter, setup_logging  # noqa: E40
 from utils.ssl_env_diagnostics import probe_ssl_environment, write_ssl_diagnostic  # noqa: E402
 from utils.asyncio_executor import configure_default_executor  # noqa: E402
 from utils.asgi_body_limit import InboundBodySizeLimitMiddleware  # noqa: E402
+from utils.http.knowledge_proxy import PACK_BODY_MAX_BYTES  # noqa: E402
 from utils.avatar_tool_store import AVATAR_TOOL_MAX_MULTIPART_BODY_BYTES  # noqa: E402
 from utils.host_origin_guard import HostOriginGuardMiddleware  # noqa: E402
 
@@ -277,23 +282,31 @@ def initialize_steamworks(*, quiet: bool = False):
 def ensure_steamworks_initialized():
     """Retry Steamworks initialization after Steam is opened post-startup."""
     global steamworks
+    from utils.steam_state import (
+        get_steamworks_generation,
+        publish_if_generation_unchanged,
+    )
+
     if steamworks is not None:
         return steamworks
 
+    generation = get_steamworks_generation()
     logger.debug("尝试重新初始化 Steamworks...")
-    steamworks = initialize_steamworks(quiet=True)
-    try:
-        from main_routers.shared_state import set_steamworks
+    handle = initialize_steamworks(quiet=True)
 
-        set_steamworks(steamworks)
-    except Exception as exc:
-        logger.debug(
-            "Steamworks shared-state update failed during retry: %s", exc, exc_info=True
-        )
+    def _publish() -> None:
+        global steamworks
+        steamworks = handle
 
-    if steamworks is not None:
+    # A shutdown/reset during init bumps the generation. Dropping the result
+    # then keeps it out of this module global; otherwise the next retry would
+    # return it from the check above and ensure_steamworks() would install it.
+    # ensure_steamworks() applies the same guard to the shared cache.
+    if not publish_if_generation_unchanged(generation, _publish):
+        return None
+    if handle is not None:
         get_default_steam_info()
-    return steamworks
+    return handle
 
 
 def get_default_steam_info():
@@ -384,10 +397,11 @@ async def _request_memory_server_shutdown() -> None:
     """Request memory_server shutdown after main_server has finished its own cleanup."""
     try:
         from config import MEMORY_SERVER_PORT
+        from utils.internal_http_client import get_internal_http_client
 
         shutdown_url = f"http://127.0.0.1:{MEMORY_SERVER_PORT}/shutdown"
-        async with httpx.AsyncClient(timeout=1, proxy=None, trust_env=False) as client:
-            response = await client.post(shutdown_url)
+        client = get_internal_http_client()
+        response = await client.post(shutdown_url, timeout=1.0)
         if response.status_code == 200:
             logger.info("已向memory_server发送关闭信号")
         else:
@@ -598,6 +612,14 @@ def _is_main_limited_mode_allowed_path(path: str, method: str) -> bool:
     )
 
 
+# Register the importer before the startup middleware: Starlette wraps earlier
+# registrations with later ones. Storage selection must reject the request
+# before the importer acquires a writer, recovers transactions or reads a body.
+# The existing Host/instance/global-body guards below remain outside both.
+from main_routers.model_market_router import ModelImportBodyGuard
+app.add_middleware(ModelImportBodyGuard, config_getter=lambda: _config_manager)
+
+
 @app.middleware("http")
 async def main_storage_limited_mode_guard(request: Request, call_next):
     if _runtime_startup_init_completed or not _main_runtime_limited_mode_enabled:
@@ -639,22 +661,55 @@ def _avatar_tool_multipart_preflight(scope):
     return _validate_local_mutation_request(request)
 
 
+# Work in the guard runs off-loop; Monitor only consumes read-only metadata.
+from app.model_workshop_static import ModelWorkshopRequestGate
+app.add_middleware(ModelWorkshopRequestGate, config_getter=lambda: _config_manager)
+
+
+def _emote_template_multipart_preflight(scope):
+    if scope.get("path", "").rstrip("/") == "/api/emote-maker/export/file":
+        from main_routers.emote_template_router import _reject_unscoped_export
+
+        return _reject_unscoped_export(Request(scope))
+    return None
+
 # Global nonmultipart requests retain 16 MiB Content-Length guards. Custom-prop
 # POST/PUT also check local access, CSRF/origin, and aggregate size before FastAPI
 # multipart parsing; receive-byte counting covers missing/untrusted Content-Length.
 # External memory import preview/commit upload the archive as base64 inside JSON: those two
-# exact paths get the archive cap's base64 size (4/3) plus 1 MiB of JSON headroom; every
-# other route stays at 16 MiB.
+# exact paths get the archive cap's base64 size (4/3) plus 1 MiB of JSON headroom.
+# Both guards share the raw knowledge ZIP limits; every other route stays at 16 MiB.
+from main_routers.emote_template_router import MAX_MULTIPART_BODY_BYTES as EMOTE_MAX_MULTIPART_BODY_BYTES
+from main_routers.workshop_router.preview_cards import (  # noqa: E402
+    WORKSHOP_PREVIEW_MAX_MULTIPART_BODY_BYTES,
+)
+from utils.screenshot_store import MAX_REQUEST_BODY_BYTES as SCREENSHOT_MAX_REQUEST_BODY_BYTES
+
+_non_multipart_body_limits = {
+    "/api/public-knowledge/packs/import": PACK_BODY_MAX_BYTES,
+    "/market/knowledge/packs/import": PACK_BODY_MAX_BYTES,
+    "/api/memory/external_import/preview": EXTERNAL_IMPORT_MAX_REQUEST_BODY_BYTES,
+    "/api/memory/external_import/commit": EXTERNAL_IMPORT_MAX_REQUEST_BODY_BYTES,
+    "/api/screenshot/save": SCREENSHOT_MAX_REQUEST_BODY_BYTES,
+}
 app.add_middleware(
     InboundBodySizeLimitMiddleware,
-    json_path_limits={
-        "/api/memory/external_import/preview": EXTERNAL_IMPORT_MAX_REQUEST_BODY_BYTES,
-        "/api/memory/external_import/commit": EXTERNAL_IMPORT_MAX_REQUEST_BODY_BYTES,
-    },
+    json_path_limits=_non_multipart_body_limits,
     multipart_path_prefix="/api/avatar-tools",
     multipart_methods=("POST", "PUT"),
     max_multipart_body_bytes=AVATAR_TOOL_MAX_MULTIPART_BODY_BYTES,
     multipart_preflight=_avatar_tool_multipart_preflight,
+    multipart_path_limits={
+        "/api/steam/workshop/upload-preview-image": WORKSHOP_PREVIEW_MAX_MULTIPART_BODY_BYTES,
+    },
+)
+app.add_middleware(
+    InboundBodySizeLimitMiddleware,
+    json_path_limits=_non_multipart_body_limits,
+    multipart_path_prefix="/api/emote-maker",
+    multipart_methods=("POST",),
+    max_multipart_body_bytes=EMOTE_MAX_MULTIPART_BODY_BYTES,
+    multipart_preflight=_emote_template_multipart_preflight,
 )
 # Registered after the body guard so it is the outermost ASGI middleware and
 # rejects DNS-rebinding Host values before any HTTP or WebSocket route runs.
@@ -697,6 +752,7 @@ from .web_app import (  # noqa: F401
     live2d_router,
     memory_router,
     mmd_router,
+    model_market_router,
     music_router,
     pages_router,
     pngtuber_router,
@@ -1155,16 +1211,23 @@ async def _ensure_main_server_runtime_initialized(*, reason: str) -> bool:
             _runtime_startup_init_completed = True
             _disable_main_storage_limited_mode()
 
-            # Start heavyweight lazy-module background warmup after runtime init, preimporting genai/mcp,
-            # translatepy, and router dependencies before first use. Avoid early on_startup
-            # placement, which competes for GIL with critical runtime initialization.
+            # Shared success point for both the direct startup and the deferred
+            # storage barrier: only here is the final storage root known.
             try:
-                from utils.module_warmup import (
-                    MAIN_SERVER_WARMUP,
-                    start_background_warmup,
-                )
+                from utils.screenshot_store import start_screenshot_janitor
 
-                start_background_warmup(MAIN_SERVER_WARMUP, label="main")
+                start_screenshot_janitor(_config_manager)
+            except Exception as _e:
+                logger.warning("[screenshot] cleanup janitor start failed: %s", _e)
+
+            # Start heavyweight lazy-module background warmup after runtime init, preimporting the
+            # SDKs the current config can reach (genai/mcp, router dependencies) before
+            # first use. Avoid early on_startup placement, which competes for GIL with critical
+            # runtime initialization.
+            try:
+                from utils.module_warmup import start_main_server_warmup
+
+                start_main_server_warmup()
             except Exception as _warmup_exc:
                 logger.debug(f"[warmup] main_server warmup not started: {_warmup_exc}")
 
@@ -1290,6 +1353,7 @@ async def on_startup():
             release_storage_startup_barrier=release_storage_startup_barrier,
         )
         set_steamworks_initializer(ensure_steamworks_initialized)
+        _register_legacy_vision_notice(role_state)
         try:
             from .voice_identity_runtime import initialize_voice_identity_runtime
 
@@ -1376,9 +1440,31 @@ async def on_shutdown():
             except Exception as e:
                 logger.debug(f"loop stall watchdog stop failed: {e}")
             _loop_stall_watchdog = None
+        # A model commit may outlive its awaiter. Finish real I/O before any
+        # shutdown cancellation is propagated or storage ownership is released.
+        from services.model_workshop.runtime import close_all as close_model_workshop
+        from services.model_workshop.tasks import _drain_sync as drain_model_workshop_io
+        workshop_shutdown_cancellation = None
+        # Stop network receivers before releasing the installer's root owner;
+        # a disconnected HTTP caller does not own these accepted background jobs.
+        from main_routers.model_market_router import connected_downloads
+        try:
+            await connected_downloads.close()
+        except asyncio.CancelledError as exc:
+            workshop_shutdown_cancellation = exc
+        except Exception as exc:
+            logger.error("model market download shutdown failed: %s", exc)
+        try:
+            await drain_model_workshop_io(close_model_workshop)
+        except asyncio.CancelledError as exc:
+            # The worker has finished; carry cancellation through the existing
+            # cleanup sequence rather than skipping other services' shutdown.
+            workshop_shutdown_cancellation = exc
+        except Exception as exc:
+            logger.error("model workshop shutdown failed: %s", exc)
         # Isolate each step's failure; after first caller cancellation share 8 s including cancellation grace.
         # Skip subsequent async steps only on total-budget exhaustion, then reraise the first cancellation.
-        shutdown_cancellation: asyncio.CancelledError | None = None
+        shutdown_cancellation: asyncio.CancelledError | None = workshop_shutdown_cancellation
         cancellation_budget = _ShutdownCancellationBudget()
         # Finalize visits first: seal uploads before finalized state, without leave, within VISIT_SHUTDOWN_BUDGET_S;
         # expiry cannot block later hooks, and unfinished work remains for startup backfill.
@@ -1418,6 +1504,22 @@ async def on_shutdown():
             pending_cancellation=shutdown_cancellation,
             cancellation_budget=cancellation_budget,
         )
+
+        # Theme Studio starts lazily, so there may be nothing to stop. When it
+        # did start: stop the schedule thread and let a write in progress finish
+        # (bounded; every write is atomic, so a timeout leaves no partial file).
+        try:
+            from theme_studio import shutdown_service_async as _theme_studio_shutdown
+
+            shutdown_cancellation = await _run_shutdown_step(
+                lambda: _theme_studio_shutdown(3.0),
+                what="theme studio shutdown",
+                deadline_monotonic=time.monotonic() + 3.5,
+                pending_cancellation=shutdown_cancellation,
+                cancellation_budget=cancellation_budget,
+            )
+        except Exception as e:
+            logger.debug(f"theme studio shutdown failed: {e}")
 
         # Wait for preload tasks if still running.
         if _preload_task:
@@ -1704,6 +1806,43 @@ async def on_shutdown():
         except Exception as e:
             logger.debug(f"external_http_client 清理失败: {e}", exc_info=True)
 
+        # Close pooled LLM and decision httpx clients owned by this loop
+        # unless a merged-mode host owns the shared loop and closes them after
+        # Main, Memory, and Agent have all stopped.
+        try:
+            from utils.http.pool_utils import is_loop_pool_cleanup_deferred
+
+            defer_pool_cleanup = is_loop_pool_cleanup_deferred()
+        except Exception:
+            defer_pool_cleanup = False
+
+        if not defer_pool_cleanup:
+            try:
+                from utils.llm_client.warm_pool import close_warm_chat_llms
+
+                shutdown_cancellation = await _run_shutdown_step(
+                    close_warm_chat_llms,
+                    what="llm_warm_pool 清理",
+                    deadline_monotonic=time.monotonic() + 2.0,
+                    pending_cancellation=shutdown_cancellation,
+                    cancellation_budget=cancellation_budget,
+                )
+            except Exception as e:
+                logger.debug(f"llm_warm_pool 清理失败: {e}", exc_info=True)
+
+            try:
+                from utils.decision_client.adapters import aclose_decision_http_clients
+
+                shutdown_cancellation = await _run_shutdown_step(
+                    aclose_decision_http_clients,
+                    what="decision_http_client 清理",
+                    deadline_monotonic=time.monotonic() + 2.0,
+                    pending_cancellation=shutdown_cancellation,
+                    cancellation_budget=cancellation_budget,
+                )
+            except Exception as e:
+                logger.debug(f"decision_http_client 清理失败: {e}", exc_info=True)
+
         if shutdown_cancellation is not None:
             raise shutdown_cancellation
 
@@ -1817,3 +1956,24 @@ from .process_utils import (  # noqa: F401
     find_preview_image_in_folder,
     get_folder_size,
 )
+
+
+def _register_legacy_vision_notice(role_state) -> None:
+    """Show the legacy-vision deprecation notice on every connected character page."""
+    from utils.legacy_vision import register_notice_sink
+
+    async def _broadcast(message: str) -> bool:
+        delivered = False
+        for rs in list(role_state.values()):
+            manager = getattr(rs, "session_manager", None)
+            send_status = getattr(manager, "send_status", None)
+            if send_status is None:
+                continue
+            try:
+                # send_status reports whether the page's socket took it.
+                delivered = bool(await send_status(message)) or delivered
+            except Exception as exc:  # noqa: BLE001 - one closed page must not block the rest
+                logger.debug("legacy vision notice not delivered: %s", exc)
+        return delivered
+
+    register_notice_sink(_broadcast)

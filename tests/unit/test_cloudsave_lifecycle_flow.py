@@ -34,6 +34,8 @@ def _role_state_from_session_managers(session_managers: dict) -> dict:
 import pytest
 
 from utils.cloudsave_autocloud import CloudSaveManager
+
+
 from utils.cloudsave_runtime import bootstrap_local_cloudsave_environment
 from utils.cloudsave_runtime import export_cloudsave_character_unit
 from utils.cloudsave_runtime import import_cloudsave_character_unit
@@ -45,6 +47,19 @@ from utils.steam_cloud_bundle import (
 )
 from utils.config_manager import ConfigManager
 from utils.file_utils import atomic_write_json
+
+
+@pytest.fixture(autouse=True)
+def _isolate_model_workshop_shutdown(monkeypatch):
+    """Keep real Main shutdown from stopping the next test's model admission."""
+    from services.model_workshop import runtime
+
+    # Main's N3 shutdown now drains this service too. Exercise that real step
+    # against an empty owned registry, then restore the prior process state.
+    monkeypatch.setattr(runtime, "_services", {})
+    monkeypatch.setattr(runtime, "_stopped", False)
+    yield
+    runtime.close_all()
 
 
 def _make_config_manager(tmp_root: Path):
@@ -301,6 +316,20 @@ def test_full_cloudsave_chain_runtime_snapshot_steam_cloud_and_manual_apply():
         assert remote_meta_v2["manifest_fingerprint"] == manifest_b["fingerprint"]
 
 
+@contextlib.contextmanager
+def _isolate_main_limited_mode(main_server):
+    """Restore main_server's limited-mode globals after a test drives on_startup().
+
+    on_startup() and runtime init rewrite these module globals through
+    ``global`` assignments. Without this, a test that leaves the server in
+    limited mode makes every later request through the real ``main_server.app``
+    in the same pytest worker answer 409.
+    """
+    with patch.object(main_server, "_main_runtime_limited_mode_enabled", False), \
+         patch.object(main_server, "_main_runtime_limited_mode_reason", ""):
+        yield
+
+
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_main_server_manual_startup_performs_fallback_import_and_continues_boot():
@@ -338,6 +367,7 @@ async def test_main_server_manual_startup_performs_fallback_import_and_continues
         # This storage test does not own optional sync work on its temporary loop.
         stack.enter_context(patch("services.chat_sync.runtime.schedule_desktop_chat_sync_start"))
         stack.enter_context(patch.object(main_server, "_IS_MAIN_PROCESS", True))
+        stack.enter_context(_isolate_main_limited_mode(main_server))
         stack.enter_context(patch.object(main_server, "_runtime_startup_init_completed", False))
         stack.enter_context(patch.object(main_server, "_preload_task", None))
         stack.enter_context(patch.object(main_server, "agent_event_bridge", None))
@@ -755,6 +785,7 @@ async def test_main_server_startup_aborts_when_root_mode_persist_fails():
         stack.enter_context(patch.object(main_server, "_IS_MAIN_PROCESS", True))
         stack.enter_context(patch.object(main_server, "_runtime_startup_init_completed", False))
         stack.enter_context(patch.object(main_server, "_preload_task", None))
+        stack.enter_context(_isolate_main_limited_mode(main_server))
         stack.enter_context(patch.object(main_server, "agent_event_bridge", None))
         stack.enter_context(patch.object(main_server, "_config_manager", fake_config_manager))
         stack.enter_context(
@@ -812,7 +843,8 @@ async def test_main_server_startup_stays_limited_when_storage_barrier_is_blockin
 
     sentinel_templates = object()
 
-    with patch.dict(shared_state._state, {"templates": shared_state._UNSET}), \
+    with _isolate_main_limited_mode(main_server), \
+         patch.dict(shared_state._state, {"templates": shared_state._UNSET}), \
          patch.object(main_server, "_IS_MAIN_PROCESS", True), \
          patch.object(main_server, "templates", sentinel_templates), \
          patch.object(main_server, "role_state", {}), \
@@ -822,6 +854,14 @@ async def test_main_server_startup_stays_limited_when_storage_barrier_is_blockin
          patch.object(main_server, "_ensure_main_server_runtime_initialized", AsyncMock()) as mock_ensure_runtime:
         await main_server.on_startup()
         assert shared_state.get_templates() is sentinel_templates
+        assert main_server._main_runtime_limited_mode_enabled is True
+        assert main_server._main_runtime_limited_mode_reason == "selection_required"
+
+    # Leaving limited mode set would 409 later tests that use the real app.
+    assert (
+        main_server._main_runtime_limited_mode_enabled,
+        main_server._main_runtime_limited_mode_reason,
+    ) == (False, "")
 
     mock_ensure_runtime.assert_not_awaited()
     mock_start_workers.assert_not_called()
@@ -1167,6 +1207,61 @@ async def test_memory_server_startup_stays_limited_when_storage_barrier_is_block
         await memory_server.startup_event_handler()
 
     mock_ensure_runtime.assert_not_awaited()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_memory_server_startup_logs_identity_even_in_limited_mode(tmp_path):
+    from app import memory_server
+    from config import APP_VERSION
+
+    cm = SimpleNamespace(app_docs_dir=tmp_path, memory_dir=tmp_path / "memory")
+    with patch.object(memory_server.runtime, "_config_manager", cm), \
+         patch.object(memory_server.runtime, "get_storage_startup_blocking_reason", Mock(return_value="selection_required")), \
+         patch.object(memory_server.runtime, "ensure_memory_server_runtime_initialized", AsyncMock()), \
+         patch.object(memory_server.runtime, "logger") as mock_logger:
+        await memory_server.startup_event_handler()
+
+    identity_calls = [
+        c for c in mock_logger.info.call_args_list
+        if c.args and str(c.args[0]).startswith("[Memory] N.E.K.O ")
+    ]
+    assert len(identity_calls) == 1
+    args = identity_calls[0].args
+    assert args[1] == APP_VERSION
+    assert args[2] == "startup"
+    assert isinstance(args[3], bool)
+    assert args[5] == tmp_path
+    assert args[6] == tmp_path / "memory"
+    mock_logger.warning.assert_not_called()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("initialized, expected_lines", [(True, 1), (False, 0)])
+async def test_memory_server_continue_startup_relogs_identity_after_init(tmp_path, initialized, expected_lines):
+    """When a limited-mode boot is released, the identity line is logged again
+    with stage=continue to mark the release moment — but only when this call
+    actually initialized the runtime."""
+    from app import memory_server
+
+    cm = SimpleNamespace(app_docs_dir=tmp_path, memory_dir=tmp_path / "memory")
+    with patch.object(memory_server.runtime, "_config_manager", cm), \
+         patch.object(memory_server.runtime, "_memory_storage_blocked_after_init", False), \
+         patch.object(memory_server.runtime, "get_storage_startup_blocking_reason", Mock(return_value=None)), \
+         patch.object(memory_server.runtime, "ensure_memory_server_runtime_initialized", AsyncMock(return_value=initialized)), \
+         patch.object(memory_server.runtime, "logger") as mock_logger:
+        result = await memory_server.continue_storage_startup(None)
+
+    assert result == {"ok": True, "initialized": initialized}
+    identity_calls = [
+        c for c in mock_logger.info.call_args_list
+        if c.args and str(c.args[0]).startswith("[Memory] N.E.K.O ")
+    ]
+    assert len(identity_calls) == expected_lines
+    if identity_calls:
+        args = identity_calls[0].args
+        assert args[2] == "continue"
 
 
 @pytest.mark.unit

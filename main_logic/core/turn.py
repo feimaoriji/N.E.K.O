@@ -1522,21 +1522,36 @@ class TurnMixin:
             self._stand_down_reply_turn(reply_turn)
             return
 
-        if self._takeover_active:
-            logger.info("[%s] session takeover active: dropping ordinary realtime response completion", self.lanlan_name)
-            await self._clear_tts_pipeline()
-            self._pending_turn_meta = None
-            self._reset_ai_turn_buffer()
-            self._discarded_turn_open = False
-            self._active_text_request_id = None
-            return
-
         if reply_turn is None:
             active_request_id = self._active_text_request_id
             tts_expected_speech_id = None
         else:
             active_request_id = reply_turn.request_id
             tts_expected_speech_id = reply_turn.speech_id
+
+        if self._takeover_active:
+            logger.info("[%s] session takeover active: dropping ordinary realtime response completion", self.lanlan_name)
+            owns_speech = reply_turn is None or self.current_speech_id == reply_turn.speech_id
+            expected_speech_id = self.current_speech_id if owns_speech else None
+            # Release the old turn before either await can admit a successor.
+            if reply_turn is None or getattr(self, "_pending_turn_meta", None) is reply_turn.meta:
+                self._pending_turn_meta = None
+            if owns_speech:
+                self._reset_ai_turn_buffer()
+                self._discarded_turn_open = False
+            if reply_turn is not None:
+                reply_turn.turn_ended = True
+            if self._active_text_request_id == active_request_id:
+                self._active_text_request_id = None
+            try:
+                if owns_speech:
+                    await self._clear_tts_pipeline(
+                        still_owned=lambda: self.current_speech_id == expected_speech_id,
+                    )
+            finally:
+                if active_request_id:
+                    await self._send_turn_abandoned(active_request_id)
+            return
 
         if self.use_tts and self.tts_thread and self.tts_thread.is_alive():
             logger.info("📨 Response complete (LLM 回复结束)")
@@ -2106,8 +2121,10 @@ class TurnMixin:
             return
         # The user's own words of the turn now starting; the dispatch tool
         # passes them on with the task (plugins read them as
-        # ``_ctx.latest_user_request``).
-        self._latest_user_utterance = cleaned
+        # ``_ctx.latest_user_request``). Preserve raw leading indentation so
+        # downstream Markdown/code-block grounding sees the exact lines while
+        # the plugin bus event still publishes ``cleaned``.
+        self._latest_user_utterance = text
         published_at = time.time() if ts is None else ts
         event_id = uuid4().hex
         # Plugin conversations bus: original user wording, paired with _publish_ai_message_to_plugin_bus;
@@ -2749,6 +2766,11 @@ class TurnMixin:
             user_message["source"] = source_value
         if isinstance(metadata, dict) and metadata:
             user_message["metadata"] = metadata
+        live_vision_recent = getattr(self, "_live_vision_recent", None)
+        if record_transcript_text and callable(live_vision_recent) and live_vision_recent() is True:
+            # Said while the screen or camera was shared: memory notes it on
+            # the stored line (cross_server), nothing else reads it.
+            user_message["live_vision"] = True
         if not is_voice_source and self._active_text_request_id:
             user_message["request_id"] = self._active_text_request_id
         raw_source = chat_input_source if chat_input_source is not None else source_value
