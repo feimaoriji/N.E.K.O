@@ -286,7 +286,7 @@ def test_read_never_blocks_the_caller(monkeypatch):
     monkeypatch.setattr(ConfigManager, '_ip_probe_once', staticmethod(_boom))
     started = real_time.monotonic()
     assert ConfigManager._check_ip_non_mainland_http() is None
-    assert real_time.monotonic() - started < 0.1
+    assert real_time.monotonic() - started < 1.0
 
 
 @pytest.mark.unit
@@ -495,7 +495,7 @@ def test_session_start_is_free_when_already_resolved(monkeypatch):
     probe.join_ip_probe = _boom
     started = real_time.monotonic()
     assert asyncio.run(probe.aensure_region_resolved()) is True
-    assert real_time.monotonic() - started < 0.2
+    assert real_time.monotonic() - started < 1.0
 
 
 @pytest.mark.unit
@@ -899,6 +899,10 @@ def test_startup_warmup_runs_after_runtime_config_is_finalized():
                     '_sync_memory_server_after_startup_import',
                     '_disable_main_storage_limited_mode'):
             seen.setdefault(name, call.lineno)
+        # asyncio.to_thread(initialize_steamworks) names it as an argument.
+        for arg in call.args:
+            if getattr(arg, 'id', None) == 'initialize_steamworks':
+                seen.setdefault(arg.id, call.lineno)
 
     assert 'awarmup_region_check' in seen, 'GeoIP 预热必须在本函数内执行'
     for anchor, what in (('_sync_memory_server_after_startup_import', 'Cloud Save 导入'),

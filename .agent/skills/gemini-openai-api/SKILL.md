@@ -12,7 +12,7 @@ Gemini 提供 OpenAI 兼容端点，可作为辅助 API 使用。
 > `temperature` 字段（包括 `generation_config` / `extra_body` 里的），由模型用
 > 自己的默认值；`create_chat_llm` / `ChatOpenAI` 也没有这个参数。守门见
 > `scripts/check_no_temperature.py`（CI 必拦）。例外：Gemini Live 的
-> `generation_config` 和 Gemini 语音识别本身接收 temperature，已在守卫的
+> 会话连接配置和 Gemini 语音识别本身接收 temperature，已在守卫的
 > `EXEMPTIONS` 里写明理由。`extra_body`（控制 thinking）/
 > `max_completion_tokens` / `timeout` / `max_retries` 这类参数继续按需配置。
 
@@ -26,7 +26,7 @@ https://generativelanguage.googleapis.com/v1beta/openai/
 
 | 用途                          | 推荐模型                   |
 |-------------------------------|---------------------------|
-| Agent                       | `gemini-3.8-flash`        |
+| Agent                       | `gemini-4-hydrogen`       |
 | Emotion Analysis              | `gemini-3.5-flash-lite`   |
 
 ## 控制 Thinking
@@ -118,11 +118,11 @@ if result_text.startswith("```"):
   "name": "Gemini（Google）",
   "description": "智能和性价比极高的辅助模型，国内版不支持",
   "openrouter_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
-  "conversation_model": "gemini-3.1-flash-lite",
-  "memory_model": "gemini-3.1-flash-lite",
+  "conversation_model": "gemini-3.5-flash-lite",
+  "memory_model": "gemini-3.5-flash-lite",
   "recognition_model": "gemini-3.5-flash-lite",
-  "vision_model": "gemini-3.1-flash-lite",
-  "agent_model": "gemini-3.8-flash"
+  "vision_model": "gemini-3.5-flash-lite",
+  "agent_model": "gemini-4-hydrogen"
 }
 ```
 

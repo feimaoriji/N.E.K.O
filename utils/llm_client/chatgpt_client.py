@@ -14,6 +14,8 @@ from utils.http.url import same_endpoint
 from .messages import LLMResponse, LLMStreamChunk
 from .openai_client import ChatOpenAI
 
+_orphan_close_tasks: set[asyncio.Future[Any]] = set()
+
 
 class ChatGPTResponseError(RuntimeError):
     """A terminal plan/inference failure; not eligible for automatic chat retries."""
@@ -114,12 +116,23 @@ class ResponseState:
         if kind in ("response.failed", "response.incomplete", "error") and not limited:
             response = event.get("response") or {}
             error = response.get("error") or event.get("error") or {}
-            code = str(error.get("code") or event.get("code") or kind)
+            incomplete_reason = str((response.get("incomplete_details") or {}).get("reason") or "")
+            code = str(error.get("code") or incomplete_reason or event.get("code") or kind)
             # Only known codes are exposed; upstream messages can contain input.
             if code.startswith("subscription_sharing_"):
                 raise ChatGPTResponseError(
                     "ChatGPT plan usage is unavailable or its limit was reached. Check ChatGPT Settings → Usage.",
                     status_code=429,
+                )
+            lowered_code = f"{code} {incomplete_reason}".lower()
+            if any(marker in lowered_code for marker in ("content_filter", "content_policy", "safety")):
+                reason_detail = (
+                    code
+                    if any(marker in code.lower() for marker in ("content_filter", "content_policy", "safety"))
+                    else (incomplete_reason or code)
+                )
+                raise ChatGPTResponseError(
+                    f"ChatGPT blocked the response due to {reason_detail}."
                 )
             raise ChatGPTResponseError(
                 "ChatGPT did not complete the response. Try again or check the selected model."
@@ -361,7 +374,10 @@ class ChatChatGPT(ChatOpenAI):
                 status_code=429,
             ) from None
 
-    async def astream(self, messages: Any, **overrides):
+    async def astream(self, messages: Any, *, before_cache_retry=None, **overrides):
+        # ``before_cache_retry`` (see ChatOpenAI.astream) has nothing to guard:
+        # this client never resends a request on its own.
+        del before_cache_retry
         state = ResponseState()
         events = self._events(messages, **overrides)
         try:
@@ -456,6 +472,8 @@ async def acreate_chatgpt_client(**kwargs) -> ChatChatGPT:
     except asyncio.CancelledError:
         def close_orphan(task):
             if not task.cancelled() and task.exception() is None:
-                asyncio.ensure_future(task.result().aclose())
+                close_task = asyncio.ensure_future(task.result().aclose())
+                _orphan_close_tasks.add(close_task)
+                close_task.add_done_callback(_orphan_close_tasks.discard)
         construction.add_done_callback(close_orphan)
         raise

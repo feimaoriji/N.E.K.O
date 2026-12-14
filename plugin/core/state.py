@@ -17,13 +17,18 @@ from typing import Any, Callable, Deque, Dict, List, Optional, Set
 
 from plugin._types.events import EventHandler
 from plugin.logging_config import get_logger
-from plugin.settings import (
-    EVENT_QUEUE_MAX,
-    LIFECYCLE_QUEUE_MAX,
-    MESSAGE_PLANE_STORE_MAXLEN,
-    MESSAGE_QUEUE_MAX,
+from plugin.core.child_settings import (
+    get_event_queue_max as _get_event_queue_max,
+    get_lifecycle_queue_max as _get_lifecycle_queue_max,
+    get_message_plane_store_maxlen as _get_message_plane_store_maxlen,
+    get_message_queue_max as _get_message_queue_max,
     resolve_message_plane_rpc_endpoint,
 )
+
+EVENT_QUEUE_MAX = _get_event_queue_max()
+LIFECYCLE_QUEUE_MAX = _get_lifecycle_queue_max()
+MESSAGE_PLANE_STORE_MAXLEN = _get_message_plane_store_maxlen()
+MESSAGE_QUEUE_MAX = _get_message_queue_max()
 
 try:
     import zmq
@@ -720,20 +725,34 @@ class GlobalState:
         with self._plugin_downlink_senders_lock:
             return self._plugin_downlink_senders.get(pid)
 
-    def remove_downlink_sender(self, plugin_id: str) -> None:
+    def remove_downlink_sender(
+        self,
+        plugin_id: str,
+        *,
+        expected_sender: Any = None,
+        host_instance_id: str | None = None,
+    ) -> None:
         pid = str(plugin_id).strip()
         if not pid:
             return
         with self._plugin_downlink_senders_lock:
-            self._plugin_downlink_senders.pop(pid, None)
+            if expected_sender is not None:
+                if self._plugin_downlink_senders.get(pid) == expected_sender:
+                    self._plugin_downlink_senders.pop(pid, None)
+            else:
+                self._plugin_downlink_senders.pop(pid, None)
         # The process can no longer own observation registrations. Do not keep
         # stale v2 subscriptions through freeze/reload or dispatch them to a new
         # process later started with the same plugin id.
         with self._bus_subscriptions_lock:
             subscriptions = self._bus_subscriptions.get("conversations", {})
             for sid, info in list(subscriptions.items()):
-                if info.get("from_plugin") == pid:
-                    subscriptions.pop(sid, None)
+                if info.get("from_plugin") != pid:
+                    continue
+                if host_instance_id is not None:
+                    if info.get("host_instance_id") != host_instance_id:
+                        continue
+                subscriptions.pop(sid, None)
 
 
     def append_message_record(self, record: Dict[str, Any]) -> None:
@@ -1785,6 +1804,44 @@ class GlobalState:
                     return False
             return self._bus_subscriptions[b].pop(sid, None) is not None
 
+    def remove_bus_subscriptions_for_plugin(
+        self,
+        plugin_id: str,
+        *,
+        host_instance_id: str | None = None,
+    ) -> int:
+        """Remove host-side bus subscriptions owned by ``plugin_id``.
+
+        When ``host_instance_id`` is provided, only subscriptions registered by
+        that specific host instance are removed so a delayed exit callback from
+        an older host cannot wipe subscriptions created by a restarted host.
+        """
+        target = str(plugin_id or "").strip()
+        if not target:
+            return 0
+        target_host_id = (
+            str(host_instance_id).strip()
+            if isinstance(host_instance_id, str) and host_instance_id.strip()
+            else None
+        )
+        removed = 0
+        with self._bus_subscriptions_lock:
+            for subs in self._bus_subscriptions.values():
+                stale = [
+                    sid
+                    for sid, info in subs.items()
+                    if isinstance(info, dict)
+                    and info.get("from_plugin") == target
+                    and (
+                        target_host_id is None
+                        or info.get("host_instance_id") == target_host_id
+                    )
+                ]
+                for sid in stale:
+                    if subs.pop(sid, None) is not None:
+                        removed += 1
+        return removed
+
     def get_bus_subscriptions(self, bus: str) -> Dict[str, Dict[str, Any]]:
         b = str(bus).strip()
         if b not in self._bus_subscriptions:
@@ -2008,13 +2065,16 @@ state = GlobalState()
 # ``state.add_user_context_event`` directly — a layering inversion (L2 → L4)
 # now banned by ``scripts/check_module_layering.py``. After the inversion was
 # removed, ``main_logic.core`` calls ``dispatch_user_utterance`` instead, which
-# fans out to whatever the higher layers subscribed. Registering ourselves here
-# (rather than only in ``app/runtime_bindings.py``) keeps the dispatcher path
-# alive for any context that imports ``plugin.core.state`` directly — testbench
-# / ad-hoc scripts that previously relied on the chained-import side effect.
-# ``register_user_utterance_sink`` dedupes on identity, so the explicit
-# wiring in ``app/runtime_bindings.py`` ends up as a no-op when this self-
-# registration has already fired.
+# fans out to whatever the higher layers subscribed. This import-time call is
+# the only place the store is subscribed; ``app/runtime_bindings.py`` does not
+# register it. It takes effect in any process that loads both this module and
+# ``main_logic``: in merged mode the chat and the plugin runtime share one
+# process, and unit tests such as ``tests/test_user_utterance_bus_publish.py``
+# import this module directly. The agent server also writes the same
+# utterances from session events (the only path in separate-process mode);
+# ``add_user_context_event`` skips an ``event_id`` already in the bucket, so
+# merged mode does not store an utterance twice. ``register_user_utterance_sink`` dedupes
+# on identity, so a repeated import is harmless.
 #
 # Wrapped in try/except: plugin subprocess workers can be loaded in
 # environments where ``main_logic`` isn't on sys.path; in that case the bus

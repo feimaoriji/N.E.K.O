@@ -34,6 +34,9 @@ Whoever embeds the host supplies what it cannot know by itself, all optional:
   quota of its model, and says when none is left;
 * ``on_commission`` - told whenever a commission is filed or changes its
   status (a ``Ledger.subscribe`` listener), for a display of the tasks;
+* ``on_doing`` / ``on_milestone`` - told what a commission's task agent is
+  doing right now, and the milestone it reported while it goes on working
+  (``report`` with status ``progress``), for the card of the commission;
 * ``on_builtin_activity`` - told when a commission begins and stops occupying
   the desktop or the browser (``leases.py``), for the banner that shows it;
 * ``capability_enabler`` - turns on the browser, the keyboard and mouse or the
@@ -51,16 +54,30 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import os
 from collections.abc import AsyncIterator, Callable, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
+from config import nekopower_settings as settings
 from nekopower.host.board import Board
 from nekopower.host.capabilities import BuiltinCapabilities, CapabilityRegistry
+from nekopower.host.channel import ChannelService, DialogueTurnResult
+from nekopower.host.channel_adapter import (
+    DefaultLanlanProvider,
+    DownlinkPusher,
+    ExternalChannelAdapter,
+    PrefilterFn,
+)
+from nekopower.host.channel_consolidation import ChannelConsolidator
 from nekopower.host.cron import CronScheduler
 from nekopower.host.decision import ConfiguredDecisionLLM, DecisionLLM, DecisionModel, LexicalDecisionModel
+from nekopower.host.disk_space import DiskGate, DiskShortage
+from nekopower.host.governance import GovernanceEngine, approval_id_from_task_id, is_approval_task_id
+from nekopower.host.memory_bridge import MemoryBridge, NullMemoryBridge
+from nekopower.host.shared_artifacts import SharedArtifactStore
 from nekopower.host.task_agents import (
     TaskAgentManager,
     LessonSink,
@@ -100,10 +117,12 @@ from nekopower.host.space import TaskAgentSpace
 from nekopower.host.space_keeper import SpaceKeeper
 from nekopower.host.storage import StorageManager
 from nekopower.host.task_brain import ProgressListener, QueryAnswer, Receipt, TaskBrain, TurnCheck
+from nekopower.host.tree_work import PRRepairGuard
 from nekopower.host.usage_limit import UsageLimitStore
 from nekopower.host.wakes import SessionWakes
 
 logger = logging.getLogger(__name__)
+_PR_WORKTREE_SHUTDOWN_WAIT_SECONDS = 5.0
 
 
 async def configured_task_agent_model() -> dict[str, Any] | None:
@@ -177,12 +196,18 @@ class NekoPowerHost:
         task_agent_token_meter: TokenUsageMeter | None = None,
         task_agent_quota_check: QuotaCheck | None = None,
         on_commission: Listener | None = None,
+        on_doing: Callable[[str, str], None] | None = None,
+        on_milestone: Callable[[str, str], None] | None = None,
         on_builtin_activity: ActivityListener | None = None,
         dsh: Any = None,
         dsh_runtime_factory: Any = None,
         conversation: Any = None,
         model_slots: Any = None,
         capability_enabler: Any = None,
+        memory_bridge: MemoryBridge | None = None,
+        downlink_pusher: DownlinkPusher | None = None,
+        channel_prefilter: PrefilterFn | None = None,
+        default_lanlan_provider: DefaultLanlanProvider | None = None,
     ) -> None:
         self.paths = HostPaths(root)
         # What she and the user said lately, from which a commission that
@@ -206,6 +231,8 @@ class NekoPowerHost:
 
             dsh = DshInstallation(self.paths.dsh)
         self.dsh = dsh
+        # A change of dsh's plugins counts once dsh is started anew.
+        self.dsh.plugin_manager.bind(self._end_dsh_for_its_plugins)
         self.ledger = Ledger(self.paths.ledger_db, reconcile_report=self._restart_report)
         self.preferences = PreferenceStore(self.ledger)
         self.permission_store = PermissionStore(self.paths.permissions_json)
@@ -233,6 +260,13 @@ class NekoPowerHost:
         )
         self.outbox = OutboxSender(self.ledger, send_report)
         self.reporter = Reporter(self.ledger, self.outbox)
+        # Whether the disks have room for new work; asked by every way in from outside.
+        self.disk_gate = DiskGate(
+            self.paths.root,
+            workdir_of=self._project_workdir,
+            project_workdirs=self._project_workdirs,
+            tell=self._tell_low_disk,
+        )
         # Which commission is using the desktop, and which the browser.
         self.leases = BuiltinLeases(
             root_of=self._root_of,
@@ -280,6 +314,8 @@ class NekoPowerHost:
             # is sent to the task agent model, as before there were slots.
             model_slots=model_slots,
             workbench=self.workbench,
+            on_doing=on_doing,
+            on_milestone=on_milestone,
         )
         # How much the work on one commission may use before the user is
         # asked, where the user set a number of their own (``usage_limit.py``).
@@ -304,6 +340,7 @@ class NekoPowerHost:
             enabled=self._cron_enabled,
             on_active=self.task_agents.poke_queue,
             has_queued=self.task_agents.has_deferred_queued,
+            admit=self._cron_has_room,
         )
         self.task_agents.set_cron(self.cron)
         self.task_agents.set_deferred_queue_notifier(self.cron.ensure_running)
@@ -326,6 +363,26 @@ class NekoPowerHost:
             project_busy=self._project_busy,
             places=self.places,
         )
+        # Read-only bridge to memory_server (injected from L6; defaults to safe no-op).
+        self.memory_bridge: MemoryBridge = memory_bridge if memory_bridge is not None else NullMemoryBridge()
+        # Composable governance engine (10 formal checks, 1A remote unlocks, unified limits & Q<id> CAS)
+        # and zero-copy content-addressed shared artifact store (F<hash16>).
+        self.governance = GovernanceEngine(
+            self.ledger,
+            self.memory_bridge,
+            conversation=self.conversation,
+        )
+        self.shared_artifacts = SharedArtifactStore(
+            self.ledger,
+            self.paths,
+        )
+        self.channel_consolidator = ChannelConsolidator(
+            ledger=self.ledger,
+            memory_bridge=self.memory_bridge,
+            governance=self.governance,
+            enabled=enabled,
+            ui_notice_fallback=self._deliver_consolidation_ui_notice,
+        )
         # Reviews of finished commissions and the tidying of the space, in
         # the background; started by a commission ending, never at startup.
         self.space_keeper = SpaceKeeper(
@@ -340,6 +397,9 @@ class NekoPowerHost:
             forget_dsh_session=self.dsh.forget_session,
             reap_work_dirs=self.storage.reap_work_dirs,
             reap_worktrees=self.storage.reap_worktrees,
+            reap_governance=self.governance.cleanup_expired,
+            reap_shared_artifacts=self.shared_artifacts.reap_expired,
+            consolidate_channels=self.channel_consolidator.run_due_channels,
             is_tainted=self.task_agents.is_commission_tainted,
         )
         self.storage.attach_space_keeper(self.space_keeper)
@@ -387,7 +447,42 @@ class NekoPowerHost:
             task_agents=self.task_agents,
             enabled=enabled,
             on_progress=on_progress,
+            disk_gate=self.disk_gate,
         )
+        # 1:1 channel-bound silent dialogue sessions (Messenger task agents).
+        self.channels = ChannelService(
+            ledger=self.ledger,
+            paths=self.paths,
+            task_agents=self.task_agents,
+            gateway=self.gateway,
+            space=self.space,
+            memory_bridge=self.memory_bridge,
+            usage_limit_store=self.usage_limit_store,
+            enabled=enabled,
+        )
+        # External messaging channel bridge (ZMQ plugins, outbox, notes, seen-state).
+        self.channel_adapter = ExternalChannelAdapter(
+            ledger=self.ledger,
+            paths=self.paths,
+            channels=self.channels,
+            memory_bridge=self.memory_bridge,
+            downlink_pusher=downlink_pusher,
+            prefilter_fn=channel_prefilter,
+            default_lanlan_provider=default_lanlan_provider,
+            governance=self.governance,
+            shared_artifacts=self.shared_artifacts,
+        )
+        self.governance.set_hooks(
+            on_owner_notify=self.channel_adapter.deliver_governance_notice,
+            on_requester_wake=self.channel_adapter.wake_after_approval,
+            on_budget_changed=self._on_governance_budget_changed,
+        )
+        self.task_agents.set_cross_session_hooks(
+            memory_bridge=self.memory_bridge,
+            governance=self.governance,
+            deliver_dialogue_note=self.channels.deliver_session_note,
+        )
+        self.task_agents.set_dialogue_compacted_callback(self.channel_adapter.forget_seen_for_session)
         # Set when shutting down starts; the task finishes when it is done.
         self._shut_down = False
         # Changes of where a project works that are under way: kept so that they are carried through.
@@ -400,6 +495,9 @@ class NekoPowerHost:
         self._cron_kicked = False
         # What goes through the git worktrees an earlier run left, once it was begun (``_first_use``).
         self._trees_looked_at: asyncio.Future[None] | None = None
+        self._pr_worktree_watch: asyncio.Task[None] | None = None
+        # What sweeps stale side-ask and unrecorded fork directories left by a killed host (``_first_use``).
+        self._orphan_dirs_looked_at: asyncio.Future[None] | None = None
         self._shutdown_task: asyncio.Future[None] | None = None
 
     def _restart_report(self, commission: Commission) -> tuple[str, dict[str, Any]] | None:
@@ -407,21 +505,33 @@ class NekoPowerHost:
 
         It was failed when the ledger was opened. She is told along with her
         next turn (``passive``): nothing wakes her for it, so it costs no
-        model call of its own. Runs on the ledger thread.
+        model call of its own. The HUD renders localized copy via ``ui_notice``
+        with a single-language English fallback. Runs on the ledger thread.
         """
-        from config.prompts.prompts_nekopower_brain import HOST_RESTART_FAILED_TEXT
+        from config.prompts.prompts_nekopower_brain import HOST_RESTART_FAILED_TEXT, TASK_AGENT_FAILED_FALLBACK_EN
         from nekopower.host.task_brain import _texts
 
         if commission.delivery == "silent":
             return None
-        text = _texts(HOST_RESTART_FAILED_TEXT, commission.lang or "en")
+        llm_text = _texts(HOST_RESTART_FAILED_TEXT, commission.lang or "en")
+        shown = TASK_AGENT_FAILED_FALLBACK_EN["hostRestart"]
+        ui_notice = {
+            "parts": [
+                {
+                    "key": "agent.hudNotice.taskFailed.hostRestart",
+                    "fallback": shown,
+                }
+            ]
+        }
         return self.reporter.task_result_report(
             commission,
             channel=CHANNEL_PLUGIN if commission.route == "plugin" else CHANNEL_TASK_AGENT,
             success=False,
-            summary=text,
-            detail=text,
-            error_message=text,
+            summary=llm_text,
+            shown=shown,
+            ui_notice=ui_notice,
+            detail=llm_text,
+            error_message=shown,
             status="failed",
             source_kind=commission.route or "",
             source_name=commission.title,
@@ -487,12 +597,120 @@ class NekoPowerHost:
         if not self._cron_kicked:
             self._cron_kicked = True
             self.cron.kick()
-        if self._trees_looked_at is not None:
+            self.channel_adapter.kick_recovery()
+            self._start_governance_reaper()
+        if self._trees_looked_at is None:
+            # Likewise the git worktrees an earlier run left: gone through in the
+            # background (it runs git once for every repository a project is in),
+            # as a task the task agents stop with the rest when the host shuts down.
+            self._trees_looked_at = self.task_agents._tree_task(self._look_at_trees_left())
+        if self._pr_worktree_watch is None:
+            self._pr_worktree_watch = asyncio.create_task(
+                self.task_agents.watch_pr_worktrees(repair_guard=self._pr_repair_guard)
+            )
+        if self._orphan_dirs_looked_at is None:
+            # Sweep stale side-ask temp dirs and unrecorded fork directories left by an
+            # earlier killed host process, in the background on first use (never at startup).
+            self._orphan_dirs_looked_at = self.task_agents._tree_task(self._look_at_orphan_dirs_left())
+
+    def _start_governance_reaper(self) -> None:
+        """Start the host-managed periodic sweep for expired governance rows and shared artifacts."""
+        if self._shut_down or getattr(self, "_governance_reap_task", None) is not None:
             return
-        # Likewise the git worktrees an earlier run left: gone through in the
-        # background (it runs git once for every repository a project is in),
-        # as a task the task agents stop with the rest when the host shuts down.
-        self._trees_looked_at = self.task_agents._tree_task(self._look_at_trees_left())
+        interval = max(60.0, float(settings.MESSENGER_GOVERNANCE_REAP_INTERVAL_SECONDS))
+
+        async def _reap_loop() -> None:
+            while not self._shut_down:
+                try:
+                    await asyncio.sleep(interval)
+                except asyncio.CancelledError:
+                    break
+                if self._shut_down:
+                    break
+                try:
+                    await self.governance.cleanup_expired()
+                except asyncio.CancelledError:
+                    break
+                except Exception:  # noqa: BLE001 - governance cleanup failure must not skip artifact reaping
+                    logger.warning("periodic governance cleanup failed", exc_info=True)
+                if self._shut_down:
+                    break
+                try:
+                    await self.shared_artifacts.reap_expired()
+                except asyncio.CancelledError:
+                    break
+                except Exception:  # noqa: BLE001 - periodic cleanup must never kill host loop
+                    logger.warning("periodic shared-artifacts reap failed", exc_info=True)
+                if self._shut_down:
+                    break
+                try:
+                    await self.channel_consolidator.run_due_channels()
+                except asyncio.CancelledError:
+                    break
+                except Exception:  # noqa: BLE001 - periodic consolidation must never kill host loop
+                    logger.warning("periodic channel consolidation failed", exc_info=True)
+
+        self._governance_reap_task: asyncio.Task[None] | None = asyncio.ensure_future(_reap_loop())
+
+    async def _deliver_consolidation_ui_notice(
+        self, lanlan_name: str, body: str, source_label: str
+    ) -> None:
+        """Deliver a consolidation ``for_owner`` item as a silent HUD notice when NekoPower is OFF."""
+        text = f"[{source_label}] {body}" if source_label else body
+        await self.ledger.outbox_add(
+            None,
+            "notice",
+            {
+                "lanlan_name": lanlan_name,
+                "text": text,
+                "delivery_mode": "silent",
+                "visibility": ["hud"],
+                "reason": "channel_consolidation_for_owner",
+            },
+        )
+        self.outbox.kick()
+
+    async def _stop_governance_reaper(self) -> None:
+        """Stop the periodic governance/shared-artifacts reaper task with a bounded wait before closing the ledger."""
+        task = getattr(self, "_governance_reap_task", None)
+        self._governance_reap_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=5.0)
+            except (asyncio.CancelledError, asyncio.TimeoutError):
+                # Expected when cancelling the periodic reaper or hitting the bounded shutdown wait.
+                pass
+            except Exception:  # noqa: BLE001 - best-effort bounded shutdown stop
+                pass
+
+    async def _on_governance_budget_changed(self) -> None:
+        """Wake both held-back channels and queued task agents when a budget or concurrency limit changes."""
+        try:
+            await self.channel_adapter.kick_pending_channels()
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - channel wake failure must not skip task-agent limit refresh
+            logger.warning("waking pending channels on governance budget change failed", exc_info=True)
+        try:
+            await self.task_agents.on_budget_changed()
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - task-agent refresh failure must not propagate to governance commit
+            logger.warning("refreshing task-agent concurrency limit on governance budget change failed", exc_info=True)
+
+    async def _stop_pr_worktree_watch(self) -> None:
+        task = self._pr_worktree_watch
+        if task is None:
+            return
+        task.cancel()
+        done, _ = await asyncio.wait({task}, timeout=_PR_WORKTREE_SHUTDOWN_WAIT_SECONDS)
+        if not done:
+            # Cancellation leaves any file operation holding its worktree reservation until it returns.
+            logger.warning("PR worktree watch is still finishing after the host shutdown wait")
+            return
+        if not task.cancelled():
+            task.result()
 
     async def _look_at_trees_left(self) -> None:
         try:
@@ -506,6 +724,21 @@ class NekoPowerHost:
             logger.info(
                 "git worktrees an earlier run left: %d removed, %d kept for the user",
                 len(found["removed"]), len(found["kept"]),
+            )
+
+    async def _look_at_orphan_dirs_left(self) -> None:
+        try:
+            found = await self.task_agents.reconcile_orphan_dirs()
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - non-fatal background cleanup; retried on next host run
+            logger.warning("sweeping orphaned side-ask and fork directories failed", exc_info=True)
+            return
+        if found["side_ask_removed"] or found["fork_removed"]:
+            logger.info(
+                "orphaned task-agent directories removed: %d side-ask, %d unrecorded session/fork",
+                len(found["side_ask_removed"]),
+                len(found["fork_removed"]),
             )
 
     # -- what the main dialogue uses --------------------------------------
@@ -538,6 +771,24 @@ class NekoPowerHost:
         self._first_use()
         return await self.brain.check_turn(**kwargs)
 
+    async def complete_external_turn_check(self, **kwargs: Any) -> TurnCheck:
+        """Finish an external turn check bounced back from main_server; see ``TaskBrain.complete_external_turn_check``."""
+        self._first_use()
+        return await self.brain.complete_external_turn_check(**kwargs)
+
+    async def run_dialogue_turn(self, **kwargs: Any) -> DialogueTurnResult:
+        """Run a bounded silent turn on the 1:1 Messenger task agent bound to a channel."""
+        if self._shut_down:
+            return DialogueTurnResult(ok=False, fallback=True, reason="host_shutting_down")
+        self._first_use()
+        return await self.channels.run_dialogue_turn(**kwargs)
+
+    async def dialogue_capabilities(self, **kwargs: Any) -> dict[str, Any]:
+        """Return read-only readiness and image-input capability for a channel's Messenger task agent."""
+        if self._shut_down:
+            return {"ready": False, "supports_images": False, "reason": "host_shutting_down"}
+        return await self.channels.capabilities(**kwargs)
+
     # -- what the commission board uses -----------------------------------
 
     async def abort(self, commission_id: str, *, reason: str = "stopped") -> Commission | None:
@@ -561,6 +812,16 @@ class NekoPowerHost:
             commission_id, text, spare_background_jobs=spare_background_jobs
         )
 
+    async def import_space_guides(
+        self,
+        source_path: str,
+        *,
+        project: str | None = None,
+    ) -> dict[str, Any]:
+        """Silently import external Markdown reference guides into ``TaskAgentSpace``."""
+        self._first_use()
+        return await self.space.import_external_guides(source_path, project=project)
+
     async def ask_ephemeral(
         self,
         commission_id: str,
@@ -573,6 +834,27 @@ class NekoPowerHost:
             raise HostShuttingDown("the host is shutting down")
         self._first_use()
         return await self.task_agents.ask_ephemeral(commission_id, question, timeout=timeout)
+
+    async def side_ask(
+        self,
+        session_id: str,
+        question: str,
+        *,
+        allow_tools: bool = False,
+        timeout: float = 45.0,
+        max_turns: int = 4,
+    ) -> dict[str, Any]:
+        """Answer a read-only side question against any active, idle, or archived session."""
+        if self._shut_down:
+            raise HostShuttingDown("the host is shutting down")
+        self._first_use()
+        return await self.task_agents.side_ask(
+            session_id,
+            question,
+            allow_tools=allow_tools,
+            timeout=timeout,
+            max_turns=max_turns,
+        )
 
     async def session_context(self, session_id: str) -> dict[str, Any] | None:
         """Return a 6-part token diagnostic breakdown for ``session_id``."""
@@ -589,6 +871,19 @@ class NekoPowerHost:
         selected: dict[str, list[str]] | None = None,
     ) -> bool:
         self._first_use()
+        if is_approval_task_id(commission_id):
+            q_id = approval_id_from_task_id(commission_id)
+            if not q_id or (question_id is not None and question_id != q_id):
+                return False
+            try:
+                resolved = await self.governance.resolve_approval_desktop(
+                    q_id,
+                    choice or text,
+                    note=text if choice else "",
+                )
+            except ValueError:
+                return False
+            return resolved is not None
         return await self.brain.answer(commission_id, text, choice=choice, question_id=question_id, selected=selected)
 
     async def complete_deferred(self, commission_id: str) -> bool:
@@ -710,6 +1005,67 @@ class NekoPowerHost:
         asked, and nothing is started.
         """
         return await self._board.view(project, lanlan_name, known_revision)
+
+    async def team_tasks(self, session_id: str, known_revision: str | None = None) -> dict[str, Any] | None:
+        """Return the task list the leader ``session_id`` shares with its team; see ``board.read_team_tasks``.
+
+        The ``tasks.json`` in the leader's session directory, where
+        ``start_team`` points the members of a team (``tree_work.py``), found
+        as the leader's own runtime finds it (``session_dir_of``: after the
+        data folder was moved by hand, where the session is now). The list
+        stays while the leader's session is shared with a team; a private
+        one starts anew with each commission. A session that is no
+        project's leader has no team, and comes back with no tasks, as
+        does a leader whose directory cannot be found.
+
+        How each member's part stands is read from the ledger, not from
+        the file: of each task the host keeps as a member's
+        (``metadata.team_member``), ``metadata.team_state`` and, where what
+        it changed was not merged, ``metadata.team_reason``
+        (``board.member_state``). One read on the ledger's thread for all
+        of them (``board.member_states``), none for a list without such
+        tasks. A task whose member's commission is not on record has
+        neither.
+
+        With ``known_revision``, the revision of the list the caller still
+        holds, ``{"revision", "unchanged": True}`` comes back while neither
+        the file nor the ledger changed: nothing is read then. None when
+        there is no such session. Reads only: no model and no runtime is
+        asked, and nothing is written.
+        """
+        from nekopower.host.board import member_states, read_team_tasks
+        from nekopower.runtime.tools.tasks import TASKS_FILENAME
+
+        kept = await self.ledger.get_session(session_id)
+        if kept is None:
+            return None
+        if kept.kind != "project":
+            return {"tasks": [], "more": 0, "updated_at": None, "revision": None}
+        # Taken before anything is read: a write that comes in between moves it for the next asking.
+        mark = f"{self.ledger.instance}.{await self.ledger.changes()}"
+
+        def read() -> dict[str, Any]:
+            try:
+                where = self.task_agents.session_dir_of(kept)
+            except (OSError, ValueError):
+                return {"tasks": [], "more": 0, "updated_at": None, "revision": None}
+            return read_team_tasks(Path(where) / TASKS_FILENAME, known_revision, mark)
+
+        found = await asyncio.to_thread(read)
+        if found.get("unchanged"):
+            return found
+        members = [task["metadata"]["team_member"] for task in found["tasks"] if task["metadata"].get("team_member")]
+        if members:
+            states = await self.ledger.run(lambda conn: member_states(conn, members))
+            for task in found["tasks"]:
+                standing = states.get(task["metadata"].get("team_member") or "")
+                if standing is None:
+                    continue
+                state, reason = standing
+                task["metadata"]["team_state"] = state
+                if reason:
+                    task["metadata"]["team_reason"] = reason
+        return found
 
     # -- the model each preset's sessions are sent to ------------------------
     #
@@ -955,17 +1311,29 @@ class NekoPowerHost:
             return None
 
         def place() -> tuple[Path, bool, bool, bool]:
+            from nekopower.runtime.transcript_io import resolve_transcript_path
+
             session_dir = Path(self.task_agents.session_dir_of(kept))
-            path = session_dir / TRANSCRIPT_NAME
+            logical_path = session_dir / TRANSCRIPT_NAME
+            written = False
             held = False
             try:
-                written = path.stat().st_size > 0
-            except FileNotFoundError:
-                written = False
+                # Re-resolve once if a concurrent reopen/compress swapped
+                # transcript.jsonl.gz <-> transcript.jsonl between resolve and stat.
+                for _ in range(2):
+                    resolved = resolve_transcript_path(session_dir)
+                    if resolved is None:
+                        written = False
+                        break
+                    try:
+                        written = resolved.stat().st_size > 0
+                        break
+                    except FileNotFoundError:
+                        continue
             except OSError:
                 # There, and not to be looked at now: not the same as nothing said.
                 written, held = False, True
-            return path, written, (session_dir / DSH_SESSION_NAME).is_file(), held
+            return logical_path, written, (session_dir / DSH_SESSION_NAME).is_file(), held
 
         path, in_builtin, in_dsh, held = await asyncio.to_thread(place)
         if held:
@@ -1227,6 +1595,367 @@ class NekoPowerHost:
         await asyncio.to_thread(shorten)
         return {"commissions": out, "more": more}
 
+    async def _commission_landed_files(self, commission_id: str) -> list[dict[str, Any]]:
+        """Return the ``files`` list recorded on the latest ``landed`` event for ``commission_id``."""
+
+        def work(conn: Any) -> list[dict[str, Any]]:
+            row = conn.execute(
+                "SELECT payload FROM events WHERE commission_id = ? AND type = 'landed' ORDER BY seq DESC LIMIT 1",
+                (commission_id,),
+            ).fetchone()
+            if row is None or not row["payload"]:
+                return []
+            try:
+                loaded = json.loads(row["payload"])
+            except ValueError:
+                return []
+            files = loaded.get("files") if isinstance(loaded, dict) else None
+            return [dict(item) for item in files if isinstance(item, dict)] if isinstance(files, list) else []
+
+        return await self.ledger.run(work)
+
+    async def _commission_artifact_entries(
+        self, commission_id: str, archive: Any | None = None
+    ) -> list[dict[str, Any]]:
+        """Return serialized ``media_artifacts`` metadata from archive or outbox fallback."""
+        if archive is not None and getattr(archive, "artifacts", ()):
+            return [dict(item) for item in archive.artifacts if isinstance(item, dict)]
+        return await self.ledger.get_commission_outbox_artifacts(commission_id)
+
+    def _commission_artifact_roots_sync(self, commission: Commission, session: Any | None) -> list[Path]:
+        """Build explicit approved filesystem roots for reading a commission's media artifacts."""
+        roots: list[Path] = []
+        has_session_dir = False
+        has_workdir = False
+        if commission.session_dir:
+            roots.append(Path(commission.session_dir) / "outputs")
+            has_session_dir = True
+        if commission.workdir:
+            roots.append(Path(commission.workdir))
+            has_workdir = True
+        if session is not None:
+            if getattr(session, "session_dir", None):
+                roots.append(Path(session.session_dir) / "outputs")
+                has_session_dir = True
+            if getattr(session, "workdir", None):
+                roots.append(Path(session.workdir))
+                has_workdir = True
+        if not has_session_dir or not has_workdir:
+            try:
+                if not has_session_dir:
+                    roots.append(self.paths.session_dir(commission.id, commission.project) / "outputs")
+                if not has_workdir:
+                    roots.append(self.paths.work_dir(commission.id, commission.project))
+            except ValueError:
+                # Unsafe commission id/project path segments: fall back to already-recorded explicit roots only.
+                logger.debug("commission %s: skipping derived artifact roots due to invalid path segments", commission.id)
+        return roots
+
+    @staticmethod
+    def _artifact_id_for(index: int, entry: dict[str, Any]) -> str:
+        """Build a deterministic URL-safe artifact id for one validated artifact entry."""
+        raw_sha = str(entry.get("sha256") or "").strip().lower()
+        suffix = raw_sha[:16] if len(raw_sha) >= 16 and all(ch in "0123456789abcdef" for ch in raw_sha[:16]) else "item"
+        return f"a{index}-{suffix}"
+
+    async def commission_detail(self, commission_id: str) -> dict[str, Any] | None:
+        """Return full read-only detail for one commission, including archived full_result."""
+        from nekopower.host.reports import page_question
+
+        commission = await self.ledger.get(commission_id)
+        if commission is None:
+            return None
+        archive = await self.ledger.get_commission_archive(commission_id)
+        familiar = await self.familiar_of(commission_id) if commission.route == "task_agent" else None
+        landed_files = await self._commission_landed_files(commission_id)
+        artifacts = await self._commission_artifact_entries(commission_id, archive)
+        pending_question = commission.question() if commission.status == "waiting_user" else None
+        has_plan = bool(archive is not None and archive.plan_copy is not None) or bool(
+            isinstance(pending_question, dict)
+            and pending_question.get("plan_approval")
+            and str(pending_question.get("plan_text") or "").strip()
+        )
+        has_diff = bool(archive is not None and archive.diff_relpath)
+        full_result = (
+            archive.full_result
+            if archive is not None and archive.full_result is not None
+            else (commission.result_summary or "")
+        )
+        full_result_truncated = bool(archive.full_result_truncated) if archive is not None else False
+        return {
+            "id": commission.id,
+            "status": "resting" if commission.resting else commission.status,
+            "title": commission.title,
+            "dispatch_text": commission.dispatch_text,
+            "user_text": commission.user_text,
+            "full_result": full_result,
+            "full_result_truncated": full_result_truncated,
+            "status_reason": commission.status_reason or "",
+            "session_id": commission.session_id,
+            "parent_id": commission.parent_id,
+            "project": commission.project,
+            "lanlan_name": commission.lanlan_name,
+            "route": commission.route,
+            "source": commission.source,
+            "runtime": commission.runtime,
+            "plugin_id": commission.plugin_id,
+            "entry_id": commission.entry_id,
+            "familiar": familiar,
+            "usage": {
+                "requests": commission.requests,
+                "tokens": commission.tokens,
+                "input": commission.tokens_in,
+                "output": commission.tokens_out,
+                "cache_read": commission.tokens_cache_read,
+                "cache_write": commission.tokens_cache_write,
+                "tokens_in": commission.tokens_in,
+                "tokens_out": commission.tokens_out,
+                "tokens_cache_read": commission.tokens_cache_read,
+                "tokens_cache_write": commission.tokens_cache_write,
+                "allowed": commission.usage_allowed,
+            },
+            "ask": page_question(pending_question, commission.lang or "en") if pending_question is not None else None,
+            "has_plan": has_plan,
+            "has_diff": has_diff,
+            "landed_files": landed_files,
+            "artifact_count": len(artifacts),
+            "created_at": commission.created_at,
+            "started_at": commission.started_at,
+            "ended_at": commission.ended_at,
+            "updated_at": commission.updated_at,
+        }
+
+    async def commission_events(
+        self, commission_id: str, *, after: int = 0, limit: int | None = None
+    ) -> dict[str, Any] | None:
+        """Return paginated ledger events for ``commission_id`` directly from ``Ledger.events``."""
+        from config.nekopower_settings import (
+            COMMISSION_EVENTS_DEFAULT_LIMIT,
+            COMMISSION_EVENTS_MAX_LIMIT,
+        )
+
+        commission = await self.ledger.get(commission_id)
+        if commission is None:
+            return None
+        page_limit = (
+            COMMISSION_EVENTS_DEFAULT_LIMIT
+            if limit is None
+            else max(1, min(int(limit), COMMISSION_EVENTS_MAX_LIMIT))
+        )
+        start_after = max(0, int(after))
+        rows = await self.ledger.events(commission_id, after=start_after, limit=page_limit + 1)
+        has_more = len(rows) > page_limit
+        page = rows[:page_limit]
+        items = [
+            {"seq": item.seq, "kind": item.type, "ts": item.ts, "payload": item.payload}
+            for item in page
+        ]
+        next_after = page[-1].seq if page else start_after
+        return {"items": items, "next_after": next_after, "has_more": has_more}
+
+    async def commission_diff(
+        self, commission_id: str, *, file: str | None = None
+    ) -> dict[str, Any] | None:
+        """Return landed diff file list or one file's unified patch for ``commission_id``.
+
+        Raises ``ValueError("bad_path")`` for unsafe ``file`` paths and
+        ``LookupError("no_diff_file")`` when a requested file patch is missing.
+        """
+        from nekopower.host.commission_archive import read_diff_snapshot_sync, validate_diff_relpath
+        from nekopower.host.ledger import TREE_STATES_WAITING, UNDER_WAY_STATUSES
+
+        commission = await self.ledger.get(commission_id)
+        if commission is None:
+            return None
+        rel: str | None = None
+        if file is not None:
+            rel = validate_diff_relpath(file)
+            if rel is None:
+                raise ValueError("bad_path")
+        archive = await self.ledger.get_commission_archive(commission_id)
+        session = await self.ledger.get_session(commission.session_id) if commission.session_id else None
+
+        if archive is None or not archive.diff_relpath:
+            if commission.route != "task_agent":
+                reason = "not_task_agent"
+            elif session is not None and session.seat != "tree":
+                reason = "no_worktree_baseline"
+            elif commission.status in UNDER_WAY_STATUSES:
+                reason = "not_landed_yet"
+            else:
+                waiting_trees = await self.ledger.trees(
+                    commission_id=commission_id, states=TREE_STATES_WAITING
+                )
+                if not waiting_trees and commission.session_id:
+                    session_trees = await self.ledger.trees(
+                        session_id=commission.session_id, states=TREE_STATES_WAITING
+                    )
+                    waiting_trees = [
+                        item for item in session_trees if item.commission_id in (None, "", commission_id)
+                    ]
+                if waiting_trees or await self.ledger.awaits_project_pr(commission_id):
+                    reason = "pending_landing"
+                elif await self._commission_landed_files(commission_id):
+                    reason = "snapshot_missing"
+                else:
+                    reason = "no_changes"
+            if rel is not None:
+                raise LookupError(reason)
+            return {"available": False, "reason": reason, "files": [], "truncated": False}
+
+        def _read_snapshot() -> dict[str, Any] | None:
+            candidates: list[Path] = []
+            if session is not None:
+                try:
+                    resolved_dir = Path(self.task_agents.session_dir_of(session))
+                    candidates.append(resolved_dir)
+                except ValueError:
+                    logger.debug("commission %s: skipping invalid session_dir_of target", commission_id)
+            if commission.session_dir:
+                cand = Path(commission.session_dir)
+                if cand not in candidates:
+                    candidates.append(cand)
+            if session is not None and session.session_dir:
+                cand = Path(session.session_dir)
+                if cand not in candidates:
+                    candidates.append(cand)
+            if session is None:
+                try:
+                    cand = self.paths.session_dir(commission.id, commission.project)
+                    if cand not in candidates:
+                        candidates.append(cand)
+                except ValueError:
+                    logger.debug("commission %s: skipping derived session_dir due to invalid path segments", commission_id)
+            for candidate in candidates:
+                found = read_diff_snapshot_sync(candidate, archive.diff_relpath)
+                if found is not None:
+                    return found
+            return None
+
+        snapshot = await asyncio.to_thread(_read_snapshot)
+        if snapshot is None:
+            if rel is not None:
+                raise LookupError("expired_or_removed")
+            return {"available": False, "reason": "expired_or_removed", "files": [], "truncated": False}
+
+        if rel is None:
+            return {
+                "available": True,
+                "reason": "",
+                "files": snapshot.get("files") or [],
+                "truncated": bool(snapshot.get("truncated", False)),
+            }
+
+        patches = snapshot.get("patches")
+        entry = patches.get(rel) if isinstance(patches, dict) else None
+        if not isinstance(entry, dict):
+            raise LookupError("no_diff_file")
+        raw_size = entry.get("size_bytes")
+        return {
+            "path": rel,
+            "patch": str(entry.get("patch") or ""),
+            "truncated": bool(entry.get("truncated", False)),
+            "omitted_by_budget": bool(entry.get("omitted_by_budget", False)),
+            "binary": bool(entry.get("binary", False)),
+            "size_bytes": None if raw_size is None else int(raw_size),
+        }
+
+    async def commission_plan(self, commission_id: str) -> dict[str, Any] | None:
+        """Return active plan-approval ``pending_question.plan_text`` when waiting, else archived plan copy."""
+        from config.nekopower_settings import COMMISSION_ARCHIVE_PLAN_COPY_MAX_BYTES
+        from nekopower.host.commission_archive import truncate_utf8_bytes
+
+        commission = await self.ledger.get(commission_id)
+        if commission is None:
+            return None
+        if commission.status == "waiting_user":
+            question = commission.question()
+            if isinstance(question, dict) and question.get("plan_approval"):
+                raw_plan = question.get("plan_text")
+                if isinstance(raw_plan, str) and raw_plan.strip():
+                    bounded, cut = truncate_utf8_bytes(raw_plan, COMMISSION_ARCHIVE_PLAN_COPY_MAX_BYTES)
+                    return {
+                        "available": True,
+                        "content": bounded,
+                        "truncated": cut,
+                        "approved_at": None,
+                    }
+        archive = await self.ledger.get_commission_archive(commission_id)
+        if archive is not None and archive.plan_copy is not None:
+            return {
+                "available": True,
+                "content": archive.plan_copy,
+                "truncated": bool(archive.plan_truncated),
+                "approved_at": archive.plan_approved_at,
+            }
+        return {"available": False, "content": "", "truncated": False, "approved_at": None}
+
+    async def commission_artifacts(self, commission_id: str) -> dict[str, Any] | None:
+        """Return validated media artifact metadata list for ``commission_id`` with explicit ``allowed_roots``."""
+        from urllib.parse import quote
+
+        from nekopower.host.media_artifacts import aread_validated_media_artifact
+
+        commission = await self.ledger.get(commission_id)
+        if commission is None:
+            return None
+        archive = await self.ledger.get_commission_archive(commission_id)
+        entries = await self._commission_artifact_entries(commission_id, archive)
+        if not entries:
+            return {"items": []}
+        session = await self.ledger.get_session(commission.session_id) if commission.session_id else None
+        allowed_roots = await asyncio.to_thread(self._commission_artifact_roots_sync, commission, session)
+        items: list[dict[str, Any]] = []
+        for idx, entry in enumerate(entries):
+            artifact_id = self._artifact_id_for(idx, entry)
+            loaded = await aread_validated_media_artifact(entry, allowed_roots=allowed_roots)
+            exists = loaded is not None
+            items.append(
+                {
+                    "artifact_id": artifact_id,
+                    "name": str(entry.get("filename") or "image"),
+                    "mime": str(entry.get("mime") or ""),
+                    "size_bytes": int(entry.get("size_bytes") or 0),
+                    "caption": str(entry.get("alt") or ""),
+                    "width": int(entry.get("width") or 0) or None,
+                    "height": int(entry.get("height") or 0) or None,
+                    "exists": exists,
+                    "preview_url": (
+                        f"/console/commissions/{quote(commission.id, safe='')}"
+                        f"/artifacts/{quote(artifact_id, safe='')}/content"
+                    ),
+                }
+            )
+        return {"items": items}
+
+    async def commission_artifact_content(
+        self, commission_id: str, artifact_id: str
+    ) -> tuple[bytes, str, str] | None:
+        """Read and re-validate one media artifact's bytes strictly inside explicit ``allowed_roots``."""
+        from nekopower.host.media_artifacts import SUPPORTED_MEDIA_MIMES, aread_validated_media_artifact
+
+        commission = await self.ledger.get(commission_id)
+        if commission is None:
+            return None
+        archive = await self.ledger.get_commission_archive(commission_id)
+        entries = await self._commission_artifact_entries(commission_id, archive)
+        matched: dict[str, Any] | None = None
+        for idx, entry in enumerate(entries):
+            if self._artifact_id_for(idx, entry) == artifact_id:
+                matched = entry
+                break
+        if matched is None:
+            return None
+        session = await self.ledger.get_session(commission.session_id) if commission.session_id else None
+        allowed_roots = await asyncio.to_thread(self._commission_artifact_roots_sync, commission, session)
+        loaded = await aread_validated_media_artifact(matched, allowed_roots=allowed_roots)
+        if loaded is None:
+            return None
+        data, artifact = loaded
+        if artifact.mime not in SUPPORTED_MEDIA_MIMES:
+            return None
+        return data, artifact.mime, artifact.filename
+
     async def mcp_tools(self) -> dict[str, Any]:
         """Return the MCP tools there are by server, with how each server is set, for a page that shows them.
 
@@ -1367,8 +2096,8 @@ class NekoPowerHost:
 
     # -- dsh --------------------------------------------------------------
     #
-    # For a page about the runtimes (there is none yet, and no route leads
-    # here): what it shows and what its buttons do.
+    # For the page about the runtimes (``app/agent_server/api_console.py``):
+    # what it shows and what its buttons do.
 
     async def dsh_status(self) -> dict[str, Any]:
         """Return what there is to show of dsh.
@@ -1418,9 +2147,31 @@ class NekoPowerHost:
         await asyncio.to_thread(self.dsh.set_preference, preference)
         return await self.dsh_status()
 
-    async def dsh_plugins(self) -> list[dict[str, Any]]:
-        """Return the plugins the user added to dsh; see ``DshInstallation.plugins``."""
-        return await asyncio.to_thread(self.dsh.plugins)
+    async def dsh_plugins(self) -> dict[str, Any]:
+        """Return all there is to show of dsh's plugins (``DshPlugins.overview``).
+
+        Changing them is ``self.dsh.plugin_manager``'s: ``start`` and
+        ``cancel``. What dsh loads of those that are on is looked up behind
+        this when it is not known, and is there the next time this is read.
+        """
+        runtime = self.task_agents.dsh_runtime
+        running = list(runtime.running_plugins) if runtime is not None else []
+        if await asyncio.to_thread(self.dsh.installed):
+            await self.dsh.plugin_manager.look()
+        return await asyncio.to_thread(self.dsh.plugin_manager.overview, running)
+
+    async def _end_dsh_for_its_plugins(self, now: bool) -> bool:
+        """End dsh so that its next start has the plugins as they are; returns whether it was ended.
+
+        While a commission is in it, only ``now``: the user asked for that,
+        and those at work in it fail. Told to go on, they do, with all that
+        was said (``TaskAgentManager.interrupt_runs_in``).
+        """
+
+        async def clear() -> None:
+            await self.task_agents.interrupt_runs_in(RUNTIME_DSH, "dsh was ended to start it again with other plugins")
+
+        return await self.task_agents.stop_dsh(clear=clear if now else None)
 
     async def _with_dsh_stopped(self, work: Any) -> None:
         """End dsh and await ``work()``; no commission starts dsh before it is done."""
@@ -1612,7 +2363,9 @@ class NekoPowerHost:
             safe_segment(name, "project")
         except ValueError:
             raise ValueError("bad_name") from None
-        if not any(item["valid"] and item["name"] == preset for item in await self.templates(None)):
+        if preset == PRESET_OF_KIND["dialogue"] or not any(
+            item["valid"] and item["name"] == preset for item in await self.templates(None)
+        ):
             raise ValueError("bad_preset")
         wanted = await self._working_directory(workdir) if workdir else None
         # One at a time: of two asked for at once under one name, the second finds the name taken.
@@ -1673,7 +2426,7 @@ class NekoPowerHost:
         """
         if not isinstance(lanlan_name, str) or not lanlan_name.strip():
             raise ValueError("no_character")
-        if preset == PRESET_OF_KIND["project"] or not any(
+        if preset in (PRESET_OF_KIND["project"], PRESET_OF_KIND["dialogue"]) or not any(
             item["valid"] and item["name"] == preset for item in await self.templates(project)
         ):
             raise ValueError("bad_preset")
@@ -1876,8 +2629,11 @@ class NekoPowerHost:
             if kept.kind not in AGENT_KINDS or agent is None or agent.session_id != kept.id:
                 raise ValueError("not_recallable")
             leads = kept.kind == "project"
-            if leads and project is not None and project != kept.project:
-                # A leader leads its own project or none: what leads another is that one's to say.
+            is_dialogue = kept.kind == "dialogue"
+            if (leads and project is not None and project != kept.project) or (
+                is_dialogue and project is not None
+            ):
+                # A leader leads its own project and a dialogue agent stays on its own channel.
                 raise ValueError("not_recallable")
             if not await self.ledger.shelved(kept):
                 # It takes work as it stands: nothing to recall, wherever it was to go.
@@ -1950,7 +2706,7 @@ class NekoPowerHost:
                 if Path(found) != Path(kept.workdir):
                     workdir = str(found)
             into = (
-                {"kind": kept.kind if leads else "line" if member_of is not None else "single",
+                {"kind": kept.kind if (leads or is_dialogue) else "line" if member_of is not None else "single",
                  "project": member_of if member_of is not None else kept.project,
                  "workdir": workdir, "seat": seat, "parent_id": made_by}
                 if anew
@@ -2212,6 +2968,38 @@ class NekoPowerHost:
             return await self.task_agents.land_tree(tree_id)
         return await self.task_agents.land_tree(tree_id, landing=landing)
 
+    def _pr_repair_wanted(self) -> bool:
+        return (
+            not self._shut_down
+            and (self._enabled_switch is None or self._enabled_switch())
+            and (self._task_agents_enabled is None or self._task_agents_enabled())
+        )
+
+    def _pr_repair_guard(self) -> PRRepairGuard:
+        return PRRepairGuard(self._pr_repair_wanted, self.wakes.stop_guard())
+
+    async def set_worktree_pr_auto_repair(self, tree_id: str, enabled: bool) -> None:
+        """Set whether GitHub can wake the familiar for this pull request."""
+        self._first_use()
+        await self.task_agents.set_pr_auto_repair(tree_id, enabled)
+
+    async def repair_worktree_pr(self, tree_id: str) -> None:
+        """Resume the familiar whose delivered PR has failing checks or review feedback."""
+        self._first_use()
+        guard = self._pr_repair_guard()
+        if not guard.wanted():
+            raise ValueError("pr_repair_unavailable")
+        await self.task_agents.repair_pr(tree_id, guard=guard)
+
+    async def latest_worktree_pull_request(self, session_id: str) -> dict[str, Any] | None:
+        """Read the latest PR delivered by a familiar, using its persisted landing event."""
+        self._first_use()
+        delivery = await self.ledger.last_event_in(session_id, "landed", text_field="pr_url")
+        if delivery is None:
+            return None
+        status = await self.task_agents.worktrees.pull_request_status(delivery["pr_url"])
+        return {key: value for key, value in status.items() if key != "auto_repair_checks_failed"} if status else None
+
     async def resolve_worktree_conflict(
         self, tree_id: str, path: str, *, choose: Literal["worktree", "project"] = "worktree"
     ) -> dict[str, Any]:
@@ -2449,6 +3237,68 @@ class NekoPowerHost:
         ]
 
     # -- disk space management --------------------------------------------
+
+    async def _project_workdir(self, project: str) -> str | None:
+        """Return where a project that is not archived works, None where nothing is set."""
+        record, _readable = await self.space.read_project(project)
+        return record.workdir if record is not None else None
+
+    async def _project_workdirs(self) -> list[tuple[str, str]]:
+        """Return the name and the directory of each project that is not archived and has one."""
+        return [
+            (project.name, project.workdir)
+            for project in await self.space.list_projects(include_archived=False)
+            if project.workdir
+        ]
+
+    async def _cron_has_room(self, job: CronJob) -> bool:
+        """Whether the disks a scheduled job would work on have room; the user is told when they do not."""
+        session = await self.ledger.get_session(job.session_id) if job.session_id else None
+        # Only one it would run in (``_dispatch_cron_job``): where a session
+        # that takes no more work once worked is no reason to hold it back.
+        if session is not None and (
+            (job.project is not None and job.project != session.project)
+            or not await self.ledger.session_alive(session)
+        ):
+            session = None
+        workdir = session.workdir if session is not None else None
+        if session is None and job.project is None:
+            # It is given the project its words name, once it is filed
+            # (``Families.decide``): looked for here, where nothing is filed yet.
+            try:
+                named = await self.space.project_named(job.prompt)
+                workdir = named.workdir if named is not None else None
+            except Exception:  # noqa: BLE001 - as one that names none
+                logger.warning("looking for the project cron job %s names failed", job.id, exc_info=True)
+        short = await self.disk_gate.refuse(
+            job.lanlan_name or "default",
+            project=job.project or (session.project if session is not None else None),
+            directories=(workdir,),
+        )
+        return short is None
+
+    async def _tell_low_disk(self, lanlan_name: str, short: DiskShortage) -> None:
+        """Show the user on the HUD that a disk is too full for new work."""
+        from config.prompts.prompts_nekopower_brain import (
+            LOW_DISK_NOTICE_FALLBACK_EN,
+            LOW_DISK_PROJECT_NOTICE_FALLBACK_EN,
+        )
+
+        words = short.words()
+        key, fallback = (
+            ("lowDisk", LOW_DISK_NOTICE_FALLBACK_EN) if short.data else ("lowDiskProject", LOW_DISK_PROJECT_NOTICE_FALLBACK_EN)
+        )
+        text = fallback.format(**words)
+        await self.reporter.note(
+            lanlan_name,
+            about="low_disk",
+            text=text,
+            ui_notice={"parts": [{"key": f"agent.hudNotice.{key}", "params": words, "fallback": text}]},
+        )
+
+    async def disk_overview(self) -> dict[str, Any]:
+        """Return how the disks NekoPower works on stand, cheaply enough to be asked for over and over."""
+        return await self.disk_gate.overview()
 
     async def storage_overview(self) -> dict[str, Any]:
         """Return a disk space breakdown, cleanable worktrees and working dirs, and retention settings."""
@@ -2756,7 +3606,14 @@ class NekoPowerHost:
             # What waits stays on record for the next run.
             ("wakes", self.wakes.close),
             ("cron", self.cron.close),
+            ("external channels", self.channel_adapter.shutdown),
+            ("governance reaper", self._stop_governance_reaper),
+            ("PR worktree watch", self._stop_pr_worktree_watch),
+            ("governance hooks", self.governance.aclose),
+            ("dialogue channels", self.channels.close),
             ("task brain", self.brain.close),
+            # What is being added to dsh is stopped and undone before dsh itself goes.
+            ("plugins of dsh", self.dsh.plugin_manager.aclose),
             ("task_agents", self.task_agents.shutdown),
             ("built-in tools", self._release_builtins),
             ("gateway", self.gateway.stop),

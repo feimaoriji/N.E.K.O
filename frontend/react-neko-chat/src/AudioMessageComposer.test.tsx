@@ -135,13 +135,45 @@ describe('recording draft submission', () => {
     expect(await screen.findByRole('button', { name: 'Stop and send' })).toBeVisible();
   });
 
+  it('does not give the bar the locked (half-transparent) look while a voice message is being recorded', async () => {
+    const props = { audioMessageTarget: 'YUI', onComposerAudioMessage: vi.fn() };
+    const view = render(<App {...props} chatSurfaceMode="compact" />);
+    const shell = () => view.container.querySelector('.compact-chat-surface-shell');
+    expect(shell()).not.toHaveAttribute('data-compact-locked');
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Record a voice message' })); });
+    // 录音中输入区算禁用，但这一条正在用（计时、取消、停止并发送）：不挂「被锁住」，不然整条被压成半透明
+    expect(screen.getByRole('button', { name: 'Stop and send' })).toBeVisible();
+    expect(view.container.querySelector('.compact-chat-surface-frame')).toHaveAttribute('data-audio-message-active', 'true');
+    expect(shell()).not.toHaveAttribute('data-compact-locked');
+    // 录音中途别的来源把输入锁住（引导、剧场、宿主锁紧凑输入）：那种锁照旧显示
+    view.rerender(<App {...props} chatSurfaceMode="compact" compactInputLocked />);
+    expect(view.container.querySelector('.compact-chat-surface-frame')).toHaveAttribute('data-audio-message-active', 'true');
+    expect(shell()).toHaveAttribute('data-compact-locked', 'true');
+    // 宿主自己把输入区锁住的时候照旧
+    view.rerender(<App chatSurfaceMode="compact" composerDisabled />);
+    expect(shell()).toHaveAttribute('data-compact-locked', 'true');
+  });
+
+  it('takes the hidden compact microphone out of the tab order, and puts it back when it shows', () => {
+    const props = { audioMessageTarget: 'YUI', onComposerAudioMessage: vi.fn() };
+    const view = render(<App {...props} chatSurfaceMode="compact" compactChatState="default" />);
+    const composer = view.container.querySelector('.compact-chat-surface-frame > .audio-message-composer');
+    expect(composer).not.toBeNull();
+    // 没聚焦、没打字：麦克风藏着，Tab 也到不了它
+    expect(composer).toHaveAttribute('inert');
+    view.rerender(<App {...props} chatSurfaceMode="compact" compactChatState="input" />);
+    fireEvent.change(screen.getByPlaceholderText('Type a message...'), { target: { value: 'hi' } });
+    expect(view.container.querySelector('.compact-chat-surface-frame > .audio-message-composer')).not.toHaveAttribute('inert');
+  });
+
   it('keeps the microphone in the input layout until the compact chat finishes folding', () => {
     const props = { audioMessageTarget: 'YUI', onComposerAudioMessage: vi.fn(), onCompactMinimizeRequest: vi.fn() };
     const view = render(<App {...props} chatSurfaceMode="compact" compactChatState="input" />);
     const microphone = screen.getByRole('button', { name: 'Record a voice message' });
 
-    fireEvent.click(screen.getByRole('button', { name: 'Minimize' }));
-    expect(view.container.querySelector('.compact-chat-surface-shell')).toHaveClass('neko-compact-collapsing');
+    fireEvent.click(screen.getByRole('button', { name: 'Collapse into a ball' }));
+    // 条正往小球里收：字和小麦克风藏起来（淡掉、不接鼠标），但还在原来的位置上
+    expect(view.container.querySelector('.compact-chat-surface-shell')).toHaveAttribute('data-compact-yarn-folded');
     expect(screen.getByRole('button', { name: 'Record a voice message' })).toBe(microphone);
 
     view.rerender(<App {...props} chatSurfaceMode="minimized" />);
@@ -161,18 +193,21 @@ describe('recording draft submission', () => {
       const view = render(<App {...props} chatSurfaceMode="compact" />);
       await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Record a voice message' })); });
       expect(screen.getByRole('button', { name: 'Stop and send' })).toBeVisible();
-      fireEvent.click(screen.getByRole('button', { name: 'Minimize' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Collapse into a ball' }));
+      // 条收成小球（拉线头）播完才请宿主换成小球
+      expect(onCompactMinimizeRequest).not.toHaveBeenCalled();
+      await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
       expect(onCompactMinimizeRequest).toHaveBeenCalledOnce();
       view.rerender(<App {...props} chatSurfaceMode="minimized" />);
       expect(screen.queryByRole('button', { name: 'Stop and send' })).toBeNull();
-      await act(async () => { await vi.advanceTimersByTimeAsync(1200); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(200); });
       expect(stop).not.toHaveBeenCalled();
       expect(cancel).not.toHaveBeenCalled();
       view.rerender(<App {...props} chatSurfaceMode="compact" />);
       expect(screen.getByRole('button', { name: 'Stop and send' })).toBeVisible();
       expect(screen.getByText('0:01')).toBeVisible();
 
-      fireEvent.click(screen.getByRole('button', { name: 'Minimize' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Collapse into a ball' }));
       view.rerender(<App {...props} chatSurfaceMode="minimized" />);
       await act(async () => { await vi.advanceTimersByTimeAsync(28_800); });
       expect(stop).toHaveBeenCalledOnce();

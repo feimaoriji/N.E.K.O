@@ -60,8 +60,30 @@ type HostedApi = {
   (`ParsedHostedDocument`: `name`, `sourceType`, `mime`, `originalSize`,
   `chars`, `encoding`, `truncated`, `content`, `meta?`). Needs the
   `document:parse` permission and must be called directly from a user event
-  handler (change, click, drop) or right after a `useConfirm()` the user
-  accepted; `userInitiated` does not apply here, later calls are rejected.
+  handler (change, click, drop) or as the one call right after a
+  `useConfirm()` the user accepted (only that single call; a second call
+  after the same confirm is rejected); `userInitiated` does not apply here,
+  later calls are rejected.
+  The host asks the user before uploading. For several files call it once
+  per file synchronously in the event handler itself (not after an
+  `await confirm(...)`, which covers only one call): calls within about 100 ms of the first share
+  one dialog that lists every file; a call made after the dialog is shown is
+  rejected with `document_parse_busy` and never rides on that answer. Accept
+  starts all listed files, cancel rejects all with
+  `document_parse_permission_denied`; aborting one call's `signal` drops only
+  that file. Accepted files are uploaded at most 2 at a time across the
+  plugin manager page, the rest queue in arrival order (an aborted upload may
+  still be finishing on the parser). A panel can have at most 20 files waiting, queued, or parsing; more
+  reject with `document_parse_busy`. While an action `confirm` dialog is open
+  the call is rejected with `document_parse_permission_denied` instead. Retry a busy rejection only from a new
+  user event (or as the one call right after an accepted `useConfirm()`); a retry from a
+  timer or other async code is rejected with
+  `document_parse_permission_denied`. Confirmation and queue time count
+  toward `timeoutMs` (default 30 s from the call); pass a larger one if
+  needed. Other codes: `document_parse_timeout`, `document_too_large`
+  (16 MiB), `unsupported_document`. A call aborted through its own `signal`
+  rejects with `name === "AbortError"` (same name as an aborted `fetch()`)
+  and no `code`.
 - `refresh`: reloads `@ui.context` state and re-renders.
 - `display`: `getState()`, `requestMode("focus" | "fullscreen")`, `exit()`,
   `onStateChange(listener)` (returns an unsubscribe function). Requests
@@ -137,7 +159,7 @@ controls also `invalid?` and `error?`.
 ## Buttons and Actions
 
 - `Button({ tone?, variant?, type?, disabled?, onClick? })` (`variant` aliases `tone`), `ButtonGroup`
-- `ActionButton({ action? | actionId?, label?, tone?, values? | args?, refresh?, confirm?, onResult?, onError? })`: calls an action; when `confirm` or the action's `confirm` is set it asks via `window.confirm`, which the sandbox blocks, so the click silently does nothing (ask with `useConfirm()` instead); refreshes context unless `refresh === false` or the action has `refresh_context: false`.
+- `ActionButton({ action? | actionId?, label?, tone?, values? | args?, refresh?, confirm?, onResult?, onError? })`: calls an action; when the `confirm` prop or the passed `action` object's `confirm` is set, the host opens a confirmation dialog before running the action (with only `actionId`, the button does not look up the action's `@ui.action(confirm=...)`, so pass `action={...}` from the context or set `confirm` explicitly); refreshes context unless `refresh === false` or the passed `action` object has `refresh_context: false` (again not looked up from `actionId`: pass the action object or set `refresh={false}`); `onResult` runs only after that refresh succeeds.
 - `ActionForm({ action?, submitLabel?, successMessage?, onResult?, onError? })`: a form built from `action.input_schema` (enum → `Select`, boolean → `Switch`, object/array → `Textarea`, else `Input`) with shallow required/type/enum checks.
 - `RefreshButton({ label?, tone?, onRefresh?, onError? })`: calls `api.refresh()`.
 - `AsyncBlock<T>({ load, deps?, fallback?, loadingText?, error?, errorTitle? })`: small UI-local async reads; primary state belongs in `@ui.context`.

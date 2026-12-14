@@ -106,7 +106,6 @@ from datetime import datetime, timezone  # noqa
 from config import (
     EXTERNAL_IMPORT_MAX_REQUEST_BODY_BYTES,
     MAIN_SERVER_PORT,
-    MONITOR_SERVER_PORT,
     USER_NOTIFICATION_ERROR_MAX_CHARS,
     USER_PLUGIN_BASE,
 )  # noqa
@@ -134,6 +133,8 @@ from utils.asgi_body_limit import InboundBodySizeLimitMiddleware  # noqa: E402
 from utils.http.knowledge_proxy import PACK_BODY_MAX_BYTES  # noqa: E402
 from utils.avatar_tool_store import AVATAR_TOOL_MAX_MULTIPART_BODY_BYTES  # noqa: E402
 from utils.host_origin_guard import HostOriginGuardMiddleware  # noqa: E402
+
+_heartbeat_tasks: set[asyncio.Task] = set()
 
 _main_log_level = getattr(
     logging, (os.environ.get("NEKO_LOG_LEVEL") or "INFO").upper(), logging.INFO
@@ -217,11 +218,13 @@ from main_routers.workshop_router import (
     sync_workshop_character_cards,
     warmup_ugc_cache,
 )  # noqa
+from main_routers.local_access import is_direct_loopback_request  # noqa
 
 # Resolve templates through _get_app_root.
 template_dir = _get_app_root()
 
 templates = Jinja2Templates(directory=template_dir)
+templates.env.globals["theme_packages_available"] = is_direct_loopback_request
 
 
 def initialize_steamworks(*, quiet: bool = False):
@@ -250,7 +253,10 @@ def initialize_steamworks(*, quiet: bool = False):
         steamworks = STEAMWORKS()
         # Show detailed Steamworks initialization logs.
         _trace("正在初始化Steamworks...")
-        steamworks.initialize()
+        # In merged mode the launcher's cloud import may have given up on a call
+        # that is about to succeed. Only the startup attempt (off the loop) waits
+        # for it; quiet lazy retries can run on the event loop.
+        steamworks.initialize(wait_for_pending=not quiet)
         steamworks.UserStats.RequestCurrentStats()
         # Retrieve app ID again after initialization to confirm.
         actual_app_id = steamworks.app_id
@@ -1030,6 +1036,17 @@ async def _ensure_main_server_runtime_initialized(*, reason: str) -> bool:
             return False
 
         try:
+            # Before the cloud import, so it reuses this handle instead of
+            # running its own SDK init + shutdown. Off the loop: in merged mode
+            # all three servers share it, and Steam may be slow right after boot.
+            logger.info("正在初始化 Steamworks...")
+            steamworks = await asyncio.to_thread(initialize_steamworks)
+
+            from main_routers.shared_state import set_steamworks
+
+            set_steamworks(steamworks)
+            await asyncio.to_thread(get_default_steam_info)
+
             if is_cloudsave_disabled():
                 logger.warning(
                     "Steam Auto-Cloud startup skipped because cloudsave is disabled for this session"
@@ -1047,6 +1064,7 @@ async def _ensure_main_server_runtime_initialized(*, reason: str) -> bool:
                         "import_if_needed",
                         reason="main_server_startup",
                         budget_seconds=10.0,
+                        **({"steamworks": steamworks} if steamworks is not None else {}),
                         **({"on_characters_removed": recorder} if recorder is not None else {}),
                     )
                     logger.info("Steam Auto-Cloud startup import: %s", import_result)
@@ -1070,14 +1088,6 @@ async def _ensure_main_server_runtime_initialized(*, reason: str) -> bool:
             except Exception as e:
                 logger.warning("角色稳定 id 补发失败，下次启动重试: %s", e)
             await _sync_memory_server_after_startup_import(import_result)
-
-            logger.info("正在初始化 Steamworks...")
-            steamworks = initialize_steamworks()
-
-            from main_routers.shared_state import set_steamworks
-
-            set_steamworks(steamworks)
-            get_default_steam_info()
 
             _preload_task = asyncio.create_task(_background_preload())
             # Start game-session timeout cleanup tasks.
@@ -1308,6 +1318,12 @@ async def release_storage_startup_barrier(
     schedule_desktop_chat_sync_start(_config_manager)
     from main_routers.proactive_feedback_router import schedule_start as schedule_proactive_feedback_start
     schedule_proactive_feedback_start()
+    # Detached; its first run waits ten minutes and works on its own thread.
+    from main_logic.watch_together.maintenance import schedule as schedule_watch_together_maintenance
+    schedule_watch_together_maintenance()
+    # Detached one-shot reconciliation of self-settings ledger crash leftovers.
+    from main_logic.self_settings.reconcile import schedule_self_settings_reconciliation
+    schedule_self_settings_reconciliation(_config_manager)
     return {
         "ok": True,
         "initialized": bool(initialized),
@@ -1394,7 +1410,9 @@ async def on_startup():
                         )
                     _last = _now
 
-            asyncio.create_task(_event_loop_heartbeat())
+            heartbeat_task = asyncio.create_task(_event_loop_heartbeat())
+            _heartbeat_tasks.add(heartbeat_task)
+            heartbeat_task.add_done_callback(_heartbeat_tasks.discard)
             logger.info("[asyncio] heartbeat enabled (stalls > 300ms will be logged)")
 
         # Health watchdog captures counters into the memory ring every 5 minutes,
@@ -1404,6 +1422,18 @@ async def on_startup():
             _start_debug_health_watchdog()
         except Exception as _e:
             logger.debug(f"[debug_health] start watchdog failed: {_e}")
+
+        # Started without the launcher (a container, each server by hand),
+        # nothing has recovered interrupted character renames / deletes, and
+        # the servers run on the half-done state. That goes on record, so that
+        # a recovery by a later launch keeps what is written from now on.
+        # One directory listing off the loop when nothing is pending.
+        try:
+            from services.character_operation_journal import defer_pending_character_operations
+
+            await asyncio.to_thread(defer_pending_character_operations, _config_manager)
+        except Exception as _e:
+            logger.warning("pending character operation journals could not be noted: %s", _e)
 
         blocking_reason = get_storage_startup_blocking_reason(_config_manager)
         if blocking_reason:
@@ -1422,6 +1452,10 @@ async def on_startup():
         schedule_desktop_chat_sync_start(_config_manager)
         from main_routers.proactive_feedback_router import schedule_start as schedule_proactive_feedback_start
         schedule_proactive_feedback_start()
+        from main_logic.watch_together.maintenance import schedule as schedule_watch_together_maintenance
+        schedule_watch_together_maintenance()
+        from main_logic.self_settings.reconcile import schedule_self_settings_reconciliation
+        schedule_self_settings_reconciliation(_config_manager)
 
 
 @app.on_event("shutdown")
@@ -1504,22 +1538,6 @@ async def on_shutdown():
             pending_cancellation=shutdown_cancellation,
             cancellation_budget=cancellation_budget,
         )
-
-        # Theme Studio starts lazily, so there may be nothing to stop. When it
-        # did start: stop the schedule thread and let a write in progress finish
-        # (bounded; every write is atomic, so a timeout leaves no partial file).
-        try:
-            from theme_studio import shutdown_service_async as _theme_studio_shutdown
-
-            shutdown_cancellation = await _run_shutdown_step(
-                lambda: _theme_studio_shutdown(3.0),
-                what="theme studio shutdown",
-                deadline_monotonic=time.monotonic() + 3.5,
-                pending_cancellation=shutdown_cancellation,
-                cancellation_budget=cancellation_budget,
-            )
-        except Exception as e:
-            logger.debug(f"theme studio shutdown failed: {e}")
 
         # Wait for preload tasks if still running.
         if _preload_task:
@@ -1778,6 +1796,34 @@ async def on_shutdown():
                 cancellation_budget=cancellation_budget,
             )
 
+        # Drain tracked self-settings turn-check tasks before closing HTTP/LLM pools.
+        try:
+            from .character_runtime import aclose_self_settings_turn_check_tasks
+
+            shutdown_cancellation = await _run_shutdown_step(
+                aclose_self_settings_turn_check_tasks,
+                what="self_settings_turn_check_tasks 清理",
+                deadline_monotonic=time.monotonic() + 2.5,
+                pending_cancellation=shutdown_cancellation,
+                cancellation_budget=cancellation_budget,
+            )
+        except Exception as e:
+            logger.debug(f"self_settings_turn_check_tasks 清理失败: {e}", exc_info=True)
+
+        # Stop detached self-settings startup reconciliation before closing HTTP pools.
+        try:
+            from main_logic.self_settings.reconcile import aclose_self_settings_reconciliation
+
+            shutdown_cancellation = await _run_shutdown_step(
+                aclose_self_settings_reconciliation,
+                what="self_settings_reconciliation cleanup",
+                deadline_monotonic=time.monotonic() + 2.0,
+                pending_cancellation=shutdown_cancellation,
+                cancellation_budget=cancellation_budget,
+            )
+        except Exception as e:
+            logger.debug(f"self_settings_reconciliation cleanup failed: {e}", exc_info=True)
+
         # Close shared internal httpx pools after dependent release/upload.
         try:
             from utils.internal_http_client import aclose_internal_http_client
@@ -1805,6 +1851,21 @@ async def on_shutdown():
             )
         except Exception as e:
             logger.debug(f"external_http_client 清理失败: {e}", exc_info=True)
+
+        # ConfiguredTurnCheckLLM is exclusively owned by main_server, so close it even when
+        # merged-mode defers shared cross-server pool cleanup.
+        try:
+            from utils.turn_check import aclose_turn_check_llm
+
+            shutdown_cancellation = await _run_shutdown_step(
+                aclose_turn_check_llm,
+                what="turn_check_llm 清理",
+                deadline_monotonic=time.monotonic() + 2.0,
+                pending_cancellation=shutdown_cancellation,
+                cancellation_budget=cancellation_budget,
+            )
+        except Exception as e:
+            logger.debug(f"turn_check_llm 清理失败: {e}", exc_info=True)
 
         # Close pooled LLM and decision httpx clients owned by this loop
         # unless a merged-mode host owns the shared loop and closes them after

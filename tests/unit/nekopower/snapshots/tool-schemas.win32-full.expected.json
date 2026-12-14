@@ -372,6 +372,10 @@
       "type": "string"
      }
     },
+    "topic": {
+     "type": "string",
+     "description": "Optional short topic name when filing a note outside a named project (pick an existing topic from the brief or name a new one; omit for default)."
+    },
     "supersedes": {
      "type": "string",
      "description": "Optional id or exact title of an outdated active note that this verified correction replaces. Requires confidence='verified'."
@@ -509,6 +513,10 @@
     "duty": {
      "type": "string",
      "description": "Optional. One line on the kind of work this session takes from now on, for the card the user sees it by: its area and the kind of task, not what was just done. Only when this commission changed that; otherwise leave it out."
+    },
+    "create_pr": {
+     "type": "boolean",
+     "description": "Draft PR, when offered."
     }
    },
    "required": [

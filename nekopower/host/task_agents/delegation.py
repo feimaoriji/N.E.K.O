@@ -29,6 +29,7 @@ from typing import Any
 from nekopower.host.ledger import Commission, Session
 from nekopower.host.paths import DEFAULT_PROJECT
 from nekopower.host.permissions import OPEN_SESSION, PermissionDecision
+from .lifecycle import ActiveSetFence
 from .types import (
     logger,
     LEAD_NAME,
@@ -399,28 +400,59 @@ class DelegationMixin:
                 preset=preset,
                 duty=duty,
                 seat=seat,
+                adhoc=1,
             )
-        await self.settle_model(target)
+
+        async def _cleanup_unbriefed_shell() -> bool:
+            try:
+                async with self.families.placing:
+                    if self.on_its_way_to(target.id):
+                        return False
+                    return await self._ledger.discard_unbriefed_session(target.id)
+            except Exception:  # noqa: BLE001 - best-effort cleanup; caller still sees the real briefing failure
+                logger.warning("discarding unbriefed member session %s failed", target.id, exc_info=True)
+                return False
+
+        async def _note_member_opened() -> None:
+            try:
+                await self._ledger.append_event(
+                    commission.id,
+                    "member_opened",
+                    {
+                        "session": target.id,
+                        "name": target.name,
+                        "preset": preset,
+                        "changes_files": bool(template.changes_files),
+                    },
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 - the note is for the record; the member is there all the same
+                logger.warning("noting that a member was opened for commission %s failed", commission.id, exc_info=True)
+
         try:
-            await self._ledger.append_event(
-                commission.id,
-                "member_opened",
-                {"session": target.id, "name": target.name, "preset": preset, "changes_files": bool(template.changes_files)},
-            )
-        except asyncio.CancelledError:
+            await self.settle_model(target)
+        except BaseException:
+            if not await _cleanup_unbriefed_shell():
+                await _note_member_opened()
             raise
-        except Exception:  # noqa: BLE001 - the note is for the record; the member is there all the same
-            logger.warning("noting that a member was opened for commission %s failed", commission.id, exc_info=True)
         send = self._session_action("message_session", self._cb_session_send)
         try:
             await send(caller.id, {"to": target.id, "message": brief, "notify_when_done": True})
         except asyncio.CancelledError:
+            if not await _cleanup_unbriefed_shell():
+                await _note_member_opened()
             raise
-        except Exception as exc:  # noqa: BLE001 - the member is there; its opener is told why it has no work
+        except Exception as exc:  # noqa: BLE001 - remove unbriefed empty shell so it never holds a slot
             # As a call that failed: nothing was set going that the caller could wait for, and a
             # turn that ends with nothing said after it came to nothing (``_only_waiting_remains``
             # of the runtime looks past calls that failed).
-            raise RuntimeError(texts.STAFF_OPENED_NOT_BRIEFED.format(name=target.name, reason=exc)) from exc
+            removed = await _cleanup_unbriefed_shell()
+            if not removed:
+                await _note_member_opened()
+            template_text = texts.STAFF_OPEN_BRIEF_FAILED if removed else texts.STAFF_OPENED_NOT_BRIEFED
+            raise RuntimeError(template_text.format(name=target.name, reason=exc)) from exc
+        await _note_member_opened()
         said = texts.STAFF_OPENED.format(name=target.name, hours=round(settings.SESSION_NOTICE_WAIT_SECONDS / 3600))
         return {"message": said + (texts.STAFF_OPENED_AFTER_YOUR_TURN if after_the_caller else "")}
 
@@ -680,7 +712,9 @@ class DelegationMixin:
         wanted = " ".join(str(arguments.get("preset") or "").split())
         listed = await asyncio.to_thread(self.templates.listing, target.project)
         usable = [
-            item.name for item in listed if item.valid and item.name not in (PRESET_OF_KIND["project"], SHADOW)
+            item.name
+            for item in listed
+            if item.valid and item.name not in (PRESET_OF_KIND["project"], PRESET_OF_KIND["dialogue"], SHADOW)
         ]
         preset = next((name for name in usable if wanted in (name, model_name(name))), None)
         if preset is None:
@@ -950,14 +984,14 @@ class DelegationMixin:
         from config.prompts import prompts_nekopower_brain as texts
 
         commission_id = self._at_work_in(session_id)
-        if commission_id in self._handing_claims:
+        release_claim = ActiveSetFence(self._handing_claims).try_claim(commission_id)
+        if release_claim is None:
             # Another call for it is at work beside this one (two in one turn): one hands it over.
             raise RuntimeError(texts.HAND_OVER_TWICE)
-        self._handing_claims.add(commission_id)
         try:
             return await self._hand_over(session_id, commission_id, payload, ahead=ahead)
         finally:
-            self._handing_claims.discard(commission_id)
+            release_claim()
 
     async def _hand_over(
         self, session_id: str, commission_id: str, payload: dict[str, Any], *, ahead: bool = False
@@ -1089,14 +1123,14 @@ class DelegationMixin:
                 # Made for this commission, which is on its way to it from here on: not merged
                 # or dismissed while its model is settled (``on_its_way_to``). Let go of with
                 # nothing awaited before the mark below is set, which keeps it from then on.
-                self._made_for_hand_over.add(target.id)
+                release_made = ActiveSetFence(self._made_for_hand_over).claim(target.id)
             made = True
             changes = bool(template.changes_files)
             try:
                 # The model it is sent to, by its preset: the leader's unless the user set another.
                 await self.settle_model(target)
             finally:
-                self._made_for_hand_over.discard(target.id)
+                release_made()
         if ahead:
             # To a member that is there: nothing is asked.
             return {}
@@ -1547,7 +1581,13 @@ class DelegationMixin:
 
     def _in_use_excluding_clearing(self, session_id: str) -> bool:
         """Whether anything other than a ``hold_files`` clearing lock currently uses ``session_id``."""
-        if session_id in self._held_by or session_id in self._compacting or session_id in self._copying_from:
+        if (
+            session_id in self._held_by
+            or session_id in self._compacting
+            or session_id in self._copying_from
+            or session_id in self._dialogue_listeners
+            or session_id in self._dialogue_active
+        ):
             return True
         in_hand = (*self._sessions, *self._queue, *self._taking_up, *self._requeueing)
         return any(self._session_of.get(commission_id) == session_id for commission_id in in_hand)
@@ -1564,7 +1604,14 @@ class DelegationMixin:
 
     def _in_use_session_ids(self) -> set[str]:
         """Return every session id currently considered in use in memory."""
-        ids: set[str] = set(self._held_by) | set(self._clearing) | set(self._compacting) | set(self._copying_from)
+        ids: set[str] = (
+            set(self._held_by)
+            | set(self._clearing)
+            | set(self._compacting)
+            | set(self._copying_from)
+            | set(self._dialogue_listeners)
+            | set(self._dialogue_active)
+        )
         for commission_id in (*self._sessions, *self._queue, *self._taking_up, *self._requeueing):
             sid = self._session_of.get(commission_id)
             if sid:
@@ -1755,8 +1802,10 @@ class DelegationMixin:
         application at it. The sessions came along then; the place on record
         is where they used to be, and would be made anew, empty.
         """
-        current = self._paths.session_dir(commission.id, commission.project)
         recorded = self._recorded_session_dir(commission)
+        if getattr(commission, "kind", None) == "dialogue" and recorded is not None:
+            return recorded
+        current = self._paths.session_dir(commission.id, commission.project)
         if recorded is None:
             return current
         if not _has_transcript(recorded) and _has_transcript(current):
@@ -1808,6 +1857,24 @@ class DelegationMixin:
         try:
             among = workdir.relative_to(recorded.parent)
         except ValueError:
+            # Relocate ad-hoc stray workdirs under ``workspaces/_default/tasks/``
+            # only when the resolved session_dir actually moved with a relocated
+            # data root (not when storage settings changed and the session stayed
+            # at its old path).
+            resolved_session = Path(session_dir)
+            if os.path.normcase(os.path.normpath(str(resolved_session))) != os.path.normcase(
+                os.path.normpath(str(recorded))
+            ):
+                try:
+                    if recorded.parents[3].name == "task_agents" and resolved_session.parents[3].name == "task_agents":
+                        old_root = recorded.parents[4]
+                        new_root = resolved_session.parents[4]
+                        rel_ad_hoc = workdir.relative_to(old_root)
+                        if rel_ad_hoc.parts[:3] == ("workspaces", "_default", "tasks"):
+                            return new_root / rel_ad_hoc
+                except (IndexError, ValueError):
+                    # Recorded path layout does not match host root; keep original workdir as-is.
+                    pass
             return workdir
         # (The directory it was, when the session is where the record has it.)
         return session_dir.parent / among

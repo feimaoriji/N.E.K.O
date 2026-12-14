@@ -18,11 +18,13 @@
 import asyncio
 import atexit
 import base64
+import inspect
 import ipaddress
 import logging
 import sys
 import time
 import traceback
+import uuid
 from dataclasses import dataclass
 from io import BytesIO
 from typing import Any, Optional
@@ -591,16 +593,32 @@ def _resolve_event_source(event: dict) -> tuple[str, str]:
     return kind, name
 
 
-async def _register_task_agent_media_chat_blocks(event: dict, mgr: Any) -> bool:
-    """Validate task-agent report media artifacts, register them in-memory, and emit chat_blocks.
+_TASK_OUTCOME_CARD_OUTPUT_HINT = (
+    "A task outcome card with details has been placed in the chat; "
+    "refer to it briefly without repeating raw logs or diffs."
+)
+_TASK_OUTCOME_VALID_STATUSES: frozenset[str] = frozenset(
+    {"completed", "failed", "blocked", "cancelled"}
+)
+_POWER_DETAIL_TABS: frozenset[str] = frozenset(
+    {
+        "overview", "trace", "diff", "plan", "artifacts",
+        "familiars", "activity", "rules", "notes", "reviews", "preferences",
+    }
+)
 
-    Returns True only when at least one validated image block was emitted to a
-    connected chat WebSocket, so callers attach ``output_hint`` solely when
-    inline rendering actually succeeded.
+
+async def _collect_validated_task_agent_media(
+    event: dict,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
+    """Validate task-agent report media artifacts and register them in the media store.
+
+    Returns ``(image_chat_blocks, outcome_artifacts, validated_digests)``.
+    Cancellation propagates rather than being swallowed as a validation error.
     """
     raw_items = event.get("media_artifacts")
-    if not isinstance(raw_items, list) or not raw_items or not hasattr(mgr, "render_chat_blocks"):
-        return False
+    if not isinstance(raw_items, list) or not raw_items:
+        return [], [], []
 
     from config.nekopower_settings import (
         TASK_AGENT_MEDIA_ARTIFACT_COLLECT_TIMEOUT_SECONDS,
@@ -610,7 +628,8 @@ async def _register_task_agent_media_chat_blocks(event: dict, mgr: Any) -> bool:
     from nekopower.host.media_artifacts import aread_validated_media_artifact
 
     store = get_agent_media_store()
-    blocks: list[dict[str, Any]] = []
+    image_blocks: list[dict[str, Any]] = []
+    outcome_artifacts: list[dict[str, Any]] = []
     validated_digests: list[str] = []
     timeout_s = max(0.0, float(TASK_AGENT_MEDIA_ARTIFACT_COLLECT_TIMEOUT_SECONDS))
     if timeout_s <= 0:
@@ -620,7 +639,7 @@ async def _register_task_agent_media_chat_blocks(event: dict, mgr: Any) -> bool:
             timeout_s,
             event.get("task_id") or "",
         )
-        return False
+        return [], [], []
 
     try:
         async with asyncio.timeout(timeout_s):
@@ -645,27 +664,44 @@ async def _register_task_agent_media_chat_blocks(event: dict, mgr: Any) -> bool:
                     logger.warning("[EventBus] task-agent media registration rejected: %s", exc)
                     continue
                 validated_digests.append(artifact.sha256)
-                blocks.append(
+                media_url = f"/api/agent/media/{artifact_id}"
+                image_blocks.append(
                     {
                         "type": "image",
-                        "url": f"/api/agent/media/{artifact_id}",
+                        "url": media_url,
                         "alt": artifact.alt,
                         "width": artifact.width,
                         "height": artifact.height,
                     }
                 )
+                artifact_item: dict[str, Any] = {
+                    "url": media_url,
+                    "mime": artifact.mime,
+                }
+                if artifact.alt:
+                    artifact_item["caption"] = artifact.alt
+                outcome_artifacts.append(artifact_item)
     except TimeoutError:
         logger.warning(
             "[EventBus] task-agent media re-validation timed out after %.1fs; "
             "continuing delivery with %d validated image(s): task_id=%s",
             timeout_s,
-            len(blocks),
+            len(image_blocks),
             event.get("task_id") or "",
         )
 
-    if not blocks:
-        return False
+    return image_blocks, outcome_artifacts, validated_digests
 
+
+async def _emit_legacy_task_agent_media_chat_blocks(
+    event: dict,
+    mgr: Any,
+    blocks: list[dict[str, Any]],
+    validated_digests: list[str],
+) -> bool:
+    """Emit standalone ``image`` chat blocks for test doubles lacking ``stage_task_outcome``."""
+    if not blocks or not hasattr(mgr, "render_chat_blocks"):
+        return False
     visible_source, visible_source_name = _resolve_event_source(event)
     task_id = str(event.get("task_id") or "").strip()
     report_token = str(event.get("report_id") or event.get("event_id") or "").strip()
@@ -690,6 +726,371 @@ async def _register_task_agent_media_chat_blocks(event: dict, mgr: Any) -> bool:
             exc,
         )
         return False
+
+
+async def _register_task_agent_media_chat_blocks(event: dict, mgr: Any) -> bool:
+    """Validate task-agent report media artifacts, register them in-memory, and emit chat_blocks.
+
+    Returns True only when at least one validated image block was emitted to a
+    connected chat WebSocket, so callers attach ``output_hint`` solely when
+    inline rendering actually succeeded.
+    """
+    if not hasattr(mgr, "render_chat_blocks"):
+        return False
+    blocks, _outcome_artifacts, validated_digests = await _collect_validated_task_agent_media(event)
+    if not blocks:
+        return False
+    return await _emit_legacy_task_agent_media_chat_blocks(event, mgr, blocks, validated_digests)
+
+
+def _sanitize_power_detail_ref(
+    raw_ref: Any,
+    *,
+    commission_id: str,
+    fallback_tab: str = "overview",
+) -> dict[str, Any]:
+    """Return a Zod-compliant ``powerDetailRef`` dict for a commission outcome card."""
+    resolved_fallback_tab = fallback_tab if fallback_tab in _POWER_DETAIL_TABS else "overview"
+    if isinstance(raw_ref, dict) and raw_ref.get("page") in ("commission", "familiar"):
+        ref: dict[str, Any] = {"page": raw_ref["page"]}
+        for key in ("commission", "familiar", "project"):
+            val = str(raw_ref.get(key) or "").strip()
+            if val:
+                ref[key] = val
+        tab = str(raw_ref.get("tab") or "").strip()
+        if tab in _POWER_DETAIL_TABS:
+            ref["tab"] = tab
+        if ref["page"] == "commission" and "commission" not in ref:
+            ref["commission"] = commission_id
+        if "tab" not in ref and ref["page"] == "commission":
+            ref["tab"] = resolved_fallback_tab
+        return ref
+    return {
+        "page": "commission",
+        "commission": commission_id,
+        "tab": resolved_fallback_tab,
+    }
+
+
+def _build_task_outcome_block(
+    event: dict,
+    validated_artifacts: list[dict[str, Any]],
+    *,
+    cb_status: str,
+    lanlan_name: str = "",
+    master_name: str = "",
+) -> dict[str, Any] | None:
+    """Construct a structured ``task_outcome`` companion block when substantive output exists."""
+    commission_id = str(event.get("task_id") or "").strip()
+    if not commission_id:
+        return None
+    normalized_status = cb_status if cb_status in _TASK_OUTCOME_VALID_STATUSES else (
+        "completed" if bool(event.get("success", True)) else "failed"
+    )
+    has_media = bool(validated_artifacts)
+    landed_count = 0
+    try:
+        landed_count = max(0, int(event.get("landed_files_count") or 0))
+    except (TypeError, ValueError):
+        landed_count = 0
+    has_diff = bool(event.get("has_diff")) or landed_count > 0
+    has_plan = bool(event.get("has_plan"))
+    raw_ui_notice = event.get("ui_notice") if isinstance(event.get("ui_notice"), dict) and event.get("ui_notice") else None
+    raw_error = str(event.get("error_message") or "").strip()
+    is_failure_like = (
+        not bool(event.get("success", True))
+        or normalized_status in ("failed", "blocked", "cancelled")
+        or bool(raw_error)
+    )
+    raw_highlights = [
+        str(item).strip()
+        for item in (event.get("highlights") or [])
+        if isinstance(item, str) and str(item).strip()
+    ][:3]
+    outcome_brief = str(event.get("outcome_brief") or "").strip()
+    had_raw_media = bool(isinstance(event.get("media_artifacts"), list) and event.get("media_artifacts"))
+    has_substantive_text_ref = (
+        not had_raw_media
+        and bool(outcome_brief)
+        and isinstance(event.get("commission_ref"), dict)
+    )
+    if not (
+        has_media
+        or has_diff
+        or has_plan
+        or is_failure_like
+        or raw_highlights
+        or has_substantive_text_ref
+        or raw_ui_notice is not None
+    ):
+        return None
+
+    title = str(event.get("title") or event.get("source_name") or "").strip() or commission_id
+    fallback_tab = "artifacts" if has_media else ("diff" if has_diff else "overview")
+    detail_ref = _sanitize_power_detail_ref(
+        event.get("commission_ref"),
+        commission_id=commission_id,
+        fallback_tab=fallback_tab,
+    )
+    block: dict[str, Any] = {
+        "type": "task_outcome",
+        "commissionId": commission_id,
+        "status": normalized_status,
+        "title": title,
+        "detailRef": detail_ref,
+    }
+
+    raw_familiar = event.get("familiar")
+    if isinstance(raw_familiar, dict):
+        fam_title = str(raw_familiar.get("title") or raw_familiar.get("preset") or "").strip()
+        if fam_title:
+            fam_obj: dict[str, Any] = {"title": fam_title}
+            preset = str(raw_familiar.get("preset") or "").strip()
+            if preset:
+                fam_obj["preset"] = preset
+            level = raw_familiar.get("level")
+            if isinstance(level, int) and not isinstance(level, bool) and level >= 0:
+                fam_obj["level"] = level
+            if isinstance(raw_familiar.get("leveled"), bool):
+                fam_obj["leveled"] = raw_familiar["leveled"]
+            reached = raw_familiar.get("reached")
+            if reached is None or (isinstance(reached, int) and not isinstance(reached, bool) and reached > 0):
+                fam_obj["reached"] = reached
+            block["familiar"] = fam_obj
+
+    highlights = list(raw_highlights)
+    if not highlights and outcome_brief and outcome_brief != title:
+        highlights = [outcome_brief]
+    if highlights:
+        block["highlights"] = highlights[:3]
+
+    if raw_ui_notice is not None:
+        block["uiNotice"] = _apply_role_placeholders_to_ui_notice(
+            raw_ui_notice,
+            lanlan_name=lanlan_name,
+            master_name=master_name,
+        )
+
+    if is_failure_like or raw_error:
+        from nekopower.host.commission_archive import extract_error_preview
+
+        if raw_ui_notice is not None:
+            err_source = raw_error or str(event.get("text") or event.get("summary") or "").strip()
+        else:
+            err_source = raw_error or str(event.get("summary") or event.get("text") or "").strip()
+        err_preview = extract_error_preview(err_source)
+        if err_preview:
+            block["errorPreview"] = err_preview
+
+    if validated_artifacts:
+        block["artifacts"] = validated_artifacts[:4]
+
+    return block
+
+
+def _task_outcome_generation_matches(mgr: Any, expected_generation: int | None) -> bool:
+    """Return True when ``mgr`` has no generation counter or still matches ``expected_generation``."""
+    if expected_generation is None:
+        return True
+    get_gen_fn = getattr(mgr, "_get_task_outcome_generation", None)
+    if not callable(get_gen_fn):
+        return True
+    return int(get_gen_fn()) == expected_generation
+
+
+async def _commit_task_outcome_checked(
+    mgr: Any,
+    delivery_id: str,
+    *,
+    mode: str,
+    turn_id: str | None = None,
+    block: dict[str, Any] | None = None,
+    expected_generation: int | None = None,
+) -> bool:
+    """Invoke ``mgr.commit_task_outcome`` while enforcing ``expected_generation`` when supported."""
+    if not _task_outcome_generation_matches(mgr, expected_generation):
+        return False
+    commit_fn = getattr(mgr, "commit_task_outcome", None)
+    if not callable(commit_fn):
+        return False
+    commit_kwargs: dict[str, Any] = {"mode": mode}
+    if turn_id is not None:
+        commit_kwargs["turn_id"] = turn_id
+    if block is not None:
+        commit_kwargs["block"] = block
+    if expected_generation is not None:
+        try:
+            sig = inspect.signature(commit_fn)
+            accepts_expected_gen = (
+                "expected_generation" in sig.parameters
+                or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD
+                    for p in sig.parameters.values()
+                )
+            )
+        except (TypeError, ValueError):
+            accepts_expected_gen = False
+        if accepts_expected_gen:
+            commit_kwargs["expected_generation"] = expected_generation
+    return bool(await commit_fn(delivery_id, **commit_kwargs))
+
+
+def _remember_pending_task_outcome_checked(
+    mgr: Any,
+    delivery_id: str,
+    block: dict[str, Any],
+    *,
+    cb: dict[str, Any] | None = None,
+    expected_generation: int | None = None,
+    failed_ws: Any = None,
+    check_ws_switch: bool = False,
+) -> bool:
+    """Buffer an undelivered card only while ``expected_generation`` is still current."""
+    if not _task_outcome_generation_matches(mgr, expected_generation):
+        return False
+    remember_fn = getattr(mgr, "_remember_pending_task_outcome_commit", None)
+    if not callable(remember_fn):
+        return False
+    kwargs: dict[str, Any] = {}
+    if cb is not None:
+        kwargs["cb"] = cb
+    if expected_generation is not None:
+        kwargs["generation"] = expected_generation
+    remember_fn(delivery_id, block, **kwargs)
+    if check_ws_switch:
+        switch_flush = getattr(mgr, "_maybe_schedule_flush_after_ws_switch", None)
+        if callable(switch_flush):
+            switch_flush(failed_ws)
+    return True
+
+
+async def _stage_task_outcome_for_event(
+    event: dict,
+    mgr: Any,
+    *,
+    cb_status: str,
+    delivery_mode: str,
+    delivery_id: str,
+    expected_generation: int | None = None,
+) -> tuple[dict[str, Any] | None, bool, bool, bool, Any]:
+    """Validate media and stage (or immediately commit standalone) a ``task_outcome`` block.
+
+    Returns ``(outcome_block, outcome_ready, already_committed, has_validated_media, failed_ws)``.
+    ``outcome_ready`` is True only when the frontend WebSocket send succeeded,
+    preserving the honesty invariant for ``output_hint``. ``failed_ws`` records
+    the WebSocket that failed an inline standalone commit so callers buffering
+    for retry (e.g. ``passive``) can trigger an immediate flush if a new capable
+    socket connected while the failed send was in flight.
+    """
+    if expected_generation is None:
+        get_gen_fn = getattr(mgr, "_get_task_outcome_generation", None)
+        if callable(get_gen_fn):
+            expected_generation = int(get_gen_fn())
+
+    image_blocks, validated_artifacts, validated_digests = await _collect_validated_task_agent_media(event)
+    if not _task_outcome_generation_matches(mgr, expected_generation):
+        return None, False, False, False, None
+    outcome_block = _build_task_outcome_block(
+        event,
+        validated_artifacts,
+        cb_status=cb_status,
+        lanlan_name=getattr(mgr, "lanlan_name", "") or "",
+        master_name=getattr(mgr, "master_name", "") or "",
+    )
+
+    from main_logic.core.callback_render import ws_supports_capability
+
+    ws = getattr(mgr, "websocket", None)
+    ws_connected = _is_websocket_connected(ws)
+    if hasattr(mgr, "stage_task_outcome") and (
+        ws_supports_capability(ws, "task_outcome") or not ws_connected
+    ):
+        if outcome_block is None:
+            return None, False, False, False, None
+        if delivery_mode in ("silent", "passive"):
+            commit_fn = getattr(mgr, "commit_task_outcome", None)
+            if not callable(commit_fn):
+                return outcome_block, False, False, bool(validated_artifacts), ws
+            failed_ws = getattr(mgr, "websocket", None)
+            try:
+                sent = await _commit_task_outcome_checked(
+                    mgr,
+                    delivery_id,
+                    mode="standalone",
+                    block=outcome_block,
+                    expected_generation=expected_generation,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "[EventBus] task_outcome standalone commit failed; continuing delivery: %s",
+                    exc,
+                )
+                sent = False
+            if sent and getattr(mgr, "websocket", None) is not failed_ws:
+                # Socket switched while writing to ``failed_ws``; treat as
+                # undelivered on the replacement socket so it re-flushes.
+                sent = False
+            if not _task_outcome_generation_matches(mgr, expected_generation):
+                return None, False, False, False, None
+            if not sent and delivery_mode == "silent":
+                # Silent deliveries enqueue no LLM callback to carry retries;
+                # buffer the failed standalone card for reconnect flush.
+                _remember_pending_task_outcome_checked(
+                    mgr,
+                    delivery_id,
+                    outcome_block,
+                    expected_generation=expected_generation,
+                    failed_ws=failed_ws,
+                    check_ws_switch=True,
+                )
+            return outcome_block, sent, sent, bool(validated_artifacts), (None if sent else failed_ws)
+        try:
+            stage_kwargs: dict[str, Any] = {}
+            if expected_generation is not None:
+                try:
+                    sig = inspect.signature(mgr.stage_task_outcome)
+                    accepts_expected_gen = (
+                        "expected_generation" in sig.parameters
+                        or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD
+                            for p in sig.parameters.values()
+                        )
+                    )
+                except (TypeError, ValueError):
+                    accepts_expected_gen = False
+                if accepts_expected_gen:
+                    stage_kwargs["expected_generation"] = expected_generation
+            sent = bool(
+                await mgr.stage_task_outcome(delivery_id, outcome_block, **stage_kwargs)
+            )
+        except Exception as exc:
+            logger.warning(
+                "[EventBus] task_outcome stage failed; continuing delivery: %s",
+                exc,
+            )
+            sent = False
+        if not _task_outcome_generation_matches(mgr, expected_generation):
+            if sent and hasattr(mgr, "commit_task_outcome"):
+                try:
+                    await mgr.commit_task_outcome(delivery_id, mode="withdraw")
+                except Exception as exc:
+                    logger.debug(
+                        "[EventBus] stale staged card withdraw after reset failed: %s",
+                        exc,
+                    )
+            return None, False, False, False, None
+        return outcome_block, sent, False, bool(validated_artifacts), None
+
+    # Compatibility path for legacy frontends (no ``caps=task_outcome``) or
+    # unit-test doubles mocking only ``render_chat_blocks``: preserve the
+    # pre-PR #4291 ``chat_blocks`` image path so generated images stay visible
+    # in chat and ``output_hint`` remains gated on delivery success.
+    if image_blocks and delivery_mode != "silent" and hasattr(mgr, "render_chat_blocks"):
+        sent = await _emit_legacy_task_agent_media_chat_blocks(
+            event, mgr, image_blocks, validated_digests
+        )
+        return None, sent, True, True, None
+    return None, False, False, False, None
 
 
 def _resolve_callback_origin(event_type: str, event: dict, channel: str) -> str:
@@ -932,6 +1333,70 @@ def _get_session_render_language(name):
     return getattr(manager, "_conversation_render_language", None)
 
 
+def _is_session_agent_enabled(name) -> bool:
+    """Return whether NekoPower is enabled for ``name``'s live session."""
+    manager = _get_session_manager(name)
+    if manager is None:
+        return False
+    check = getattr(manager, "_is_agent_enabled", None)
+    if callable(check):
+        try:
+            return bool(check())
+        except Exception:
+            return False
+    return bool((getattr(manager, "agent_flags", None) or {}).get("agent_enabled", False))
+
+
+def _get_session_conversation_id(name) -> Optional[str]:
+    """Return the active conversation identifier for ``name``'s live session."""
+    from main_logic.self_settings.turn_check import get_live_conversation_id
+
+    return get_live_conversation_id(_get_session_manager(name))
+
+
+_self_settings_turn_check_tasks: set[asyncio.Task] = set()
+
+
+def _spawn_self_settings_turn_check_task(coro) -> asyncio.Task:
+    """Track an in-flight self-settings turn-check coroutine without blocking the ZMQ dispatcher."""
+    task = asyncio.create_task(coro)
+    _self_settings_turn_check_tasks.add(task)
+
+    def _done(done_task: asyncio.Task) -> None:
+        _self_settings_turn_check_tasks.discard(done_task)
+        if done_task.cancelled():
+            return
+        exc = done_task.exception()
+        if exc is not None:
+            logger.warning(
+                "[EventBus] self_settings_turn_check task failed (exc_type=%s)",
+                type(exc).__name__,
+            )
+
+    task.add_done_callback(_done)
+    return task
+
+
+async def aclose_self_settings_turn_check_tasks(timeout: float = 2.0) -> None:
+    """Cancel and wait (bounded by ``timeout``) for in-flight self-settings turn-check tasks."""
+    pending = [t for t in list(_self_settings_turn_check_tasks) if not t.done()]
+    if not pending:
+        return
+    for task in pending:
+        task.cancel()
+    try:
+        await asyncio.wait_for(
+            asyncio.gather(*pending, return_exceptions=True),
+            timeout=max(float(timeout), 0.05),
+        )
+    except asyncio.TimeoutError:
+        logger.debug(
+            "[EventBus] %d self_settings_turn_check task(s) did not finish within %.1fs shutdown budget",
+            sum(1 for t in pending if not t.done()),
+            timeout,
+        )
+
+
 try:
     from main_logic.topic.delivery import register_topic_session_manager_getter
 
@@ -1011,14 +1476,15 @@ async def _broadcast_vmc_enabled(enabled: bool) -> None:
 set_vmc_enabled_callback(_broadcast_vmc_enabled)
 
 
-async def _send_nekopower_question(event: dict) -> None:
+async def _send_nekopower_question(event: dict) -> bool:
     """Tell the page what a NekoPower commission asks the user, or that it stopped waiting.
 
     To the session of the character it belongs to; to every connected one
-    where that is not known, as a task update is.
+    where that is not known, as a task update is. Returns True iff the frame
+    was delivered to at least one connected WebSocket.
     """
     question = event.get("question")
-    payload = {
+    payload: dict[str, Any] = {
         "type": "nekopower_question",
         "task_id": str(event.get("task_id") or ""),
         "title": str(event.get("title") or ""),
@@ -1028,18 +1494,21 @@ async def _send_nekopower_question(event: dict) -> None:
         # Of one that stopped waiting: which question that was ("" where it is not known).
         "question_id": str((question.get("id") if isinstance(question, dict) else event.get("question_id")) or ""),
     }
+    if isinstance(event.get("commission_ref"), dict) and event["commission_ref"]:
+        payload["commission_ref"] = event["commission_ref"]
     if not payload["task_id"]:
-        return
+        return False
     mgr = _get_session_manager(event.get("lanlan_name"))
     if not mgr:
-        await _broadcast_to_all_connected(payload)
-        return
+        return (await _broadcast_to_all_connected(payload)) > 0
     ws = getattr(mgr, "websocket", None)
     if _is_websocket_connected(ws):
         try:
             await ws.send_json(payload)
+            return True
         except Exception as e:
             logger.warning("[EventBus] nekopower_question send failed for lanlan=%s: %s", event.get("lanlan_name"), e)
+    return False
 
 
 def _apply_role_placeholders_to_ui_notice(
@@ -1116,6 +1585,28 @@ async def _handle_agent_event(event: dict):
                 lanlan,
             )
             notify_turn_check_ack(str(event.get("event_id") or ""))
+            return
+
+        if event_type == "self_settings_turn_check":
+            from main_logic.self_settings.turn_check import handle_self_settings_turn_check_event
+
+            _spawn_self_settings_turn_check_task(
+                handle_self_settings_turn_check_event(
+                    event,
+                    session_manager_getter=_get_session_manager,
+                )
+            )
+            return
+
+        if event_type == "builtin_turn_check":
+            from main_logic.toolkit.turn_check import handle_builtin_turn_check_event
+
+            _spawn_self_settings_turn_check_task(
+                handle_builtin_turn_check_event(
+                    event,
+                    session_manager_getter=_get_session_manager,
+                )
+            )
             return
 
         if event_type == "voice_bridge_result":
@@ -1223,12 +1714,13 @@ async def _handle_agent_event(event: dict):
         # to answer; or, with no question, that it does not wait for the user
         # any more (the card is closed). A question comes on the sentence she
         # is to pass on, which goes on below as it always did.
+        sent_question_card = False
         if event_type == "nekopower_question" or (
             event_type == "proactive_message"
             and event.get("channel") == "nekopower"
             and isinstance(event.get("question"), dict)
         ):
-            await _send_nekopower_question(event)
+            sent_question_card = await _send_nekopower_question(event)
             if event_type == "nekopower_question":
                 return
 
@@ -1388,6 +1880,13 @@ async def _handle_agent_event(event: dict):
             # plugin authored the text, indentation included); only the
             # empty-check / log / callback paths use the stripped form.
             text = raw_text.strip()
+            # HUD/chat text can differ from the facts sent to the model.
+            # Only legacy events without fact fields use display text as callback content.
+            cb_summary = str(event.get("summary") or "").strip()
+            cb_detail = str(event.get("detail") or "").strip()
+            spoken_brief = str(event.get("spoken_brief") or "").strip()
+            if not any(field in event for field in ("summary", "detail", "spoken_brief")):
+                cb_summary = cb_detail = text
 
             event_metadata = (
                 event.get("metadata")
@@ -1749,88 +2248,54 @@ async def _handle_agent_event(event: dict):
                             e,
                         )
 
-            rendered_task_media = False
+            cb_status = event.get("status") or (
+                "completed" if event.get("success", True) else "failed"
+            )
+            # delivery_mode controls how the callback reaches the LLM:
+            #   proactive (default): enqueue + immediately schedule trigger_agent_callbacks
+            #   passive            : enqueue only (next user turn will drain)
+            #   silent             : skip LLM channel entirely (frontend HUD still fires)
+            delivery_mode = (event.get("delivery_mode") or "proactive").strip()
+            if delivery_mode not in ("proactive", "passive", "silent"):
+                delivery_mode = "proactive"
+            if (event.get("ai_behavior") or "").strip() == "blind":
+                delivery_mode = "silent"
+
+            get_gen_fn = getattr(mgr, "_get_task_outcome_generation", None)
+            outcome_gen: int | None = (
+                int(get_gen_fn()) if callable(get_gen_fn) else None
+            )
+            outcome_delivery_id = str(event.get("delivery_id") or "").strip() or uuid.uuid4().hex
+            outcome_block: dict[str, Any] | None = None
+            outcome_ready = False
+            outcome_already_committed = False
+            outcome_has_media = False
+            outcome_failed_ws: Any = None
             if (
                 event_type == "task_result"
                 and str(event.get("channel") or "") == "task_agent"
-                and isinstance(event.get("media_artifacts"), list)
-                and event.get("media_artifacts")
-                and (event.get("delivery_mode") or "proactive").strip() != "silent"
                 and (event.get("ai_behavior") or "").strip() != "blind"
                 and (not isinstance(visibility, list) or "chat" in visibility)
             ):
-                rendered_task_media = await _register_task_agent_media_chat_blocks(event, mgr)
-
-            if text or deferred_callback_images:
-                if event.get("direct_reply"):
-                    detail_text = (event.get("detail") or text).strip()
-                    # Plugin-supplied direct_reply text bypasses the LLM and
-                    # speaks/types verbatim. Plugin authors may write
-                    # ``{MASTER_NAME}``/``{LANLAN_NAME}`` placeholders since
-                    # they don't know which session their text will route to;
-                    # expand here so the placeholder doesn't reach TTS/UI
-                    # literally. (See main_logic.core.apply_role_placeholders
-                    # for the contract — same helper as the LLM-injection path
-                    # so all plugin-text exits share one spelling.)
-                    detail_text = core.apply_role_placeholders(
-                        detail_text,
-                        lanlan_name=getattr(mgr, "lanlan_name", "") or "",
-                        master_name=getattr(mgr, "master_name", "") or "",
-                    )
-                    delivered = False
-                    if detail_text and hasattr(mgr, "send_lanlan_response"):
-                        try:
-                            await mgr.rotate_speech_id_for_response_done()
-                            direct_reply_sid = mgr.current_speech_id
-                            # The reply's turn as it was before the send:
-                            # a user turn begun during it is not this one's.
-                            direct_reply_engaged = getattr(mgr, "last_user_engagement_time", None)
-                            delivered = bool(
-                                await mgr.send_lanlan_response(detail_text, True, turn_id=direct_reply_sid,
-                                                              expected_speech_id=direct_reply_sid)
-                            )
-                        except Exception as e:
-                            logger.warning(
-                                "[EventBus] direct task_result reply failed: %s", e
-                            )
-                    if delivered and hasattr(mgr, "handle_proactive_complete"):
-                        try:
-                            await mgr.handle_proactive_complete(
-                                expected_speech_id=direct_reply_sid,
-                                expected_user_engagement_time=direct_reply_engaged,
-                            )
-                        except Exception as e:
-                            logger.warning(
-                                "[EventBus] direct task_result turn_end failed: %s", e
-                            )
-                    if delivered:
-                        # detail_text is a user-facing response; do not write it to logger.
-                        logger.info(
-                            "[EventBus] direct task_result reply delivered (detail_len=%d)",
-                            len(detail_text),
-                        )
-                        return
-
-                # Build structured callback and enqueue for LLM injection
-                cb_status = event.get("status") or (
-                    "completed" if event.get("success", True) else "failed"
+                (
+                    outcome_block,
+                    outcome_ready,
+                    outcome_already_committed,
+                    outcome_has_media,
+                    outcome_failed_ws,
+                ) = await _stage_task_outcome_for_event(
+                    event,
+                    mgr,
+                    cb_status=cb_status,
+                    delivery_mode=delivery_mode,
+                    delivery_id=outcome_delivery_id,
+                    expected_generation=outcome_gen,
                 )
-                # delivery_mode controls how the callback reaches the LLM:
-                #   proactive (default): enqueue + immediately schedule trigger_agent_callbacks
-                #   passive            : enqueue only (next user turn will drain)
-                #   silent             : skip LLM channel entirely (frontend HUD still fires)
-                delivery_mode = (event.get("delivery_mode") or "proactive").strip()
-                if delivery_mode not in ("proactive", "passive", "silent"):
-                    delivery_mode = "proactive"
-                # Defensive: blind ai_behavior must NEVER reach the LLM channel,
-                # even if delivery_mode arrives as "proactive" / "passive". The
-                # plugin proactive_bridge already maps blind→silent, but this
-                # is an indirect contract — a future direct emitter (or a bug
-                # in another bridge) could violate it. Forcing silent here
-                # locks the (blind ⇒ no LLM enqueue) invariant on the host
-                # side regardless of caller-supplied delivery_mode.
-                if (event.get("ai_behavior") or "").strip() == "blind":
-                    delivery_mode = "silent"
+
+            if cb_summary or cb_detail or spoken_brief or deferred_callback_images:
+                # Build structured callback and enqueue for LLM injection
+                # (cb_status and delivery_mode already resolved above, including
+                # the blind -> silent invariant.)
                 # Default source_kind from channel when caller didn't specify one.
                 # Plugin emit sites already pass explicit source_kind/source_name.
                 _channel = event.get("channel") or "unknown"
@@ -1871,8 +2336,8 @@ async def _handle_agent_event(event: dict):
                     "channel": _channel,
                     "status": cb_status,
                     "success": bool(event.get("success", True)),
-                    "summary": event.get("summary") or text,
-                    "detail": event.get("detail") or text,
+                    "summary": cb_summary,
+                    "detail": cb_detail,
                     "error_message": event.get("error_message") or "",
                     "source_kind": source_kind,
                     "source_name": source_name,
@@ -1887,10 +2352,40 @@ async def _handle_agent_event(event: dict):
                     "context_type": event_metadata.get("context_type") or "",
                     CALLBACK_EXPIRES_AT_KEY: expires_at_monotonic,
                 }
-                if rendered_task_media:
+                if spoken_brief:
+                    callback["spoken_brief"] = spoken_brief
+                if outcome_block is not None:
+                    callback["_callback_delivery_id"] = outcome_delivery_id
+                    callback["_task_outcome_block"] = outcome_block
+                    callback["_task_outcome_staged"] = bool(
+                        outcome_ready and not outcome_already_committed
+                    )
+                    callback["_task_outcome_committed"] = bool(outcome_already_committed)
+                    if delivery_mode == "passive" and not outcome_already_committed:
+                        _remember_pending_task_outcome_checked(
+                            mgr,
+                            outcome_delivery_id,
+                            outcome_block,
+                            cb=callback,
+                            expected_generation=outcome_gen,
+                            failed_ws=outcome_failed_ws,
+                            check_ws_switch=True,
+                        )
+                if outcome_ready:
+                    from nekopower.host.media_artifacts import MEDIA_ARTIFACTS_OUTPUT_HINT
+
                     raw_output_hint = str(event.get("output_hint") or "").strip()
-                    if raw_output_hint:
+                    if outcome_has_media:
+                        callback["output_hint"] = raw_output_hint or MEDIA_ARTIFACTS_OUTPUT_HINT
+                    elif raw_output_hint and raw_output_hint != MEDIA_ARTIFACTS_OUTPUT_HINT:
                         callback["output_hint"] = raw_output_hint
+                    else:
+                        callback["output_hint"] = _TASK_OUTCOME_CARD_OUTPUT_HINT
+                    callback["_task_outcome_output_hint"] = callback["output_hint"]
+                elif sent_question_card and isinstance(event.get("question"), dict):
+                    q_hint = str(event["question"].get("output_hint") or "").strip()
+                    if q_hint:
+                        callback["output_hint"] = q_hint
                 if delivery_mode != "silent":
                     if delivery_mode == "passive":
                         # Passive cues keep the direct enqueue-only path:
@@ -1923,68 +2418,94 @@ async def _handle_agent_event(event: dict):
                         "[EventBus] %s delivery=silent: skipping LLM channel (frontend HUD still fires)",
                         event_type,
                     )
-
-                # Visibility, read once for the HUD gate below. Chat
-                # rendering of the plugin's own parts already happened
-                # further up, for every ai_behavior; what is left here is the
-                # orthogonal question of whether a HUD toast also fires, so
-                # visibility=["chat","hud"] lights both sinks and
-                # visibility=["chat"] only the chat one.
-                #
-                # ai_behavior is deliberately NOT read here. It used to be:
-                # a local `_ai_behavior` fed a chat branch gated on
-                # visibility=="chat" AND ai_behavior=="blind", which #2835
-                # removed when chat rendering moved above and stopped caring
-                # about ai_behavior. The variable outlived that branch as a
-                # dead assignment and is now gone. If you find yourself adding
-                # it back, check first whether the thing you want actually
-                # belongs in the chat-render block above -- the HUD gate is
-                # visibility-only by design, and reintroducing an ai_behavior
-                # read here would silently re-couple two axes the v2 schema
-                # defines as orthogonal.
-                _vis_raw = event.get("visibility")
-                _vis_present = isinstance(_vis_raw, list)
-                _vis = _vis_raw if _vis_present else []
-                # Plugin chat output is rendered above, as a system message,
-                # for every ai_behavior. It used to go through
-                # passthrough_to_chat_bubble here, which wore the assistant's
-                # identity AND opened an assistant turn -- hence the turn-end
-                # that used to follow. A system bubble opens no turn, so there
-                # is none to close.
-
-                # v2 visibility contract: HUD agent_notification fires only
-                # when "hud" is in visibility. Why: visibility=["chat"] must
-                # not double-render as both chat bubble AND HUD toast.
-                # Legacy emitters that omit the visibility field entirely
-                # (no v2 plumbing) keep the pre-v2 behavior of firing HUD
-                # by default — checked via _vis_present, not via _vis truthiness,
-                # so an explicit visibility=[] (v2 "no verbatim render") suppresses HUD.
-                _hud_allowed = ("hud" in _vis) if _vis_present else True
+            elif (
+                outcome_block is not None
+                and not outcome_already_committed
+                and delivery_mode != "silent"
+                and hasattr(mgr, "commit_task_outcome")
+            ):
+                # With no callback facts or deferred images, commit the staged
+                # companion card standalone so it never lingers uncommitted.
+                # Passive deliveries already attempted an inline standalone
+                # commit inside ``_stage_task_outcome_for_event``; if that
+                # failed, buffer directly for reconnect/switch flush instead of
+                # retrying immediately on the same failing WebSocket.
+                if _task_outcome_generation_matches(mgr, outcome_gen):
+                    if delivery_mode == "passive":
+                        _remember_pending_task_outcome_checked(
+                            mgr,
+                            outcome_delivery_id,
+                            outcome_block,
+                            expected_generation=outcome_gen,
+                            failed_ws=outcome_failed_ws,
+                            check_ws_switch=True,
+                        )
+                    else:
+                        sent_empty = False
+                        failed_ws = getattr(mgr, "websocket", None)
+                        try:
+                            sent_empty = await _commit_task_outcome_checked(
+                                mgr,
+                                outcome_delivery_id,
+                                mode="standalone",
+                                block=outcome_block,
+                                expected_generation=outcome_gen,
+                            )
+                        except asyncio.CancelledError:
+                            _remember_pending_task_outcome_checked(
+                                mgr,
+                                outcome_delivery_id,
+                                outcome_block,
+                                expected_generation=outcome_gen,
+                                failed_ws=failed_ws,
+                                check_ws_switch=True,
+                            )
+                            raise
+                        except Exception as e:
+                            logger.warning(
+                                "[EventBus] empty-text task_result standalone commit failed: %s",
+                                e,
+                            )
+                        if sent_empty and getattr(mgr, "websocket", None) is not failed_ws:
+                            sent_empty = False
+                        if not sent_empty:
+                            if _task_outcome_generation_matches(mgr, outcome_gen):
+                                _remember_pending_task_outcome_checked(
+                                    mgr,
+                                    outcome_delivery_id,
+                                    outcome_block,
+                                    expected_generation=outcome_gen,
+                                    failed_ws=failed_ws,
+                                    check_ws_switch=True,
+                                )
+                            elif outcome_ready:
+                                try:
+                                    await mgr.commit_task_outcome(
+                                        outcome_delivery_id,
+                                        mode="withdraw",
+                                    )
+                                except Exception as e:
+                                    logger.debug(
+                                        "[EventBus] stale empty-text task_result card withdraw failed: %s",
+                                        e,
+                                    )
+                elif outcome_ready:
+                    try:
+                        await mgr.commit_task_outcome(
+                            outcome_delivery_id,
+                            mode="withdraw",
+                        )
+                    except Exception as e:
+                        logger.debug(
+                            "[EventBus] stale empty-text task_result card withdraw failed: %s",
+                            e,
+                        )
+            # HUD delivery uses display text and visibility, independently of the callback.
+            # Legacy events without a visibility list show a HUD notification by default.
+            hud_allowed = not isinstance(visibility, list) or "hud" in visibility
+            if text and hud_allowed:
                 ws = getattr(mgr, "websocket", None)
-                if not _hud_allowed:
-                    logger.info(
-                        "[EventBus] agent_notification suppressed by visibility=%s (no 'hud') for lanlan=%s",
-                        _vis,
-                        lanlan,
-                    )
-                elif not text:
-                    # The HUD toast renders TEXT and nothing else -- it has no
-                    # image sink. The gate above this block used to be
-                    # ``if text:``; widening it to ``text or
-                    # deferred_callback_images`` was for the LLM delivery
-                    # channel, which genuinely treats images as payload. This
-                    # branch shares that gate but not that property, so an
-                    # image-only push started arriving here and emitting an
-                    # agent_notification whose text is "".
-                    #
-                    # Restoring the precondition locally rather than narrowing
-                    # the shared gate: the callback path must keep accepting
-                    # image-only pushes. The image is not lost either way --
-                    # it rides the proactive callback built above.
-                    logger.debug(
-                        "[EventBus] agent_notification skipped: push carried images but no text",
-                    )
-                elif _is_websocket_connected(ws):
+                if _is_websocket_connected(ws):
                     try:
                         # HUD agent_notification renders verbatim to the user;
                         # expand role placeholders so plugin authors can write
@@ -2001,6 +2522,8 @@ async def _handle_agent_event(event: dict):
                             "source": "brain",
                             "status": cb_status,
                         }
+                        if event.get("task_id"):
+                            notif["task_id"] = str(event["task_id"])
                         if isinstance(event.get("ui_notice"), dict) and event["ui_notice"]:
                             notif["ui_notice"] = _apply_role_placeholders_to_ui_notice(
                                 event["ui_notice"],
@@ -2037,6 +2560,8 @@ async def _handle_agent_event(event: dict):
                         "source": event.get("source", "brain"),
                         "status": event.get("status", "error"),
                     }
+                    if event.get("task_id"):
+                        notif["task_id"] = str(event["task_id"])
                     if isinstance(event.get("ui_notice"), dict) and event["ui_notice"]:
                         notif["ui_notice"] = _apply_role_placeholders_to_ui_notice(
                             event["ui_notice"],
@@ -2150,7 +2675,12 @@ def _ensure_character_slots(k: str) -> bool:
     return False
 
 
-async def _init_character_resources(k: str, is_new_character: bool):
+async def _init_character_resources(
+    k: str,
+    is_new_character: bool,
+    *,
+    reload_pending: bool = False,
+):
     """Complete the session_manager update + sync connector task check/restart for a single neko.
 
     Depends on module globals: master_name, lanlan_prompt, lanlan_basic_config (the caller must refresh them first).
@@ -2167,9 +2697,31 @@ async def _init_character_resources(k: str, is_new_character: bool):
         if role_state.get(k) is not rs:
             logger.info(f"{k} 的角色资源已被并发删除，跳过初始化")
             return
-        # Preserve the websocket reference if a connection already exists.
+        # When a reload_page notice was just sent, the frontend delays reloading by ~2.5s;
+        # do not copy that dying WebSocket onto the recreated (or retained) manager, or
+        # proactive callbacks queued right after reload would be flushed into the page about
+        # to unload. Callers may signal this via ``reload_pending=True`` (used by self-settings
+        # reload flows) or via ``old_mgr._reload_pending`` (set by persona-switch routes that
+        # preserve the legacy ``init_one_catgirl(name, is_new=False)`` call signature).
+        effective_reload_pending = bool(
+            reload_pending or getattr(rs.session_manager, "_reload_pending", False)
+        )
+        old_reload_generation = getattr(rs.session_manager, "_reload_generation", 0)
+        if (
+            reload_pending
+            and rs.session_manager is not None
+            and not getattr(rs.session_manager, "_reload_pending", False)
+        ):
+            rs.session_manager._reload_pending = True
+            old_reload_generation += 1
+            rs.session_manager._reload_generation = old_reload_generation
+        # Preserve the websocket reference if a connection already exists and is not reloading.
         old_websocket = None
-        if rs.session_manager is not None and rs.session_manager.websocket:
+        if (
+            not effective_reload_pending
+            and rs.session_manager is not None
+            and rs.session_manager.websocket
+        ):
             old_websocket = rs.session_manager.websocket
             logger.info(f"保留 {k} 的现有WebSocket连接")
 
@@ -2193,17 +2745,11 @@ async def _init_character_resources(k: str, is_new_character: bool):
             # Recreating session_manager would disrupt the running session.
             try:
                 old_mgr = rs.session_manager
-                # Update the prompt.
-                old_mgr.lanlan_prompt = (
-                    lanlan_prompt[k]
-                    .replace("{LANLAN_NAME}", k)
-                    .replace("{MASTER_NAME}", master_name)
-                )
                 # Read module-global lanlan_basic_config directly to avoid repeated load + deepcopy.
                 # read_legacy_voice_id accepts both flat strings and structured voice objects (lazy migration).
                 from utils.voice_config import read_legacy_voice_id
 
-                old_mgr.voice_id = read_legacy_voice_id(
+                card_voice_id = read_legacy_voice_id(
                     get_reserved(
                         lanlan_basic_config[k],
                         "voice_id",
@@ -2211,11 +2757,26 @@ async def _init_character_resources(k: str, is_new_character: bool):
                         legacy_keys=("voice_id",),
                     )
                 )
+                # As at session start: a default free voice must not come back over the voice
+                # picked in the settings.
+                voice_id = await old_mgr.asettings_voice_over_default(card_voice_id) or card_voice_id
+                # A live call and its replacement connection share the base version captured at startup.
+                if getattr(old_mgr, "_session_prompt_version", None) == get_reserved(lanlan_basic_config[k], "default_prompt_version"):
+                    old_mgr.lanlan_prompt = (
+                        lanlan_prompt[k]
+                        .replace("{LANLAN_NAME}", k)
+                        .replace("{MASTER_NAME}", master_name)
+                    )
+                old_mgr.voice_id = voice_id
                 logger.info(f"{k} 有活跃session，只更新配置，不重新创建session_manager")
             except Exception as e:
                 logger.error(f"更新 {k} 的活跃session配置失败: {e}", exc_info=True)
                 # Configuration update failed; keep the old configuration to protect the running session.
                 # Apply any required configuration update when the session next restarts.
+            if effective_reload_pending:
+                mgr._reload_pending = True
+                mgr._reload_generation = max(old_reload_generation, 1)
+                mgr.websocket = None
         elif has_starting_session:
             # start_session is running: keep the instance to avoid orphan leaks, but never hot-update
             # lanlan_prompt / voice_id: start_session in core.py uses
@@ -2223,6 +2784,10 @@ async def _init_character_resources(k: str, is_new_character: bool):
             # to select the voice/TTS branch. Updating now would mix old and new configuration during startup,
             # leaving the session prompt / voice inconsistent with the latest settings.
             # Apply this round's new prompt / voice on the next start_session.
+            if effective_reload_pending:
+                mgr._reload_pending = True
+                mgr._reload_generation = max(old_reload_generation, 1)
+                mgr.websocket = None
             logger.info(
                 f"{k} session 正在启动中（is_starting），保留现有 session_manager，"
                 "本轮不热更新 prompt/voice_id 以免污染 in-flight 启动"
@@ -2271,10 +2836,17 @@ async def _init_character_resources(k: str, is_new_character: bool):
             except Exception as e:
                 logger.warning(f"重放 {k} 的远端工具注册失败: {e}")
 
-            # Restore the websocket reference, if any.
-            if old_websocket:
-                new_mgr.websocket = old_websocket
-                logger.info(f"已恢复 {k} 的WebSocket连接")
+            # Restore the websocket reference unless the page is in a reload_page countdown.
+            if effective_reload_pending:
+                new_mgr._reload_pending = True
+                new_mgr._reload_generation = max(old_reload_generation, 1)
+                new_mgr.websocket = None
+                logger.info(f"{k} 正在等待页面刷新重连，新 session_manager 不继承旧 WebSocket 连接")
+            else:
+                new_mgr._reload_generation = old_reload_generation
+                if old_websocket:
+                    new_mgr.websocket = old_websocket
+                    logger.info(f"已恢复 {k} 的WebSocket连接")
 
             rs.session_manager = new_mgr
 
@@ -2349,7 +2921,7 @@ async def _init_character_resources(k: str, is_new_character: bool):
                 cross_server.run_sync_connector(
                     rs.sync_message_queue,
                     k,
-                    config={"bullet": False, "monitor": True},
+                    config={"bullet": False},
                     status_callback=_status_cb,
                     user_language_provider=(
                         lambda _name=k: _get_explicit_session_user_language(_name)
@@ -2359,6 +2931,12 @@ async def _init_character_resources(k: str, is_new_character: bool):
                     ),
                     tool_names_provider=(
                         lambda _name=k: _get_session_tool_names(_name)
+                    ),
+                    agent_enabled_provider=(
+                        lambda _name=k: _is_session_agent_enabled(_name)
+                    ),
+                    conversation_id_provider=(
+                        lambda _name=k: _get_session_conversation_id(_name)
                     ),
                 ),
                 name=f"SyncConnector-{k}",
@@ -2517,27 +3095,47 @@ async def switch_current_catgirl_fast():
     voice_id / thread state is completely unchanged. So this **only refreshes
     globals** and does no per-k work at all.
 
-    Refresh globals and signal an existing sync host; network work remains outside this call.
+    Refresh globals, withdraw any staged companion cards belonging to the
+    switched-away character, and signal an existing sync host; network work
+    remains outside this call.
     """
+    previous_her = her_name
     await _refresh_character_globals()
+    if previous_her and previous_her != her_name:
+        prev_mgr = _get_session_manager(previous_her)
+        withdraw = getattr(prev_mgr, "withdraw_staged_task_outcomes", None)
+        if callable(withdraw):
+            try:
+                await withdraw(mark_committed=False)
+            except Exception as exc:
+                logger.debug(
+                    "[fast-switch] withdraw_staged_task_outcomes failed for %s: %s",
+                    previous_her,
+                    exc,
+                )
     from services.chat_sync.runtime import wake_desktop_chat_sync_scheduler
     wake_desktop_chat_sync_scheduler(_config_manager)
     logger.info(f"[fast-switch] 已刷新 globals，当前猫娘: {her_name}")
 
 
-async def init_one_catgirl(name: str, *, is_new: bool = False):
+async def init_one_catgirl(name: str, *, is_new: bool = False, reload_pending: bool = False):
     """Fast path for adding / editing a single neko.
 
     - is_new=True: addition; force-starts the sync connector thread
     - is_new=False: edit (prompt / voice_id etc.) — only refreshes the session_manager's
                     prompt/voice_id, does not restart the thread
+    - reload_pending=True: do not inherit the dying WebSocket during a frontend reload_page countdown
     """
     await _refresh_character_globals()
     if name not in lanlan_prompt:
         logger.warning(f"[init-one] '{name}' 不在 config 中，跳过（可能是并发删除）")
         return
     slot_new = _ensure_character_slots(name)
-    await _init_character_resources(name, is_new_character=is_new or slot_new)
+    await _init_character_resources(
+        name,
+        is_new_character=is_new or slot_new,
+        reload_pending=reload_pending,
+    )
 
 
 async def remove_one_catgirl(name: str):

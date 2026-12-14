@@ -20,10 +20,13 @@ voice-mode ``pending_extra_replies`` into LLM prompt strings. The package
 ``main_logic.core.<name>`` imports keep working (plugins import
 ``apply_role_placeholders`` through that path).
 """
+import inspect
 import re
+from functools import cache
 
 from config.prompts.prompts_sys import (
     _loc,
+    PLUGIN_CALLBACK_GUIDANCE,
     SYSTEM_NOTIFICATION_TASK_ACTIVE,
     SYSTEM_NOTIFICATION_TASK_PASSIVE,
     SYSTEM_NOTIFICATION_EVENT_ACTIVE,
@@ -50,6 +53,9 @@ _STATUS_EMOJI = {
     "cancelled": "🚫",
 }
 
+# Fallback wait window before a voice-injected task_outcome card degrades from
+# pending turn-attach to standalone when no AI text/transcript frame arrives.
+_VOICE_OUTCOME_ATTACH_WAIT_S = 5.0
 
 def _format_callback_source(cb: dict, lang: str) -> str:
     """Render an agent_task_callback's source as user-facing text in ``lang``.
@@ -259,7 +265,17 @@ def _render_callback_inner_item(
 
     Plugin-supplied ``summary``/``detail`` may contain ``{MASTER_NAME}`` /
     ``{LANLAN_NAME}`` placeholders; see :func:`apply_role_placeholders`.
+
+    When ``cb`` carries ``spoken_brief`` or originates from a ``task_agent``,
+    only a single bounded brief (up to ``TASK_AGENT_SPOKEN_BRIEF_MAX_TOKENS``)
+    plus optional ``output_hint`` is injected so long reports never duplicate
+    ``summary`` and ``detail`` into the prompt. When ``spoken=True``, technical
+    cleanup applies uniformly across both ``task_result`` and ``event`` origins.
     """
+    raw_spoken_brief = apply_role_placeholders(
+        (cb.get("spoken_brief") or "").strip(),
+        lanlan_name=lanlan_name, master_name=master_name,
+    )
     raw_summary = apply_role_placeholders(
         (cb.get("summary") or "").strip(),
         lanlan_name=lanlan_name, master_name=master_name,
@@ -268,10 +284,31 @@ def _render_callback_inner_item(
         (cb.get("detail") or "").strip(),
         lanlan_name=lanlan_name, master_name=master_name,
     )
+    single_brief_mode = bool(raw_spoken_brief) or (
+        cb.get("channel") == "task_agent" or cb.get("source_kind") == "task_agent"
+    )
+    if single_brief_mode:
+        from config.nekopower_settings import TASK_AGENT_SPOKEN_BRIEF_MAX_TOKENS
+        from utils.tokenize import truncate_to_tokens
+
+        text = raw_spoken_brief or raw_summary or raw_detail
+        if text and spoken:
+            text = simplify_for_spoken_delivery(text)
+        if text:
+            text = truncate_to_tokens(text, TASK_AGENT_SPOKEN_BRIEF_MAX_TOKENS).strip()
+        if not text:
+            return ""
+        status = cb.get("status") or "completed"
+        emoji = _STATUS_EMOJI.get(status, "•")
+        line = f"{emoji} {text}"
+        output_hint = (cb.get("output_hint") or "").strip()
+        if output_hint:
+            line += f"\n{output_hint}"
+        return line
+
     summary = raw_summary
     detail = raw_detail
-    spoken_task = spoken and cb.get("origin") == "task_result"
-    if spoken_task:
+    if spoken:
         if summary:
             summary = simplify_for_spoken_delivery(summary)
         if detail:
@@ -288,11 +325,11 @@ def _render_callback_inner_item(
         and detail != summary
         and (
             (len(detail) > len(summary) or len(raw_detail) > len(raw_summary))
-            if spoken_task
+            if spoken
             else len(detail) > len(summary)
         )
     )
-    if include_detail and spoken_task:
+    if include_detail and spoken:
         if detail in summary or _is_technical_log_detail(raw_detail, detail):
             include_detail = False
     if include_detail:
@@ -304,6 +341,20 @@ def _render_callback_inner_item(
     return line
 
 
+@cache
+def _plugin_callback_guidance_token_budget() -> int:
+    # The shared tokenizer caches its encoder or fallback for this process.
+    from utils.tokenize import count_tokens
+
+    return max(count_tokens(line + "\n\n") for line in PLUGIN_CALLBACK_GUIDANCE.values())
+
+
+def _plugin_callback_guidance(callbacks: list, lang: str) -> str:
+    if any(cb.get("source_kind") == "plugin" for cb in callbacks):
+        return _loc(PLUGIN_CALLBACK_GUIDANCE, lang) + "\n\n"
+    return ""
+
+
 def _build_callback_instruction(
     callbacks,
     *,
@@ -312,8 +363,12 @@ def _build_callback_instruction(
     master_name: str,
     passive: bool = False,
     spoken: bool = False,
+    include_plugin_guidance: bool = True,
 ) -> str:
     """Render a list of agent_task_callbacks into the LLM injection string.
+
+    Specialized prompts that already define how the character handles plugin
+    messages can omit the generic guidance to retain their data budget.
 
     Each callback carries an ``origin`` tag stamped by the host at the
     EventBus → callback boundary:
@@ -429,6 +484,8 @@ def _build_callback_instruction(
             # the joined output is clean.
             parts.append(header.rstrip())
     rendered = "\n\n".join(parts)
+    if include_plugin_guidance:
+        rendered = _plugin_callback_guidance(callbacks, lang) + rendered
     # Total input budget: many callbacks accumulating must not blow up the turn.
     from utils.tokenize import truncate_to_tokens
     from config import AGENT_CALLBACK_TOTAL_MAX_TOKENS
@@ -441,6 +498,7 @@ def _format_voice_swap_item(
     *,
     lanlan_name: str = "",
     master_name: str = "",
+    spoken: bool = True,
 ) -> str:
     """Render a single voice-mode pending_extra_replies entry to a bulleted
     line for the hot-swap injection.
@@ -460,6 +518,10 @@ def _format_voice_swap_item(
     Returns ``""`` when the entry is genuinely empty (no body, no error, and
     a benign ``completed`` status) — caller filters those out.
     """
+    spoken_brief = apply_role_placeholders(
+        (entry.get("spoken_brief") or "").strip(),
+        lanlan_name=lanlan_name, master_name=master_name,
+    )
     summary = apply_role_placeholders(
         (entry.get("summary") or "").strip(),
         lanlan_name=lanlan_name, master_name=master_name,
@@ -468,9 +530,18 @@ def _format_voice_swap_item(
         (entry.get("detail") or "").strip(),
         lanlan_name=lanlan_name, master_name=master_name,
     )
-    text = summary or detail
-    if text and entry.get("origin") == "task_result":
-        text = simplify_for_spoken_delivery(text)
+    single_brief_mode = bool(spoken_brief) or (
+        entry.get("channel") == "task_agent" or entry.get("source_kind") == "task_agent"
+    )
+    text = spoken_brief or summary or detail
+    if text:
+        if spoken:
+            text = simplify_for_spoken_delivery(text)
+        if single_brief_mode:
+            from config.nekopower_settings import TASK_AGENT_SPOKEN_BRIEF_MAX_TOKENS
+            from utils.tokenize import truncate_to_tokens
+
+            text = truncate_to_tokens(text, TASK_AGENT_SPOKEN_BRIEF_MAX_TOKENS).strip()
     status = entry.get("status") or "completed"
     emoji = _STATUS_EMOJI.get(status, "•")
 
@@ -506,6 +577,7 @@ def _render_pending_extra_replies_by_origin(
     lang: str,
     lanlan_name: str,
     master_name: str,
+    spoken: bool = True,
 ) -> str:
     """Render voice-mode ``pending_extra_replies`` into the hot-swap injection
     string, grouped by ``origin``.
@@ -556,7 +628,13 @@ def _render_pending_extra_replies_by_origin(
     blocks: list[str] = []
     if task_entries:
         items = [
-            _format_voice_swap_item(e, lang, lanlan_name=lanlan_name, master_name=master_name)
+            _format_voice_swap_item(
+                e,
+                lang,
+                lanlan_name=lanlan_name,
+                master_name=master_name,
+                spoken=spoken,
+            )
             for e in task_entries
         ]
         items = [s for s in items if s]
@@ -568,7 +646,13 @@ def _render_pending_extra_replies_by_origin(
             )
     if event_entries:
         items = [
-            _format_voice_swap_item(e, lang, lanlan_name=lanlan_name, master_name=master_name)
+            _format_voice_swap_item(
+                e,
+                lang,
+                lanlan_name=lanlan_name,
+                master_name=master_name,
+                spoken=spoken,
+            )
             for e in event_entries
         ]
         items = [s for s in items if s]
@@ -579,6 +663,8 @@ def _render_pending_extra_replies_by_origin(
                 + _loc(CONTEXT_SUMMARY_EVENT_FOOTER, lang)
             )
     rendered = "".join(blocks)
+    if rendered:
+        rendered = _plugin_callback_guidance(task_entries + event_entries, lang) + rendered
     # Total input budget for the voice hot-swap injection (mirror of the
     # text-mode cap in _build_callback_instruction). Backstop only — callers
     # should pre-select within budget via _select_callbacks_within_token_budget
@@ -588,10 +674,20 @@ def _render_pending_extra_replies_by_origin(
     return truncate_to_tokens(rendered, AGENT_CALLBACK_TOTAL_MAX_TOKENS)
 
 
-def _select_callbacks_within_token_budget(callbacks, total_budget):
+def _select_callbacks_within_token_budget(
+    callbacks,
+    total_budget,
+    *,
+    lanlan_name: str = "",
+    master_name: str = "",
+    plugin_guidance_split_at: int | None = None,
+):
     """Greedily take the oldest prefix of ``callbacks`` whose cumulative
     summary/detail token count stays within ``total_budget``.
 
+    Expands ``{LANLAN_NAME}`` / ``{MASTER_NAME}`` placeholders before counting
+    so selection accounts for the same expanded text the renderer emits.
+    A split charges for plugin guidance again if both rendered batches need it.
     Returns ``(selected, deferred)``. Always selects at least one item so the
     queue makes forward progress (each item is already per-item capped at
     enqueue). The point: a caller that acks + clears must ack/clear only the
@@ -599,6 +695,16 @@ def _select_callbacks_within_token_budget(callbacks, total_budget):
     callbacks beyond the cap would be acked as delivered but never reach the
     model (see PR review)."""
     from utils.tokenize import count_tokens
+
+    def _expand(raw: str) -> str:
+        if not raw or (not lanlan_name and not master_name):
+            return raw
+        return apply_role_placeholders(
+            raw,
+            lanlan_name=lanlan_name,
+            master_name=master_name,
+        )
+
     # Per-item overhead for the emoji/bullet, the per-group outer header, and the
     # template wrapper that the renderer adds around the body. Over-counting is
     # the SAFE direction: we select fewer, so the rendered instruction stays
@@ -607,22 +713,133 @@ def _select_callbacks_within_token_budget(callbacks, total_budget):
     _ITEM_OVERHEAD_TOKENS = 48
     selected: list = []
     used = 0
+    has_plugin_guidance = False
     for i, cb in enumerate(callbacks):
+        if i == plugin_guidance_split_at:
+            has_plugin_guidance = False
         if isinstance(cb, dict):
-            # Count every field the renderer may emit — body line (summary or
-            # detail) plus the error/source fallback line — not just summary.
+            # Single-brief callbacks (explicit spoken_brief or task_agent) inject
+            # one bounded brief rather than both summary and detail.
+            if (
+                (cb.get("spoken_brief") or "").strip()
+                or cb.get("channel") == "task_agent"
+                or cb.get("source_kind") == "task_agent"
+            ):
+                from config.nekopower_settings import TASK_AGENT_SPOKEN_BRIEF_MAX_TOKENS
+
+                body_text = _expand(
+                    cb.get("spoken_brief")
+                    or cb.get("summary")
+                    or cb.get("detail")
+                    or ""
+                )
+                body_tokens = min(count_tokens(body_text), TASK_AGENT_SPOKEN_BRIEF_MAX_TOKENS)
+            else:
+                body_tokens = (
+                    count_tokens(_expand(cb.get("summary") or ""))
+                    + count_tokens(_expand(cb.get("detail") or ""))
+                )
             t = (
-                count_tokens(cb.get("summary") or "")
-                + count_tokens(cb.get("detail") or "")
-                + count_tokens(cb.get("error_message") or "")
-                + count_tokens(cb.get("source_name") or "")
-                + count_tokens(cb.get("output_hint") or "")
+                body_tokens
+                + count_tokens(_expand(cb.get("error_message") or ""))
+                + count_tokens(_expand(cb.get("source_name") or ""))
+                + count_tokens(_expand(cb.get("output_hint") or ""))
                 + _ITEM_OVERHEAD_TOKENS
             )
+            if not has_plugin_guidance and cb.get("source_kind") == "plugin":
+                t += _plugin_callback_guidance_token_budget()
+                has_plugin_guidance = True
         else:
-            t = count_tokens(str(cb)) + _ITEM_OVERHEAD_TOKENS
+            t = count_tokens(_expand(str(cb))) + _ITEM_OVERHEAD_TOKENS
         if selected and used + t > total_budget:
             return selected, list(callbacks[i:])
         selected.append(cb)
         used += t
     return selected, []
+
+
+def call_select_callbacks_within_token_budget(
+    selector,
+    callbacks,
+    total_budget,
+    *,
+    lanlan_name: str = "",
+    master_name: str = "",
+    plugin_guidance_split_at: int | None = None,
+):
+    """Forward budget parameters while supporting older two-argument test stubs."""
+    kwargs = {"lanlan_name": lanlan_name, "master_name": master_name}
+    if plugin_guidance_split_at is not None:
+        kwargs["plugin_guidance_split_at"] = plugin_guidance_split_at
+    if selector is _select_callbacks_within_token_budget:
+        return selector(callbacks, total_budget, **kwargs)
+    try:
+        sig = inspect.signature(selector)
+    except (TypeError, ValueError):
+        return selector(callbacks, total_budget)
+    params = sig.parameters
+    has_var_kw = any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+    kw_kinds = (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    )
+    if not has_var_kw:
+        kwargs = {
+            name: value for name, value in kwargs.items()
+            if name in params and params[name].kind in kw_kinds
+        }
+    return selector(callbacks, total_budget, **kwargs)
+
+
+def ws_supports_capability(ws, capability: str) -> bool:
+    """Return True iff the connected WebSocket declared ``capability`` at handshake.
+
+    Frontend clients opt in by appending ``?caps=task_outcome,spoken_delta`` to
+    ``/ws/{lanlan_name}`` (comma-separated or repeated ``caps`` query params).
+    Absent ``caps`` defaults to ``False`` so older frontends keep legacy wire
+    frames without lost images or duplicate spoken-summary bubbles.
+    """
+    target = str(capability or "").strip().lower()
+    if ws is None or not target:
+        return False
+
+    raw_values: list[str] = []
+    qp = getattr(ws, "query_params", None)
+    if qp is not None:
+        getlist = getattr(qp, "getlist", None)
+        if callable(getlist):
+            raw_values.extend(str(v) for v in getlist("caps") if v)
+        elif hasattr(qp, "get"):
+            val = qp.get("caps")
+            if isinstance(val, (list, tuple, set, frozenset)):
+                raw_values.extend(str(v) for v in val if v)
+            elif val:
+                raw_values.append(str(val))
+
+    if not raw_values:
+        scope = getattr(ws, "scope", None)
+        if isinstance(scope, dict):
+            qs = scope.get("query_string")
+            if isinstance(qs, (bytes, bytearray)) and qs:
+                from urllib.parse import parse_qs
+
+                parsed = parse_qs(qs.decode("latin-1", errors="ignore"))
+                raw_values.extend(parsed.get("caps", ()))
+            elif isinstance(qs, str) and qs:
+                from urllib.parse import parse_qs
+
+                parsed = parse_qs(qs)
+                raw_values.extend(parsed.get("caps", ()))
+
+    for raw in raw_values:
+        for token in str(raw).split(","):
+            if token.strip().lower() == target:
+                return True
+
+    explicit = getattr(ws, "client_capabilities", None)
+    if isinstance(explicit, (set, frozenset, list, tuple)):
+        return any(str(item).strip().lower() == target for item in explicit)
+
+    return False

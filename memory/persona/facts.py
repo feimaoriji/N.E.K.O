@@ -197,9 +197,8 @@ class FactsMixin:
     ) -> tuple[str | None, str | None]:
         """Returns (rejection_code, conflicting_text) or (None, None) if OK.
 
-        redact_text=True for scoped (group/participant) input: that content
-        is deliberately kept out of the ordinary Memory log, so the
-        rejection line records lengths instead of excerpts."""
+        Rejection logs record text lengths rather than raw excerpts for both
+        private and scoped entries (``redact_text`` marks scoped log prefix)."""
         for existing in section_facts:
             if is_permanently_suppressed(existing):
                 # A retired entry must not absorb a new fact through a
@@ -213,19 +212,12 @@ class FactsMixin:
                 is_card = False
             if self._texts_may_contradict(old_text, text, stop_names=stop_names):
                 if is_card:
-                    if redact_text:
-                        # Scoped input bodies stay out of ordinary Memory logs, matching scoped
-                        # extraction/persistence redaction rules; record lengths only.
-                        logger.info(
-                            f"[Persona] {name}: scoped/常驻区新条目与角色卡矛盾，"
-                            f"无条件拒绝: card_len={len(old_text)} "
-                            f"new_len={len(text)}"
-                        )
-                    else:
-                        logger.info(
-                            f"[Persona] {name}: 新条目与角色卡矛盾，无条件拒绝: "
-                            f"card=\"{old_text[:40]}\" vs new=\"{text[:40]}\""
-                        )
+                    scope_prefix = "scoped/常驻区" if redact_text else ""
+                    logger.info(
+                        f"[Persona] {name}: {scope_prefix}新条目与角色卡矛盾，"
+                        f"无条件拒绝: card_len={len(old_text)} "
+                        f"new_len={len(text)}"
+                    )
                     return self.FACT_REJECTED_CARD, old_text
                 return self.FACT_QUEUED_CORRECTION, old_text
         return None, None
@@ -379,6 +371,9 @@ class FactsMixin:
                     if isinstance(e, dict) and e.get('text') == old_text
                 ), None),
                 new_speaker_provenance=speaker_provenance,
+                new_source=source,
+                new_source_id=source_id,
+                new_initial_evidence=initial_evidence,
             )
             return self.FACT_QUEUED_CORRECTION
 
@@ -457,6 +452,9 @@ class FactsMixin:
                         if isinstance(e, dict) and e.get('text') == old_text
                     ), None),
                     new_speaker_provenance=speaker_provenance,
+                    new_source=source,
+                    new_source_id=source_id,
+                    new_initial_evidence=initial_evidence,
                 )
                 return self.FACT_QUEUED_CORRECTION
 
@@ -570,6 +568,12 @@ class FactsMixin:
                 )
                 return False
 
+            from memory.evidence import capture_fact_vote_sources, fact_vote_covered, fact_vote_receipt, recorded_fact_votes, remember_fact_vote
+            if delta.get('source_fact_id') and 'source_message_ids' not in delta:
+                delta = await capture_fact_vote_sources(delta, os.path.join(self._config_manager.memory_dir, name))
+            if delta.get('source_fact_id') and fact_vote_covered(recorded_fact_votes(entry), delta.get('source_fact_subject'),
+                                                                delta['source_fact_id'], delta.get('source_message_ids')):
+                return True
             now_iso = datetime.now().isoformat()
             snapshot = self._compute_evidence_after_delta(
                 entry, delta, now_iso, source,
@@ -585,12 +589,16 @@ class FactsMixin:
                 'user_fact_reinforce_count': snapshot['user_fact_reinforce_count'],
                 'source': source,
             }
+            vote = fact_vote_receipt(entry, snapshot, delta, now_iso)
+            if vote:
+                payload['fact_vote'] = vote
 
             def _sync_load(_n: str):
                 # Async lock is already held and memory cache is current; reuse it directly.
                 return persona
 
             def _sync_mutate(_view):
+                remember_fact_vote(entry, vote)
                 entry['reinforcement'] = snapshot['reinforcement']
                 entry['disputation'] = snapshot['disputation']
                 entry['rein_last_signal_at'] = snapshot['rein_last_signal_at']
@@ -1883,14 +1891,38 @@ class FactsMixin:
                     ]
                     removed_entries = len(entries) - len(kept)
                     entries[:] = kept
+                    handled_cids = section.get('_handled_correction_ids')
+                    if isinstance(handled_cids, dict) and memory_subject.scope in handled_cids:
+                        handled_cids.pop(memory_subject.scope, None)
+                        if not handled_cids:
+                            section.pop('_handled_correction_ids', None)
+                        section_metadata_changed = True
                     section_subject = persona_subject_from_section(
                         section_key, section,
                     )
                     if not section.get('facts'):
+                        has_other_handled = bool(
+                            isinstance(section.get('_handled_correction_ids'), dict)
+                            and section['_handled_correction_ids']
+                        )
                         if (
                             section_subject is not None
                             and section_subject.key == memory_subject.key
                             and section_subject.scope == memory_subject.scope
+                        ):
+                            if not has_other_handled:
+                                persona.pop(section_key, None)
+                                section_dropped = True
+                            else:
+                                for field in memory_subject.as_entry_fields():
+                                    section.pop(field, None)
+                                section.pop('display_name', None)
+                                section_metadata_changed = True
+                        elif (
+                            section_subject is None
+                            and section_metadata_changed
+                            and not has_other_handled
+                            and not section.get('display_name')
                         ):
                             persona.pop(section_key, None)
                             section_dropped = True

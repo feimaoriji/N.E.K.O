@@ -68,6 +68,7 @@ def _make_service(
     monkeypatch.setattr(module, "PLUGIN_HOT_RELOAD_INTERVAL", 0.05)
     monkeypatch.setattr(module, "PLUGIN_HOT_RELOAD_DEBOUNCE", 0.1)
     monkeypatch.setattr(module, "plugin_is_running_sync", lambda plugin_id: running)
+    monkeypatch.setattr(module, "_project_lease_busy_sync", lambda plugin_id: False)
     service = module.PluginHotReloadService(lifecycle_service=lifecycle)
     monkeypatch.setattr(
         service,
@@ -588,6 +589,97 @@ async def test_zero_debounce_busy_retry_has_backoff(tmp_path: Path, monkeypatch)
     assert service._pending["demo"] >= before + module._BUSY_RETRY_SECONDS
 
 
+async def test_project_lease_busy_defers_and_retries_after_release(tmp_path: Path, monkeypatch) -> None:
+    # A build or dependency sync holding the project's lease rejects the
+    # reload with a 409 domain error; the watcher's signature has already
+    # moved on, so the reload must stay pending and run once it is released.
+    leased = {"value": True}
+    reloads = []
+
+    class LeasedLifecycle:
+        async def reload_plugin(self, plugin_id, **kwargs):
+            reloads.append(plugin_id)
+            if leased["value"]:
+                raise ServerDomainError(
+                    code="PLUGIN_OPERATION_BUSY", message="project busy", status_code=409
+                )
+            return {"success": True}
+
+    events = []
+    monkeypatch.setattr(module, "emit_lifecycle_event", events.append)
+    service = _make_service(tmp_path, LeasedLifecycle(), monkeypatch)
+    target = module._WatchTarget("demo", tmp_path / "demo")
+    service._pending["demo"] = 0.0
+    before = time.monotonic()
+    await service._reload_target(target)
+    assert service._pending["demo"] >= before + module._BUSY_RETRY_SECONDS
+    assert all(event["type"] != "plugin_hot_reload_failed" for event in events)
+
+    leased["value"] = False
+    await service._reload_target(target)
+    assert reloads == ["demo", "demo"]
+    assert "demo" not in service._pending
+    assert all(event["type"] != "plugin_hot_reload_failed" for event in events)
+
+
+async def test_held_project_lease_defers_before_preflight(tmp_path: Path, monkeypatch) -> None:
+    # While a long build or dependency task holds the lease, each retry must
+    # not recompile the source, log "triggered" or emit an event.
+    class UnreachedLifecycle:
+        async def reload_plugin(self, *args, **kwargs):
+            pytest.fail("reload_plugin must not run while the lease is held")
+
+    events = []
+    monkeypatch.setattr(module, "emit_lifecycle_event", events.append)
+    service = _make_service(tmp_path, UnreachedLifecycle(), monkeypatch)
+    monkeypatch.setattr(module, "_project_lease_busy_sync", lambda plugin_id: True)
+    monkeypatch.setattr(
+        module, "_preflight_compile_sync", lambda root: pytest.fail("preflight must not run")
+    )
+    service._pending["demo"] = 0.0
+    before = time.monotonic()
+    await service._reload_target(module._WatchTarget("demo", tmp_path / "demo"))
+    assert service._pending["demo"] >= before + module._BUSY_RETRY_SECONDS
+    assert events == []
+
+
+def test_lease_probe_reports_only_a_busy_project(monkeypatch) -> None:
+    from plugin.server.application import plugin_project_commands as commands
+
+    def raising(code):
+        def check(plugin_id):
+            raise ServerDomainError(code=code, message="x", status_code=409)
+        return check
+
+    monkeypatch.setattr(commands, "require_plugin_project_available", raising("PLUGIN_OPERATION_BUSY"))
+    assert module._project_lease_busy_sync("demo") is True
+    monkeypatch.setattr(commands, "require_plugin_project_available", raising("PROJECT_STORE_UNREADABLE"))
+    assert module._project_lease_busy_sync("demo") is False
+    monkeypatch.setattr(commands, "require_plugin_project_available", lambda plugin_id: None)
+    assert module._project_lease_busy_sync("demo") is False
+
+    def unreadable_lease(plugin_id):
+        raise PermissionError("lease file")
+
+    monkeypatch.setattr(commands, "require_plugin_project_available", unreadable_lease)
+    assert module._project_lease_busy_sync("demo") is False
+
+
+async def test_other_domain_errors_still_fail_the_hot_reload(tmp_path: Path, monkeypatch) -> None:
+    class FailingLifecycle:
+        async def reload_plugin(self, *args, **kwargs):
+            raise ServerDomainError(code="PLUGIN_START_FAILED", message="bad", status_code=500)
+
+    events = []
+    monkeypatch.setattr(module, "emit_lifecycle_event", events.append)
+    service = _make_service(tmp_path, FailingLifecycle(), monkeypatch)
+    service._pending["demo"] = 0.0
+    await service._reload_target(module._WatchTarget("demo", tmp_path / "demo"))
+    assert "demo" not in service._pending
+    assert events[-1]["type"] == "plugin_hot_reload_failed"
+    assert events[-1]["reason"] == "PLUGIN_START_FAILED"
+
+
 async def test_runtime_failure_recovers_without_persisting_intent(tmp_path: Path, monkeypatch) -> None:
     from plugin.server.application.plugins import lifecycle_service as lifecycle
 
@@ -821,3 +913,89 @@ async def test_restart_drain_keeps_the_largest_recorded_timeout(tmp_path: Path, 
     finally:
         release.set()
         assert await task  # the helper task exits cleanly
+
+
+@pytest.mark.asyncio
+async def test_hot_reload_switches_watched_root_on_generation_upgrade(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from plugin.server.infrastructure.host_state_store import (
+        HostStateStore,
+        make_install_key,
+    )
+
+    user_exec_root = tmp_path / "exec"
+    gen1_dir = user_exec_root / ".g" / "aaaaaaaa" / "demo"
+    gen2_dir = user_exec_root / ".g" / "bbbbbbbb" / "demo"
+    _write_plugin_source(gen1_dir)
+    _write_plugin_source(gen2_dir)
+
+    store = HostStateStore(path=tmp_path / "plugin_host_state.json")
+    gen1_key = make_install_key("user", ".g/aaaaaaaa/demo")
+    gen2_key = make_install_key("user", ".g/bbbbbbbb/demo")
+
+    def _seed_gen1(doc: dict) -> None:
+        doc.setdefault("installs", {})[gen1_key] = {
+            "root_id": "user",
+            "rel_code_path": ".g/aaaaaaaa/demo",
+            "plugin_id": "demo",
+            "channel": "market",
+            "reason": "user_requested",
+            "vendor_key": None,
+            "removed": False,
+        }
+
+    store.mutate(_seed_gen1)
+    monkeypatch.setattr(
+        "plugin.server.application.plugins.code_catalog.get_host_state_store",
+        lambda: store,
+    )
+    monkeypatch.setenv("PLUGIN_CONFIG_ROOT", str(user_exec_root))
+    monkeypatch.setattr(module, "PLUGIN_HOT_RELOAD", True)
+    monkeypatch.setattr(module, "PLUGIN_HOT_RELOAD_DEBOUNCE", 0.0)
+    monkeypatch.setattr(module, "plugin_is_running_sync", lambda pid: pid == "demo")
+    monkeypatch.setattr(module, "_project_lease_busy_sync", lambda pid: False)
+    monkeypatch.setattr(
+        module.state,
+        "plugins",
+        {"demo": {"config_path": str((gen1_dir / "plugin.toml").resolve())}},
+    )
+
+    lifecycle = _FakeLifecycleService()
+    service = module.PluginHotReloadService(lifecycle_service=lifecycle)
+    stop_event = asyncio.Event()
+
+    # Baseline on gen1
+    await service._tick(stop_event)
+    assert list(service._signatures.keys()) == [("demo", gen1_dir.resolve())]
+    assert lifecycle.reload_calls == []
+
+    # Upgrade to gen2: watcher switches key to (demo, gen2) cleanly without spurious reload.
+    def _switch_gen2(doc: dict) -> None:
+        doc["installs"][gen1_key]["removed"] = True
+        doc["installs"][gen1_key]["removed_at"] = "2026-01-01T00:00:00Z"
+        doc["installs"][gen2_key] = {
+            "root_id": "user",
+            "rel_code_path": ".g/bbbbbbbb/demo",
+            "plugin_id": "demo",
+            "channel": "market",
+            "reason": "user_requested",
+            "vendor_key": None,
+            "removed": False,
+        }
+
+    store.mutate(_switch_gen2)
+    await service._tick(stop_event)
+    assert list(service._signatures.keys()) == [("demo", gen2_dir.resolve())]
+    assert lifecycle.reload_calls == []
+
+    # Editing stale gen1 does not trigger reload, while editing active gen2 does.
+    (gen1_dir / "__init__.py").write_text("VALUE = 999\n", encoding="utf-8")
+    await service._tick(stop_event)
+    assert lifecycle.reload_calls == []
+
+    (gen2_dir / "__init__.py").write_text("VALUE = 42\n", encoding="utf-8")
+    await service._tick(stop_event)
+    await service._tick(stop_event)
+    assert lifecycle.reload_calls == ["demo"]

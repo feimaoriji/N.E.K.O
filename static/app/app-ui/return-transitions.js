@@ -29,6 +29,8 @@
     I.NEKO_MODEL_FORM_PREPARE_TIMEOUT_MS = 3000;
     I.modelReturnEnterSequence = 0;
 
+    // [ARCHIVED / ALPHA] 完整「节能模式」形态切换兼容钩子：完整节能模式因新版本 UI 大变动已归档并移除入口，
+    // 桌面端默认关闭（仅在 alpha flag 启用时开启；「节能探身」不跳过转场动画）；此处兼容代码暂保留不清理。
     I.shouldAnimateModelCatTransition = function shouldAnimateModelCatTransition() {
         const bridge = window.nekoPetPowerSave;
         try {
@@ -1419,7 +1421,10 @@
         container.__nekoLive2DPeekEdgeAnchor = Object.assign({}, edgeAnchor, { edge });
         const button = getNekoIdleCat1EdgePeekButton(container);
         if (button && window.NekoEdgePeekController) {
-            window.NekoEdgePeekController.begin({ button, container, mode: 'live2d-edge-peek', edge, phase: 'peeking' });
+            window.NekoEdgePeekController.begin({
+                button, container, mode: 'live2d-edge-peek', edge, phase: 'peeking',
+                releaseAnchor: () => clearLive2DPeekReturnBallEdgeAnchor(container)
+            });
         }
         container.style.left = `${left}px`;
         container.style.top = `${top}px`;
@@ -1636,7 +1641,7 @@
     function syncIdleReturnBallDesktopStateFromManualMove(detail) {
         if (!detail || typeof detail !== 'object') return;
         const reason = typeof detail.reason === 'string' ? detail.reason : '';
-        if (!reason || !reason.startsWith('return-ball-drag-')) return;
+        if (!reason.startsWith('return-ball-drag-') && reason !== 'return-ball-edge-pull') return;
         const container = detail.container || I.getVisibleIdleReturnBallContainer();
         if (!container) return;
         if (reason === 'return-ball-drag-motion') {

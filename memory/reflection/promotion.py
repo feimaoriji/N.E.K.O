@@ -100,7 +100,7 @@ class PromotionMixin:
             transitions += 1
             logger.info(
                 f"[Reflection] {lanlan_name}: pending→confirmed"
-                f" (score driven): {r['text'][:50]}..."
+                f" (score driven): id={r.get('id')} text_len={len(r.get('text') or '')}"
             )
 
         if transitions:
@@ -279,7 +279,7 @@ class PromotionMixin:
             transitions += 1
             logger.info(
                 f"[Reflection] {lanlan_name}: pending→confirmed"
-                f" (score driven): {r['text'][:50]}..."
+                f" (score driven): id={r.get('id')} text_len={len(r.get('text') or '')}"
             )
 
         if transitions:
@@ -439,7 +439,7 @@ class PromotionMixin:
                 logger.info(
                     f"[Reflection] {lanlan_name}: pending→confirmed "
                     f"(time-driven, {int(age_days)}d): "
-                    + (f"{rid}" if subj is not None else f"{r.get('text', '')[:50]}...")
+                    f"id={rid} text_len={len(r.get('text') or '')}"
                 )
 
             # Pass 2: confirmed → promoted/denied by confirmed_at age
@@ -562,10 +562,7 @@ class PromotionMixin:
                     logger.info(
                         f"[Reflection] {lanlan_name}: confirmed→promoted "
                         f"(time-driven, {int(age_days)}d, no LLM): "
-                        + (
-                            f"{rid}" if promote_subject is not None
-                            else f"{r.get('text', '')[:50]}..."
-                        )
+                        f"id={rid} text_len={len(r.get('text') or '')}"
                     )
                 elif code == PersonaManager.FACT_REJECTED_CARD:
                     r['status'] = 'denied'
@@ -845,6 +842,7 @@ class PromotionMixin:
                 timeout=60, max_retries=0,
                 max_completion_tokens=LLM_OUTPUT_GUARD_MAX_TOKENS,  # runaway guard; the answer is one small two-field JSON
                 provider_type=api_config.get('provider_type'),
+                api_protocol=api_config.get('api_protocol'),
             )
             try:
                 resp = await llm.ainvoke(prompt)  # noqa: LLM_INPUT_BUDGET  # prompt assembled from token-capped memory components (REFLECTION_*/RECALL_* budgets in the prompt builder).

@@ -35,7 +35,7 @@ from starlette.staticfiles import NotModifiedResponse
 
 from config import AUTOSTART_ALLOWED_ORIGINS, AUTOSTART_CSRF_TOKEN
 from utils.instance_access import _pinned_origin, _same_origin, is_behind_proxy
-from utils.static_asset_aliases import LegacyStaticAssetAliasMixin
+from utils.static_assets import BuiltinStaticFilesMixin, register_stylesheet_mime_type
 
 from ._shared import runtime
 
@@ -46,6 +46,7 @@ _resolve_user_plugin_base = runtime.resolve_user_plugin_base
 app = runtime.app
 logger = runtime.logger
 _AVATAR_TOOL_ASSET_DIGEST_PATTERN = re.compile(r"^[0-9a-f]{64}$")
+_shutdown_tasks: set[asyncio.Task] = set()
 
 
 def _has_generated_asset_version(query_string: bytes) -> bool:
@@ -176,7 +177,7 @@ class UserModelStaticFiles(WorkshopStaticMixin, CustomStaticFiles):
     pass
 
 
-class StaticRootFiles(LegacyStaticAssetAliasMixin, CustomStaticFiles):
+class StaticRootFiles(BuiltinStaticFilesMixin, CustomStaticFiles):
     """The repository ``static/`` mount; also answers retired asset URLs."""
 
     async def get_response(self, path, scope):
@@ -257,6 +258,7 @@ class AvatarToolStaticFiles(CustomStaticFiles):
 # Determine the static directory with _get_app_root.
 static_dir = os.path.join(_get_app_root(), "static")
 
+register_stylesheet_mime_type()
 app.mount("/static", StaticRootFiles(directory=static_dir), name="static")
 
 # Mount live2d under user Documents (main process only; child processes provide no HTTP service).
@@ -383,7 +385,10 @@ if _IS_MAIN_PROCESS:
 
 # --- Initialize shared state and mount routes ---
 # Import routers explicitly from submodules, avoiding same-name shadowing by package-level exports.
-from main_routers.agent_router import router as agent_router  # noqa
+from main_routers.agent_router import (  # noqa
+    internal_router as agent_internal_router,
+    router as agent_router,
+)
 from main_routers.avatar_drop_router import router as avatar_drop_router  # noqa
 from main_routers.avatar_tool_router import router as avatar_tool_router  # noqa
 from main_routers.card_assist_router import router as card_assist_router  # noqa
@@ -394,12 +399,14 @@ from main_routers.config_router import router as config_router  # noqa
 from main_routers.emote_template_router import router as emote_template_router  # noqa
 from main_routers.proactive_router import router as proactive_router  # noqa
 from main_routers.proactive_feedback_router import router as proactive_feedback_router  # noqa
+from main_routers.self_settings_router import router as self_settings_router  # noqa
 from main_routers.galgame_router import router as galgame_router  # noqa
 from main_routers.widget_mode_router import router as widget_mode_router  # noqa
 from main_routers.icebreaker_router import router as icebreaker_router  # noqa
 from main_routers.jukebox_router import router as jukebox_router  # noqa
 from main_routers.live2d_router import router as live2d_router  # noqa
 from main_routers.memory_router import router as memory_router  # noqa
+from main_routers.chat_history_router import router as chat_history_router  # noqa
 from main_routers.chat_sync_router import router as chat_sync_router, close_runtime as close_chat_sync_runtime  # noqa
 from main_routers.mmd_router import router as mmd_router  # noqa
 from main_routers.model_market_router import router as model_market_router  # noqa
@@ -414,7 +421,7 @@ from main_routers.plugin_card_router import router as plugin_card_router  # noqa
 from main_routers.plugin_media_router import router as plugin_media_router  # noqa
 from main_routers.agent_media_router import router as agent_media_router  # noqa
 from main_routers.system_router import router as system_router  # noqa
-from main_routers.theme_studio_router import router as theme_studio_router  # noqa
+from main_routers.theme_packages_router import router as theme_packages_router  # noqa
 from main_routers.tool_router import router as tool_router  # noqa
 from main_routers.vrm_router import router as vrm_router  # noqa
 from main_routers.vmc_router import router as vmc_router  # noqa
@@ -777,7 +784,9 @@ async def beacon_shutdown():
         if current_config["browser_mode_enabled"]:
             logger.info("收到beacon信号，准备关闭服务器...")
             # Schedule server shutdown.
-            asyncio.create_task(runtime.shutdown_server_async())
+            shutdown_task = asyncio.create_task(runtime.shutdown_server_async())
+            _shutdown_tasks.add(shutdown_task)
+            shutdown_task.add_done_callback(_shutdown_tasks.discard)
             return {"success": True, "message": "服务器关闭信号已接收"}
     except Exception as e:
         logger.error(f"Beacon处理错误: {e}")
@@ -845,7 +854,9 @@ async def runtime_shutdown(request: Request):
             status_code=503,
         )
 
-    asyncio.create_task(shutdown(reason="desktop_owner_exit"))
+    shutdown_task = asyncio.create_task(shutdown(reason="desktop_owner_exit"))
+    _shutdown_tasks.add(shutdown_task)
+    shutdown_task.add_done_callback(_shutdown_tasks.discard)
     return JSONResponse(
         {
             "success": True,
@@ -1062,6 +1073,7 @@ app.include_router(config_router)
 app.include_router(emote_template_router)
 app.include_router(proactive_router)
 app.include_router(proactive_feedback_router)
+app.include_router(self_settings_router)
 app.include_router(characters_router)
 app.include_router(live2d_router)
 app.include_router(vrm_router)
@@ -1073,6 +1085,7 @@ app.include_router(pngtuber_router)
 app.include_router(jukebox_router)
 app.include_router(workshop_router)
 app.include_router(memory_router)
+app.include_router(chat_history_router)
 app.include_router(public_knowledge_router)
 # Canonical chat operations retain their own local authorization, including memory saves.
 app.include_router(chat_sync_router)
@@ -1085,11 +1098,11 @@ app.include_router(agent_media_router)
 # Note: pages_router includes the /{lanlan_name} fallback and must mount last.
 app.include_router(websocket_router)
 app.include_router(agent_router)
+app.include_router(agent_internal_router)
 app.include_router(avatar_drop_router)
 app.include_router(avatar_tool_router)
 app.include_router(system_router)
-# Theme Studio is a first-class app feature (was a plugin with its own port).
-app.include_router(theme_studio_router)
+app.include_router(theme_packages_router)
 app.include_router(tool_router)
 app.include_router(music_router)
 app.include_router(galgame_router)

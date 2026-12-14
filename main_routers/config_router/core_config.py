@@ -28,21 +28,42 @@ from fastapi import Request
 from fastapi.responses import JSONResponse
 from ..shared_state import get_session_manager, get_initialize_character_data
 from ..system_router._shared import _validate_local_mutation_request
+from utils.asyncio_retirement import await_retirement
+from utils.character_memory import character_config_mutation_lock
 from utils.file_utils import read_json_async
 from utils.cloudsave_runtime import MaintenanceModeError
-from utils.config_manager import ensure_default_yui_voice_for_free_api
+from utils.config_manager import (
+    _as_bool,
+    ensure_default_yui_voice_for_free_api,
+    get_reserved,
+    set_reserved,
+)
 from utils.config_manager.core_config import custom_asr_slot_key
 from utils.config_manager.tier_renames import migrate_renamed_tier_fields
+from utils.config_manager.api_protocol_migration import migrate_custom_slot_protocols, normalize_migration_notices
+from utils.config_manager.gptsovits_migration import migrate_legacy_gptsovits_provider
+from utils.core_config_secrets import (
+    CORE_CONFIG_SECRET_SENTINEL,
+    is_core_config_secret_placeholder,
+    normalize_usable_tts_api_key,
+)
+from utils.dashscope_region import (
+    dashscope_http_url_from_base,
+    dashscope_region_from_base,
+)
 from utils.decision_client.workspace import (
     InvalidWorkspaceHostError,
     normalize_workspace_host,
     stored_workspace_host,
     workspace_id_of,
 )
+from utils.voice_config import read_legacy_voice_id
 from config.api_profiles import ASSIST_WORKSPACE_HOST_FIELDS, TTS_KEY_BOOK_FIELDS
+from config.providers import API_PROTOCOL_SLOT_PREFIXES, normalize_api_protocol
 
 
-CORE_CONFIG_SECRET_SENTINEL = "__NEKO_SECRET_MASKED__"
+# Absent-field marker (a stored value may be None).
+_MISSING = object()
 
 CORE_CONFIG_MODEL_TYPES = (
     'conversation', 'memory', 'gameMain', 'gameSummary', 'recognition',
@@ -89,6 +110,11 @@ CORE_CONFIG_ASSIST_API_KEY_FIELDS = (
     'assistApiKeyRequesty',
     'assistApiKeyOpper',
     'assistApiKeyAtlascloud',
+    'assistApiKeyStandardcompute',
+    'assistApiKeyCheaperinference',
+    'assistApiKeyMartllm',
+    'assistApiKeyWorldrouter',
+    'assistApiKeyNodecode',
 )
 
 # Bailian workspace API Hosts (core_config.json field names, legacy ID-only
@@ -121,48 +147,6 @@ CORE_CONFIG_SECRET_FIELDS = (
     *CORE_CONFIG_MODEL_API_KEY_FIELDS,
     *CORE_CONFIG_VOICE_MANAGEMENT_SECRET_FIELDS,
 )
-
-
-def is_core_config_secret_placeholder(value) -> bool:
-    """Return whether *value* means "keep the stored secret".
-
-    New clients use one exact sentinel.  The narrowly-shaped star checks keep
-    round-trips from older clients working without treating every real key
-    containing ``***`` as a placeholder.
-    """
-    if not isinstance(value, str):
-        return False
-
-    stripped = value.strip()
-    if stripped == CORE_CONFIG_SECRET_SENTINEL:
-        return True
-    if len(stripped) >= 3 and set(stripped) == {'*'}:
-        return True
-    # The all-dot display (short or un-disclosable secrets) must round-trip as
-    # "keep existing" too, never be persisted as a literal bullet credential.
-    if stripped and set(stripped) == {'•'}:
-        return True
-
-    # Display masks keep a visible prefix/suffix and star out the middle.  Both
-    # the current 3+3 shape and the legacy 6+6 shape mean "keep existing".
-    return _is_display_mask_shape(stripped, 3) or _is_display_mask_shape(stripped, 6)
-
-
-def _is_display_mask_shape(stripped: str, edge: int) -> bool:
-    """Whether *stripped* is ``edge`` visible chars + >=3 stars + ``edge`` chars."""
-    if len(stripped) < edge * 2 + 3:
-        return False
-    prefix, masked, suffix = (
-        stripped[:edge],
-        stripped[edge:-edge],
-        stripped[-edge:],
-    )
-    return (
-        '*' not in prefix
-        and '*' not in suffix
-        and len(masked) >= 3
-        and set(masked) == {'*'}
-    )
 
 
 def redact_core_config_secret(value, *, preserve_free_access: bool = False) -> str:
@@ -217,6 +201,83 @@ def get_core_config_provider_api_key_field(provider, api_key_registry):
     return field
 
 
+_LEGACY_COSYVOICE_QWEN_SPEC = (
+    ('domestic', 'qwen', 'assistApiKeyQwen'),
+    ('intl', 'qwen_intl', 'assistApiKeyQwenIntl'),
+)
+_LEGACY_COSYVOICE_BY_BOOK_FIELD = {
+    book_field: (region, provider_key)
+    for region, provider_key, book_field in _LEGACY_COSYVOICE_QWEN_SPEC
+}
+
+
+def _legacy_cosyvoice_dashscope_key(cfg: dict, *, region: str = 'domestic') -> str:
+    """Return a verified domestic or intl DashScope key stored only in an active legacy cosyvoice slot."""
+    if not isinstance(cfg, dict):
+        return ''
+    if not _as_bool(cfg.get('enableCustomApi', False)):
+        return ''
+    slot_provider = str(cfg.get('ttsModelProvider') or '').strip().lower()
+    if slot_provider != 'cosyvoice':
+        return ''
+    slot_url = str(cfg.get('ttsModelUrl') or '').strip()
+    if not slot_url or dashscope_region_from_base(slot_url, require_https=True) != region:
+        return ''
+    return normalize_usable_tts_api_key(cfg.get('ttsModelApiKey'))
+
+
+def _effective_intl_cosyvoice_key(cfg: dict) -> str:
+    """Return the effective international CosyVoice key for ``cfg`` (Key Book > same-provider core)."""
+    if not isinstance(cfg, dict):
+        return ''
+    dedicated = normalize_usable_tts_api_key(cfg.get('assistApiKeyQwenIntl'))
+    if dedicated:
+        return dedicated
+    core_api = str(cfg.get('coreApi') or 'qwen').strip().lower()
+    if core_api == 'qwen_intl':
+        core_key = normalize_usable_tts_api_key(cfg.get('coreApiKey'))
+        return '' if core_key == 'free-access' else core_key
+    return ''
+
+
+def _preserve_legacy_intl_cosyvoice_endpoint(core_cfg: dict, existing_core_cfg: dict) -> bool:
+    """Pin a verified intl DashScope legacy slot endpoint in ``cosyvoiceIntlBaseUrl``.
+
+    Stored independently from ``resolvedProviderUrls['assist:qwen_intl']`` so
+    text-LLM connectivity probes and voice-rebinding previews cannot overwrite
+    or clear the imported CosyVoice voice endpoint/scope_id.
+    """
+    pinned_url = dashscope_http_url_from_base(
+        str(existing_core_cfg.get('ttsModelUrl') or ''),
+        require_https=True,
+    )
+    if (
+        pinned_url
+        and dashscope_region_from_base(pinned_url, require_https=True) == 'intl'
+    ):
+        core_cfg['cosyvoiceIntlBaseUrl'] = pinned_url
+        return True
+    return False
+
+
+def _provider_has_effective_core_fallback(cfg: dict, provider_key: str) -> bool:
+    """Whether ``cfg`` already resolves ``provider_key`` via coreApi/assistApi -> coreApiKey."""
+    if not isinstance(cfg, dict):
+        return False
+    core_api = str(cfg.get('coreApi') or 'qwen').strip().lower()
+    assist_api = str(cfg.get('assistApi') or '').strip().lower()
+    if not assist_api:
+        assist_api = 'free' if core_api == 'free' else 'qwen'
+    if provider_key not in (core_api, assist_api):
+        return False
+    core_key = str(cfg.get('coreApiKey') or '').strip()
+    return bool(
+        core_key
+        and core_key != 'free-access'
+        and not is_core_config_secret_placeholder(core_key)
+    )
+
+
 @router.get("/core_api")
 async def get_core_config_api():
     """Get the core config (API keys)."""
@@ -229,6 +290,8 @@ async def get_core_config_api():
             core_cfg = await read_json_async(core_config_path)
             # Old tier names (emotion / summary) are shown under the new ones.
             migrate_renamed_tier_fields(core_cfg)
+            migrate_custom_slot_protocols(core_cfg)
+            migrate_legacy_gptsovits_provider(core_cfg)
             api_key = core_cfg.get('coreApiKey', '')
             runtime_core_config = await config_manager.aget_core_config()
         except FileNotFoundError:
@@ -305,6 +368,21 @@ async def get_core_config_api():
             """Fall back to coreApiKey only when the provider matches the user-selected coreApi/assistApi."""
             return fallback_key if provider in _fallback_providers else ''
 
+        def _qwen_book_or_fb(raw_value: object, provider: str, legacy_region: str) -> str:
+            raw_str = raw_value.strip() if isinstance(raw_value, str) else ''
+            usable = normalize_usable_tts_api_key(raw_str)
+            if usable:
+                return usable
+            # Match get_core_config(): a stale masked placeholder in the dedicated
+            # Qwen field may fall back only to a same-provider coreApiKey (never a
+            # cross-provider assist fallback), then to a verified legacy slot.
+            fb_key = (
+                (normalize_usable_tts_api_key(fallback_key) if _core_api_provider == provider else '')
+                if raw_str
+                else _fb(provider)
+            )
+            return fb_key or _legacy_cosyvoice_dashscope_key(core_cfg, region=legacy_region)
+
         response = {
             "api_key": api_key,
             "coreApi": _core_api_provider,
@@ -327,8 +405,12 @@ async def get_core_config_api():
             # ("missing_credentials", "misconfigured"); sessions fail closed.
             "asrSlotAvailability": _asr_slot.availability.value if _asr_slot is not None else None,
             "assistApi": _assist_api_provider,
-            "assistApiKeyQwen": core_cfg.get('assistApiKeyQwen', '') or _fb('qwen'),
-            "assistApiKeyQwenIntl": core_cfg.get('assistApiKeyQwenIntl', '') or _fb('qwen_intl'),
+            "assistApiKeyQwen": _qwen_book_or_fb(
+                core_cfg.get('assistApiKeyQwen', ''), 'qwen', 'domestic',
+            ),
+            "assistApiKeyQwenIntl": _qwen_book_or_fb(
+                core_cfg.get('assistApiKeyQwenIntl', ''), 'qwen_intl', 'intl',
+            ),
             "assistApiKeyOpenai": core_cfg.get('assistApiKeyOpenai', '') or _fb('openai'),
             "assistApiKeyGlm": core_cfg.get('assistApiKeyGlm', '') or _fb('glm'),
             "assistApiKeyStep": core_cfg.get('assistApiKeyStep', '') or _fb('step'),
@@ -355,6 +437,11 @@ async def get_core_config_api():
             "assistApiKeyRequesty": core_cfg.get('assistApiKeyRequesty', ''),
             "assistApiKeyOpper": core_cfg.get('assistApiKeyOpper', ''),
             "assistApiKeyAtlascloud": core_cfg.get('assistApiKeyAtlascloud', ''),
+            "assistApiKeyStandardcompute": core_cfg.get('assistApiKeyStandardcompute', ''),
+            "assistApiKeyCheaperinference": core_cfg.get('assistApiKeyCheaperinference', ''),
+            "assistApiKeyMartllm": core_cfg.get('assistApiKeyMartllm', ''),
+            "assistApiKeyWorldrouter": core_cfg.get('assistApiKeyWorldrouter', ''),
+            "assistApiKeyNodecode": core_cfg.get('assistApiKeyNodecode', ''),
             # Bailian workspace hosts are not secrets; an invalid stored value reads as unset.
             **{
                 file_field: stored_workspace_host(core_cfg, file_field, legacy_field)
@@ -379,6 +466,13 @@ async def get_core_config_api():
                 for mt in CORE_CONFIG_MODEL_TYPES
                 for suffix in ('Provider', 'Url', 'Id', 'ApiKey')
             },
+            # Interface protocol of each text slot ('' = OpenAI-compatible, no rewriting).
+            **{
+                f'{prefix}ModelApiProtocol': normalize_api_protocol(core_cfg.get(f'{prefix}ModelApiProtocol'))
+                for prefix in API_PROTOCOL_SLOT_PREFIXES
+            },
+            # Old custom slots whose provider the page should ask the user to pick (shown once).
+            "apiProtocolMigrationNotices": normalize_migration_notices(core_cfg.get('apiProtocolMigrationNotices')),
             "asrModelTransport": core_cfg.get('asrModelTransport', ''),
             "gptsovitsEnabled": core_cfg.get('gptsovitsEnabled'),
             "ttsProvider": core_cfg.get('ttsProvider', ''),
@@ -447,9 +541,46 @@ async def get_core_config_api():
 _core_api_save_lock = asyncio.Lock()
 
 
+def _characters_losing_voice(config_manager, old_core_cfg: dict, new_core_cfg: dict) -> dict[str, str]:
+    """``{character: voice_id}`` this save takes the speaker away from (blocking; run in a thread)."""
+    # Importing it also registers the TTS providers the dispatch rules are asked through.
+    from main_logic.tts_client import chosen_settings_tts_voice_id
+    from utils.config_manager.voice_rebinding import characters_losing_voice
+
+    return characters_losing_voice(
+        config_manager, old_core_cfg, new_core_cfg, settings_voice_of=chosen_settings_tts_voice_id,
+    )
+
+
+async def _clear_lost_voices(config_manager, lost_voices: dict[str, str]) -> None:
+    """Clear the given characters' voices, skipping any that changed since they were judged."""
+    async with character_config_mutation_lock:
+        # Written back whole below, so it has to be what is on disk: an unreadable file must
+        # fail here instead of being replaced by an older cached copy.
+        characters = await config_manager.aload_characters(require_authoritative=True)
+        cleared = 0
+        for name, voice_id in lost_voices.items():
+            character = (characters.get('猫娘') or {}).get(name)
+            if not isinstance(character, dict):
+                continue
+            current = read_legacy_voice_id(
+                get_reserved(character, 'voice_id', default='', legacy_keys=('voice_id',))
+            )
+            if current == voice_id:
+                set_reserved(character, 'voice_id', '')
+                cleared += 1
+        if cleared:
+            await config_manager.asave_characters(characters)
+            logger.info("本次保存换掉了 %d 个角色音色的服务商或账号，已清空这些音色", cleared)
+
+
 @router.post("/core_api")
 async def update_core_config(request: Request):
-    """Update the core config (API keys); the snapshot-to-write section runs one save at a time."""
+    """Update the core config (API keys); the snapshot-to-write section runs one save at a time.
+
+    With ``previewVoiceChanges: true`` nothing is saved: the answer lists, in
+    ``voices_affected``, the characters whose voice this same save would clear.
+    """
     save_lock_held = False
     try:
         media_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
@@ -483,6 +614,10 @@ async def update_core_config(request: Request):
             return {"success": False, "error": "无效的数据"}
         # A settings page opened before the upgrade still posts the old tier names.
         migrate_renamed_tier_fields(data)
+        # Not migrate_custom_slot_protocols(data): a posted body carries masked secrets
+        # (the key match it needs cannot be checked) and only the fields the page sent.
+        # The saved file is migrated below (existing_core_cfg / fresh_cfg), and the
+        # page itself always posts every slot's protocol.
         
         enable_custom_api = data.get('enableCustomApi', False)
 
@@ -517,7 +652,25 @@ async def update_core_config(request: Request):
         # Everything below (connectivity targets included) reads the current tier names;
         # a partial update must see a file restored with the old ones the same way.
         migrate_renamed_tier_fields(existing_core_cfg)
+        migrate_custom_slot_protocols(existing_core_cfg)
+        _tts_provider_before_migration = existing_core_cfg.get('ttsModelProvider', _MISSING)
+        _gptsovits_migrated = migrate_legacy_gptsovits_provider(existing_core_cfg) and (
+            existing_core_cfg.get('ttsModelProvider', _MISSING) != _tts_provider_before_migration
+        )
         core_cfg = deepcopy(existing_core_cfg)
+        if _gptsovits_migrated and data.get('gptsovitsEnabled') is False and 'ttsModelProvider' not in data:
+            # This very request turns the old switch off: it wins over the provider the
+            # one-time migration just derived from the same old config. Once the provider
+            # is stored (migrated earlier or picked by the user), it decides alone, as for
+            # any explicit provider since #1830: the old switch no longer turns it off,
+            # and no client in this repository sends that switch any more.
+            # Startup already runs and persists the migration, so a normal save never
+            # gets here: this only covers a config file replaced while the app runs
+            # (or written before the migration existed) and saved by an old client.
+            if _tts_provider_before_migration is _MISSING:
+                core_cfg.pop('ttsModelProvider', None)
+            else:
+                core_cfg['ttsModelProvider'] = _tts_provider_before_migration
 
         def _incoming_provider(field, error_message):
             if field not in data:
@@ -576,6 +729,7 @@ async def update_core_config(request: Request):
             and (provider_changed or not stored_core_api_key)
         )
         promoted_core_api_key = None
+        promoted_legacy_cosyvoice_region = ''
 
         if provider_changed or needs_provider_key_promotion:
             from utils.api_config_loader import get_config
@@ -656,6 +810,28 @@ async def update_core_config(request: Request):
                             target_key = submitted_target_key
                         else:
                             target_key = core_cfg.get(target_provider_field, '')
+                            legacy_target = _LEGACY_COSYVOICE_BY_BOOK_FIELD.get(
+                                target_provider_field
+                            )
+                            if (
+                                legacy_target
+                                and not normalize_usable_tts_api_key(target_key)
+                                and not _provider_has_effective_core_fallback(
+                                    existing_core_cfg, legacy_target[1],
+                                )
+                            ):
+                                # GET /api/config/core_api only hydrates
+                                # assistApiKeyQwen[_Intl] from an active legacy
+                                # DashScope cosyvoice slot when no core fallback
+                                # shadows that provider. Match that guard so
+                                # switching coreApi with a masked sentinel never
+                                # silently promotes an unshown slot key (nor
+                                # cross-promotes the old core provider's key).
+                                target_key = _legacy_cosyvoice_dashscope_key(
+                                    existing_core_cfg, region=legacy_target[0],
+                                )
+                                if target_key:
+                                    promoted_legacy_cosyvoice_region = legacy_target[0]
                         promoted_core_api_key = _usable_provider_api_key(target_key)
 
                     if promoted_core_api_key is None:
@@ -952,6 +1128,26 @@ async def update_core_config(request: Request):
                         apply_core_config_secret_update(core_cfg, data, field)
                     else:
                         core_cfg[field] = data[field]
+        for prefix in API_PROTOCOL_SLOT_PREFIXES:
+            field = f'{prefix}ModelApiProtocol'
+            if field in data:
+                # Unknown values are stored as the default, which rewrites nothing.
+                core_cfg[field] = normalize_api_protocol(data[field])
+        if 'apiProtocolMigrationNotices' in data:
+            # The page posts what is left to show (an empty list once the notice was seen).
+            core_cfg['apiProtocolMigrationNotices'] = data['apiProtocolMigrationNotices']
+        if 'apiProtocolMigrationNotices' in core_cfg:
+            # A notice only concerns a slot that is still custom: once the user picked
+            # a provider (e.g. the suggested one) it would be stale if the slot later
+            # went back to custom with another address.
+            notices = [
+                n for n in normalize_migration_notices(core_cfg['apiProtocolMigrationNotices'])
+                if str(core_cfg.get(f"{n['slot']}ModelProvider") or '').strip() == 'custom'
+            ]
+            if notices:
+                core_cfg['apiProtocolMigrationNotices'] = notices
+            else:
+                core_cfg.pop('apiProtocolMigrationNotices', None)
         # ChatGPT (subscription) signs in with OAuth and has an account-specific model
         # catalog: only the slots it declares, an explicit model, its fixed endpoint, no key.
         from utils.api_config_loader import get_config as _get_api_config
@@ -976,6 +1172,7 @@ async def update_core_config(request: Request):
         # disable GSV. Partial updates omitting ttsModelProvider retain the flag for legacy users who never resave.
         if _incoming_tts_provider and _incoming_tts_provider != 'gptsovits':
             core_cfg['gptsovitsEnabled'] = False
+        preserved_legacy_intl_endpoint = False
         if (
             stored_tts_model_provider in TTS_KEY_BOOK_FIELDS
             and _effective_tts_provider != stored_tts_model_provider
@@ -984,18 +1181,77 @@ async def update_core_config(request: Request):
             # the shared slot. Move it to that provider's own Key Book field before
             # the slot is cleared or replaced, so switching back still works.
             previous_book_field = TTS_KEY_BOOK_FIELDS[stored_tts_model_provider]
-            slot_key = stored_tts_slot_key
+            usable_slot_key = normalize_usable_tts_api_key(stored_tts_slot_key)
             previous_book_explicitly_updated = (
                 previous_book_field in data
                 and not is_core_config_secret_placeholder(data[previous_book_field])
             )
             if (
-                slot_key
-                and not is_core_config_secret_placeholder(slot_key)
-                and not str(core_cfg.get(previous_book_field) or '').strip()
+                usable_slot_key
+                and not normalize_usable_tts_api_key(core_cfg.get(previous_book_field))
                 and not previous_book_explicitly_updated
             ):
-                core_cfg[previous_book_field] = slot_key
+                core_cfg[previous_book_field] = usable_slot_key
+        elif stored_tts_model_provider == 'cosyvoice' and _effective_tts_provider != 'cosyvoice':
+            # Leaving an active legacy DashScope CosyVoice slot (domestic or international):
+            # older configs could keep the only Alibaba key in ttsModelApiKey while
+            # assistApiKeyQwen[_Intl] was empty. Preserve that verified DashScope key in
+            # the matching Key Book field before the shared slot is cleared or replaced,
+            # unless the same-provider Qwen/Qwen-Intl coreApiKey is active, its Key Book
+            # field already has a usable key (including a backfilled old Qwen coreApiKey),
+            # or it was explicitly edited/cleared here. A cross-provider assist fallback
+            # (e.g. coreApi='grok', assistApi='qwen') is not a DashScope clone credential
+            # and must never block preserving the verified DashScope slot key.
+            for legacy_region, provider_key, book_field in _LEGACY_COSYVOICE_QWEN_SPEC:
+                migrated_key = _legacy_cosyvoice_dashscope_key(
+                    existing_core_cfg, region=legacy_region,
+                )
+                if not migrated_key:
+                    continue
+                book_explicitly_updated = (
+                    book_field in data
+                    and not is_core_config_secret_placeholder(data[book_field])
+                )
+                post_save_core_api = str(core_cfg.get('coreApi') or 'qwen').strip().lower()
+                now_core_with_key = (
+                    post_save_core_api == provider_key
+                    and bool(_usable_provider_api_key(core_cfg.get('coreApiKey', '')))
+                )
+                if (
+                    not normalize_usable_tts_api_key(core_cfg.get(book_field))
+                    and not book_explicitly_updated
+                    and not now_core_with_key
+                ):
+                    core_cfg[book_field] = migrated_key
+                    if legacy_region == 'intl':
+                        preserved_legacy_intl_endpoint = _preserve_legacy_intl_cosyvoice_endpoint(
+                            core_cfg, existing_core_cfg,
+                        )
+                elif (
+                    not book_explicitly_updated
+                    and core_cfg.get(book_field)
+                    and not normalize_usable_tts_api_key(core_cfg.get(book_field))
+                ):
+                    # Clear stale masked placeholders left in the Key Book field
+                    # (e.g. when now_core_with_key skipped migration) so invalid masks
+                    # are not kept on disk.
+                    core_cfg[book_field] = ''
+                break
+        if promoted_legacy_cosyvoice_region == 'intl':
+            preserved_legacy_intl_endpoint = (
+                _preserve_legacy_intl_cosyvoice_endpoint(core_cfg, existing_core_cfg)
+                or preserved_legacy_intl_endpoint
+            )
+        if not preserved_legacy_intl_endpoint and 'cosyvoiceIntlBaseUrl' in core_cfg:
+            # Keep the pinned intl clone endpoint if and only if the actual
+            # effective international CosyVoice key is unchanged (preserving it
+            # when the same key moves between coreApiKey and assistApiKeyQwenIntl
+            # or when a redundant duplicate is cleared); drop it whenever the
+            # effective clone key changes or disappears.
+            prev_intl_key = _effective_intl_cosyvoice_key(existing_core_cfg)
+            next_intl_key = _effective_intl_cosyvoice_key(core_cfg)
+            if not next_intl_key or next_intl_key != prev_intl_key:
+                core_cfg.pop('cosyvoiceIntlBaseUrl', None)
         if _tts_book_field:
             book_key = str(core_cfg.get(_tts_book_field) or '').strip()
             if tts_book_key_was_explicitly_updated:
@@ -1026,6 +1282,23 @@ async def update_core_config(request: Request):
         if 'ttsVoiceId' in data:
             core_cfg['ttsVoiceId'] = data['ttsVoiceId']
 
+        preview_voice_changes = data.get('previewVoiceChanges') is True
+        try:
+            lost_voices = await asyncio.to_thread(
+                _characters_losing_voice, config_manager, existing_core_cfg, core_cfg
+            )
+        except Exception as exc:
+            # Never a reason to refuse the save. This step then clears nothing; the regular
+            # cleanup, which runs with the reload below and at every session start anyway,
+            # still drops the voices the new settings cannot resolve.
+            # Only the type is logged: a resolver error may quote an address or a key.
+            logger.warning("判断本次保存影响哪些角色音色失败，只按常规清理处理: %s", type(exc).__name__)
+            if preview_voice_changes:
+                return {"success": False, "error": "voice_preview_failed"}
+            lost_voices = {}
+        if preview_voice_changes:
+            return {"success": True, "voices_affected": list(lost_voices)}
+
         checked_resolved_urls = data.get('connectivityCheckedProviderUrls')
         if not isinstance(checked_resolved_urls, dict):
             checked_resolved_urls = {}
@@ -1046,14 +1319,31 @@ async def update_core_config(request: Request):
             # Even without changed fields, update_json_config checks the write fence and rejects maintenance-mode writes.
             # Drop the old tier field names, whatever is saved under the new ones below.
             migrate_renamed_tier_fields(fresh_cfg)
+            migrate_custom_slot_protocols(fresh_cfg)
+            migrate_legacy_gptsovits_provider(fresh_cfg)
             for key in removed_fields:
                 fresh_cfg.pop(key, None)
             fresh_cfg.update(deepcopy(changed_fields))
             return deepcopy(fresh_cfg)
 
-        core_cfg = await config_manager.aupdate_json_config(
-            'core_config.json', _apply_core_config_changes
-        )
+        async def _persist():
+            saved_cfg = await config_manager.aupdate_json_config(
+                'core_config.json', _apply_core_config_changes
+            )
+            if lost_voices:
+                try:
+                    await _clear_lost_voices(config_manager, lost_voices)
+                except Exception as exc:
+                    # The settings are already on disk: the sessions below must still restart on them.
+                    logger.warning("配置已保存，但清空失效音色失败: %s", type(exc).__name__)
+            return saved_cfg
+
+        # One step, finished even if the request is cancelled meanwhile: a retry would compare
+        # the new settings with themselves and never clear what this save took the speaker from.
+        # Inside the save lock, so a later save cannot bring an account back and then have its
+        # voices cleared by what this one decided; and before any session restarts and the
+        # default YUI voice is bound below.
+        core_cfg = await await_retirement(_persist())
         _core_api_save_lock.release()
         save_lock_held = False
 
@@ -1169,6 +1459,100 @@ async def update_core_config(request: Request):
     finally:
         if save_lock_held:
             _core_api_save_lock.release()
+
+
+def _tts_mute_failure(error_code: str, error: str, status_code: int = 200) -> JSONResponse:
+    """A failure of ``/tts_mute``: a stable ``error_code`` for the page, ``error`` in English."""
+    return JSONResponse(
+        {"success": False, "error": error, "error_code": error_code},
+        status_code=status_code,
+    )
+
+
+@router.get("/tts_mute")
+async def get_tts_mute():
+    """Whether her voice is muted: the saved "disable TTS" switch (``disableTts``)."""
+    try:
+        from utils.config_manager import get_config_manager
+        # Strict: a file that cannot be read is a failure here, not "not muted".
+        core_config = await asyncio.to_thread(get_config_manager().get_core_config, strict=True)
+        return {"success": True, "muted": bool(core_config.get('DISABLE_TTS', False))}
+    except Exception as e:
+        return _tts_mute_failure("read_failed", str(e))
+
+
+@router.post("/tts_mute")
+async def update_tts_mute(request: Request):
+    """Save whether her voice is muted, without the reset of ``/core_api``.
+
+    Body ``{"muted": bool}``, saved as ``disableTts``: the "disable TTS"
+    switch of the API settings page and the desktop shell. Unlike a save
+    through ``/core_api`` no page is told to reload, no session is ended and
+    nothing is reloaded: each live session follows the switch by itself
+    once it has stayed put for a cooldown, at a turn boundary
+    (``schedule_tts_switch_follow``). Saving the value already saved starts
+    nothing, so it does not put off a change still in its cooldown. Answers
+    with the saved value.
+    """
+    media_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if media_type != "application/json":
+        return _tts_mute_failure(
+            "unsupported_content_type", "Content-Type must be application/json", 415
+        )
+    try:
+        data = await request.json()
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        return _tts_mute_failure("invalid_json", "invalid JSON", 400)
+    if not isinstance(data, dict):
+        return _tts_mute_failure("invalid_body", 'body must be {"muted": true|false}', 400)
+    validation_error = _validate_local_mutation_request(
+        request,
+        payload=data,
+        error_defaults={"success": False},
+    )
+    if validation_error is not None:
+        return validation_error
+    fields = {key: value for key, value in data.items() if key != "_csrf_token"}
+    if set(fields) != {"muted"} or not isinstance(fields["muted"], bool):
+        return _tts_mute_failure("invalid_body", 'body must be {"muted": true|false}', 400)
+    muted = fields["muted"]
+
+    def _save_muted(fresh_cfg):
+        # The value before, read as get_core_config reads it into DISABLE_TTS.
+        previous = fresh_cfg.get('disableTts', False)
+        was_muted = previous if isinstance(previous, bool) else (
+            isinstance(previous, str) and previous.lower() in ('true', '1', 'yes', 'on')
+        )
+        fresh_cfg['disableTts'] = muted
+        return was_muted, fresh_cfg['disableTts']
+
+    try:
+        from utils.config_manager import get_config_manager
+        config_manager = get_config_manager()
+        # disableTts is one of the fields a /core_api save diffs against its snapshot.
+        async with _core_api_save_lock:
+            was_muted, saved = await config_manager.aupdate_json_config('core_config.json', _save_muted)
+    except MaintenanceModeError:
+        raise
+    except Exception as e:
+        logger.warning("Saving the TTS mute switch failed: %s", e)
+        return _tts_mute_failure("save_failed", str(e))
+
+    if was_muted == saved:
+        # Saved again as it was: the cooldown of the last change is not started over.
+        return {"success": True, "muted": saved}
+    following = 0
+    for lanlan_name, mgr in get_session_manager().items():
+        follow = getattr(mgr, "schedule_tts_switch_follow", None)
+        if follow is None:
+            continue
+        try:
+            follow()
+            following += 1
+        except Exception as e:
+            logger.warning("Session of %s will not follow the TTS mute switch: %s", lanlan_name, e)
+    logger.info("TTS mute switch saved: muted=%s; %d session manager(s) follow it", saved, following)
+    return {"success": True, "muted": saved}
 
 
 @router.get("/api_providers")

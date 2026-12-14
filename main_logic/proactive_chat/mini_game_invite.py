@@ -56,7 +56,7 @@ from .state import (
     _ensure_proactive_chat_totals_loaded,
     _get_proactive_chat_total,
     _proactive_feed_rejected_for_takeover,
-    _proactive_turn_still_owned,
+    _release_proactive_turn,
     _record_invite_delivery_persistent,
     _record_proactive_chat,
     _was_invite_ever_delivered,
@@ -403,8 +403,11 @@ async def _compose_theater_invite_line(
         async with asyncio.timeout(8):
             api = await get_config_manager().aget_model_api_config("conversation")
             async with await create_chat_llm_async(
-                api["model"], api["base_url"], api["api_key"], provider_type=api.get("provider_type"),
-                timeout=8, max_retries=0, max_completion_tokens=200,
+                api["model"], api["base_url"], api["api_key"], provider_type=api.get("provider_type"), api_protocol=api.get("api_protocol"),
+                # Room for models that always think (the cap covers reasoning + answer;
+                # MiniMax-M3.1-Flash used up to 145 of 200 here, 2026-12-04). The line's
+                # length is checked against ``limit`` below.
+                timeout=8, max_retries=0, max_completion_tokens=400,
             ) as client:
                 response = await client.ainvoke([
                     SystemMessage(content=system),
@@ -426,14 +429,19 @@ def _pick_mini_game_type(
     lanlan_name: str | None = None, *, manager=None,
     user_toggle_enabled: bool = True,
     theater_toggle_enabled: bool = False,
+    available_games: tuple[str, ...] | list[str] | None = None,
 ) -> str | None:
     """Pick an available mini-game type with invite copy configured.
 
     Games missing invite lines are skipped. Theater uses its own toggle; all other
-    games use the mini-game toggle. Character cooldowns apply to both.
+    games use ``user_toggle_enabled``. Callers may pass ``available_games`` (for
+    example, ``WORK_BREAK_INVITE_AVAILABLE_GAMES`` on the work-break path) to
+    override the default ordinary proactive pool ``MINI_GAME_INVITE_AVAILABLE_GAMES``.
+    Character cooldowns apply to all entries.
     """
+    pool = MINI_GAME_INVITE_AVAILABLE_GAMES if available_games is None else available_games
     candidates = [
-        g for g in MINI_GAME_INVITE_AVAILABLE_GAMES
+        g for g in pool
         if g in MINI_GAME_INVITE_LINES_BY_GAME
         and (theater_toggle_enabled if g == "theater" else user_toggle_enabled)
     ]
@@ -488,13 +496,11 @@ async def _attempt_mini_game_invite_delivery(
     / away, and the force-first decision), pinning game_type to the flag value.
     Local manual testing only; keep it None in production.
 
-    Force-first branch: when
-      ``state.delivered_at is None`` and
-      ``proactive_chat_total >= MINI_GAME_INVITE_NEW_USER_FORCE_AT - 1``
-    the 10% dice roll is bypassed and the invite goes straight out — giving
-    users who have never played one deterministic "being invited" moment instead
-    of relying on probability. The other gates (propensity / unfinished_thread /
-    cooldown) still apply.
+    Force-first branch: when ``MINI_GAME_INVITE_NEW_USER_FORCE_AT`` is set to a
+    positive integer, ``_was_invite_ever_delivered(...)`` is False, and
+    ``proactive_chat_total >= MINI_GAME_INVITE_NEW_USER_FORCE_AT - 1``,
+    the probability dice roll is bypassed. Default is None (disabled). The other
+    gates (propensity / unfinished_thread / cooldown) still apply.
 
     The delivery path fully mirrors
     ``main_routers/game_router._deliver_postgame_text_bubble``:
@@ -514,8 +520,8 @@ async def _attempt_mini_game_invite_delivery(
     # avoiding broken proactive pipelines during config changes. Set force-first True to match normal
     # first-time caller behavior (without affecting persisted ever_delivered).
     #
-    # Still respect user toggle proactiveMiniGameInviteEnabled: developer-local debugging
-    # flags must not bypass users explicitly disabling mini-game sources in the frontend.
+    # Still respect the relevant toggle: developer-local debugging flags must not
+    # bypass a disabled toggle when forcing theater or explicit callers disabling user_toggle_enabled.
     force_game = MINI_GAME_INVITE_FORCE_GAME_TYPE
     debug_force = bool(force_game)
     if debug_force and not (
@@ -562,11 +568,14 @@ async def _attempt_mini_game_invite_delivery(
         # Codex P1 review: without this, force-first treats previously invited users as new
         # and forces another invitation after every restart.
         loaded = await _ensure_proactive_chat_totals_loaded(**state_storage_kwargs)
+        force_at = MINI_GAME_INVITE_NEW_USER_FORCE_AT
         force_first = (
             loaded
+            and force_at is not None
+            and force_at > 0
             and not _was_invite_ever_delivered(lanlan_name, **state_storage_kwargs)
             and _get_proactive_chat_total(lanlan_name, **state_storage_kwargs)
-            >= max(0, MINI_GAME_INVITE_NEW_USER_FORCE_AT - 1)
+            >= force_at - 1
         )
 
         game_type = _pick_mini_game_type(
@@ -642,8 +651,7 @@ async def _attempt_mini_game_invite_delivery(
         proactive_sid,
         expected_user_engagement_time,
     ):
-        if _proactive_turn_still_owned(mgr, proactive_sid):
-            await mgr.handle_new_message()
+        await _release_proactive_turn(mgr, proactive_sid)
         return _proactive_pass_body(
             PROACTIVE_REASON_DELIVERY_PREEMPTED,
             message="mini-game invite skipped: user became active before TTS",
@@ -660,8 +668,7 @@ async def _attempt_mini_game_invite_delivery(
         **delivery_round,
     )
     if not committed:
-        if _proactive_turn_still_owned(mgr, proactive_sid):
-            await mgr.handle_new_message()
+        await _release_proactive_turn(mgr, proactive_sid)
         return _proactive_pass_body(
             PROACTIVE_REASON_DELIVERY_PREEMPTED,
             message="mini-game invite skipped: user took over before delivery",

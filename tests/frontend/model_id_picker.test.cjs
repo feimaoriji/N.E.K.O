@@ -65,7 +65,7 @@ const ASSIST_PROVIDERS = {
         agent_model: 'kimi-for-coding',
     },
     mimo: { conversation_model: 'mimo-v2.6-flash' },
-    openai: { conversation_model: 'gpt-5.6-luna' },
+    openai: { conversation_model: 'gpt-6-luna' },
 };
 const CORE_PROVIDERS = {
     free: { is_free_version: true, core_model: 'free-model' },
@@ -128,7 +128,8 @@ function createPickerContext({ translations = null, fetchImpl = null } = {}) {
         add(`${modelType}ModelProvider`);
         add(`${modelType}ModelUrl`);
         add(`${modelType}ModelApiKey`);
-        add(`${modelType}ModelId`, { 'data-i18n-placeholder': 'api.modelExamplePlaceholder', placeholder: 'e.g., gpt-3.5-turbo' });
+        add(`${modelType}ModelId`, { 'data-i18n-placeholder': 'api.modelExamplePlaceholder', placeholder: 'e.g., gpt-6-luna' });
+        add(`${modelType}ModelApiProtocol`);
     });
 
     const state = {
@@ -171,6 +172,8 @@ function createPickerContext({ translations = null, fetchImpl = null } = {}) {
             return fetchImpl ? fetchImpl(url, init) : Promise.reject(new Error('fetch not stubbed'));
         },
         MODEL_TYPES,
+        API_PROTOCOL_MODEL_TYPES: Function(`${sourceBetween('const API_PROTOCOL_MODEL_TYPES = ', 'const API_PROTOCOL_OPTIONS')}; return API_PROTOCOL_MODEL_TYPES;`)(),
+        API_PROTOCOL_OPTIONS: Function(`${sourceBetween('const API_PROTOCOL_OPTIONS = ', '// Model types that support')}; return API_PROTOCOL_OPTIONS;`)(),
         MASKED_SECRET_SENTINEL: MASKED,
         MODEL_PROVIDER_FIELD_BY_TYPE: {
             conversation: 'conversation_model',
@@ -317,7 +320,7 @@ test('named slot placeholders require a matching nonempty provider endpoint', ()
     }
     for (const url of ['https://OPENAI.example.test:443/v1/', 'https://openai.example.test/v1']) {
         el('conversationModelUrl').value = url;
-        assert.equal(context.resolveSlotModelState('conversation').defaultModelId, 'gpt-5.6-luna');
+        assert.equal(context.resolveSlotModelState('conversation').defaultModelId, 'gpt-6-luna');
     }
 });
 
@@ -480,13 +483,13 @@ test('placeholders show the model in use and fall back to the original example',
     context.refreshModelIdHints();
     assert.equal(el('conversationModelId').placeholder, '当前使用：google/gemini-3.5-flash-lite');
     assert.equal(el('omniModelId').placeholder, '当前使用：qwen3.8-omni-flash-realtime');
-    assert.equal(el('ttsModelId').placeholder, 'e.g., gpt-3.5-turbo');
+    assert.equal(el('ttsModelId').placeholder, 'e.g., gpt-6-luna');
 
     select('assistApiSelect', 'free');
     setSlot('gameMain', 'custom');
     context.refreshModelIdHints();
     assert.equal(el('conversationModelId').placeholder, '免费版使用固定模型');
-    assert.equal(el('gameMainModelId').placeholder, 'e.g., gpt-3.5-turbo');
+    assert.equal(el('gameMainModelId').placeholder, 'e.g., gpt-6-luna');
 });
 
 test('translation helper interpolates its fallback when i18n is unavailable', () => {
@@ -530,6 +533,20 @@ test('custom slots send the masked sentinel only together with their own endpoin
     assert.deepEqual(plain(context.resolveSlotModelPickerRequest('memory')), {
         body: { url: 'https://example.test/v1', api_key: MASKED, model_type: 'memory', provider_type: 'openai_compatible' },
     });
+});
+
+test('custom slots list models the way their protocol speaks', () => {
+    const { context, el, setSlot } = createPickerContext();
+    setSlot('memory', 'custom');
+    el('memoryModelUrl').value = 'https://gateway.example.test/v1';
+    el('memoryModelApiKey').value = 'sk-typed';
+    el('memoryModelApiProtocol').value = 'anthropic';
+    assert.deepEqual(plain(context.resolveSlotModelPickerRequest('memory')), {
+        body: { url: 'https://gateway.example.test/v1', api_key: 'sk-typed', model_type: 'memory',
+                provider_type: 'openai_compatible', api_protocol: 'anthropic' },
+    });
+    el('memoryModelApiProtocol').value = '';
+    assert.equal(plain(context.resolveSlotModelPickerRequest('memory')).body.api_protocol, undefined);
 });
 
 test('slots whose input is not used never offer the picker', () => {

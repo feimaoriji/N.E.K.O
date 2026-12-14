@@ -42,8 +42,9 @@ import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Request
+from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response
 
 logger = logging.getLogger(__name__)
 
@@ -55,7 +56,7 @@ _SIZE_BUDGET_SECONDS = 1.5
 # MCP servers is not among them: it is shown with the servers (``/mcp``).
 _SHOWN_CATEGORIES: tuple[str, ...] = (
     "workdir_files", "outside_read", "outside_write", "run_command",
-    "keyboard_mouse", "browser", "headless_browser", "plugin_entry", "managed_delivery", "other", "open_session",
+    "keyboard_mouse", "browser", "headless_browser", "plugin_entry", "managed_delivery", "github_pr", "other", "open_session",
     # Another member for work that waits for a busy one: set here as well, or what was
     # allowed for good from its question could not be taken back.
     "open_beside",
@@ -68,6 +69,8 @@ _BESIDE_CHOICES: tuple[str, ...] = ("ask", "open", "queue")
 _UNSET = object()
 # No setting of a page is a number beyond this; the largest number a row of the ledger is counted by.
 _NUMBER_MAX = 10**15
+# Why dsh's plugins cannot be changed right now, rather than as asked.
+_PLUGIN_CONFLICTS = frozenset({"dsh_plugin_busy", "dsh_plugin_locked", "dsh_plugin_profile", "dsh_not_installed"})
 _ROW_MAX = 2**63 - 1
 # The longest text a page may send for one field (rules, an entry): what
 # is kept is a file a person wrote, not a store of documents.
@@ -139,6 +142,29 @@ def _measure(paths: list[Path | None], budget: float) -> list[tuple[int | None, 
             whole = False
         measured.append((total, whole))
     return measured
+
+
+def _format_inline_content_disposition(filename: str | None) -> str:
+    """Build a Latin-1-safe ``Content-Disposition`` header with RFC 5987 UTF-8 filename."""
+    raw_name = Path(str(filename or "image").replace("\\", "/")).name
+    cleaned = "".join(ch for ch in raw_name if ch >= " " and ch != "\x7f").strip()
+    if not cleaned or cleaned in (".", ".."):
+        cleaned = "image"
+    cleaned = cleaned[:120]
+    stem, dot, ext = cleaned.rpartition(".")
+    if not dot or not stem:
+        stem, ext = cleaned, ""
+    ascii_stem = "".join(
+        ch if (ch.isascii() and (ch.isalnum() or ch in "._-")) else "_"
+        for ch in stem
+    ).strip("._")
+    ascii_ext = "".join(ch for ch in ext if ch.isascii() and ch.isalnum())[:16]
+    ascii_name = f"{(ascii_stem or 'image')[:100]}{('.' + ascii_ext) if ascii_ext else ''}"
+    utf8_name = "".join(ch if (ch.isalnum() or ch in "._- ") else "_" for ch in cleaned).strip() or ascii_name
+    encoded = quote(utf8_name, safe="._-")
+    if utf8_name == ascii_name and encoded == ascii_name:
+        return f'inline; filename="{ascii_name}"'
+    return f'inline; filename="{ascii_name}"; filename*=UTF-8\'\'{encoded}'
 
 
 def build_console_router(
@@ -243,7 +269,8 @@ def build_console_router(
         return {
             "success": True,
             "dsh": {**status, "last_error": error, "last_error_code": _error_code(error)},
-            "plugins": await host.dsh_plugins(),
+            # ``plugins``, and what else there is to show of them (``nekopower.dsh.plugins.DshPlugins.overview``).
+            **await host.dsh_plugins(),
         }
 
     @router.get("/runtime")
@@ -294,6 +321,58 @@ def build_console_router(
             raise _refuse(409, _error_code(str(exc)) or "dsh_install") from None
         install["error"] = None
         return await runtime_view(host)
+
+    # A change of dsh's plugins takes as long as fetching them does: each
+    # route starts it and answers with where things stand, and
+    # ``plugin_operation`` of ``GET /console/runtime`` says how it goes.
+
+    async def change_plugins(action: str, package: Any = "", *, confirmed: bool = False) -> dict[str, Any]:
+        from nekopower.dsh.profile import DshPluginError
+
+        host = await get_host()
+        try:
+            await host.dsh.plugin_manager.start(action, package if isinstance(package, str) else "", confirmed=confirmed)
+        except DshPluginError as exc:
+            status = 409 if exc.code in _PLUGIN_CONFLICTS else 400
+            raise _refuse(status, exc.code, message=str(exc)) from None
+        return await runtime_view(host)
+
+    @router.post("/runtime/dsh/plugins/install")
+    async def install_dsh_plugin(payload: dict[str, Any]) -> dict[str, Any]:
+        """Add a plugin to dsh and switch it on: ``package`` is a package of the npm registry or a directory here.
+
+        ``confirmed`` has to be ``true``: the user was told that a plugin
+        runs inside dsh with all its rights and no sandbox, and agreed.
+        """
+        return await change_plugins("install", payload.get("package"), confirmed=payload.get("confirmed") is True)
+
+    @router.post("/runtime/dsh/plugins/remove")
+    async def remove_dsh_plugin(payload: dict[str, Any]) -> dict[str, Any]:
+        """Remove the plugin ``name`` from dsh."""
+        return await change_plugins("remove", payload.get("name"))
+
+    @router.post("/runtime/dsh/plugins/enable")
+    async def enable_dsh_plugin(payload: dict[str, Any]) -> dict[str, Any]:
+        """Switch the plugin ``name`` on; one the user has not confirmed yet needs ``confirmed``, as for an install."""
+        return await change_plugins("enable", payload.get("name"), confirmed=payload.get("confirmed") is True)
+
+    @router.post("/runtime/dsh/plugins/disable")
+    async def disable_dsh_plugin(payload: dict[str, Any]) -> dict[str, Any]:
+        """Switch the plugin ``name`` off; it stays installed."""
+        return await change_plugins("disable", payload.get("name"))
+
+    @router.post("/runtime/dsh/plugins/cancel")
+    async def cancel_dsh_plugin() -> dict[str, Any]:
+        """Stop the change of the plugins that is under way; what it had done is undone."""
+        host = await get_host()
+        if not host.dsh.plugin_manager.cancel():
+            raise _refuse(409, "dsh_plugin_not_stoppable")
+        return await runtime_view(host)
+
+    @router.post("/runtime/dsh/restart")
+    async def restart_dsh() -> dict[str, Any]:
+        """End dsh now, so that the next commission has its plugins as they are; stops what is at work in it."""
+        return await change_plugins("restart")
 
     # -- permissions ------------------------------------------------------
 
@@ -490,6 +569,12 @@ def build_console_router(
         host = await get_host()
         return {"success": True, **(await host.storage_overview())}
 
+    @router.get("/storage/space")
+    async def get_disk_space() -> dict[str, Any]:
+        """Return how the disks NekoPower works on stand: the worst level, and those that are low."""
+        host = await get_host()
+        return {"success": True, **(await host.disk_overview())}
+
     @router.post("/storage/settings")
     async def set_storage_settings(payload: dict[str, Any]) -> dict[str, Any]:
         """Update automatic cleanup switches and retention days for working folders and worktrees."""
@@ -600,13 +685,35 @@ def build_console_router(
                 raise _refuse(400, "bad_name")
         return project, archive_year
 
-    async def there(host: Any, project: str | None) -> None:
-        """Refuse to write for a project that is not there (or is archived).
+    def _is_stray_scope(project: str | None) -> bool:
+        if project is None:
+            return False
+        from nekopower.host.paths import is_stray_scope
+
+        try:
+            return is_stray_scope(project)
+        except ValueError:
+            raise _refuse(400, "bad_name") from None
+
+    async def there(host: Any, project: str | None, *, allow_stray: bool = False) -> None:
+        """Refuse to write for a project (or stray topic when ``allow_stray``) that is not there.
 
         Writing would make its directory: a project nobody began, which
         then stands in the way of the archived one of its name.
         """
-        if project is not None and await space_call(host.space.get_project(project)) is None:
+        if project is None:
+            return
+        if allow_stray and _is_stray_scope(project):
+            from nekopower.host.paths import DEFAULT_STRAY_TOPIC, parse_stray_topic
+
+            if parse_stray_topic(project) == DEFAULT_STRAY_TOPIC:
+                # Built-in default stray scope (`stray:_general` / legacy `_daily`) can be initialized on demand,
+                # including upgraded installs that only had legacy `projects/_daily`.
+                return
+            if not await space_call(host.space.has_stray_topic(project)):
+                raise _refuse(404, "no_project")
+            return
+        if await space_call(host.space.get_project(project)) is None:
             raise _refuse(404, "no_project")
 
     async def space_call(work: Awaitable[Any]) -> Any:
@@ -635,6 +742,36 @@ def build_console_router(
         host = await get_host()
         projects = await space_call(host.space.list_projects())
         return {"success": True, "projects": [project.to_json() for project in projects]}
+
+    @router.post("/space/projects/pr-delivery")
+    async def set_project_pr_delivery(payload: dict[str, Any]) -> dict[str, Any]:
+        """Set the delivery target of new worktrees for one project."""
+        from nekopower.host.space import ProjectPRDelivery
+
+        project, _ = scope(payload.get("project"))
+        if project is None or "delivery" not in payload:
+            raise _refuse(400, "bad_pr_delivery")
+        try:
+            delivery = ProjectPRDelivery.parse(payload["delivery"])
+        except ValueError as exc:
+            raise _refuse(400, str(exc)) from None
+        host = await get_host()
+        try:
+            changed = await host.space.set_project_pr_delivery(project, delivery)
+        except ValueError as exc:
+            raise _refuse(400, "pr_delivery_needs_workdir" if str(exc) == "pr_delivery_needs_workdir" else "bad_name") from None
+        except OSError:
+            raise _refuse(409, "space_refused") from None
+        if changed is None:
+            raise _refuse(404, "no_project")
+        return {"success": True, "project": changed.to_json()}
+
+    @router.get("/space/stray-topics")
+    async def list_stray_topics() -> dict[str, Any]:
+        """Return active stray lesson topics so the console can inspect, edit, confirm, or delete them."""
+        host = await get_host()
+        topics = await space_call(host.space.list_stray_topic_details())
+        return {"success": True, "topics": topics}
 
     @router.post("/space/pick-directory")
     async def choose_directory(payload: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -707,8 +844,8 @@ def build_console_router(
         """Write the rules as the user gave them."""
         payload = payload or {}
         project, _ = scope(payload.get("project"))
-        if payload.get("archive_year") is not None:
-            # Archived rules are shown as they were; written, they would go to a project of the same name.
+        if payload.get("archive_year") is not None or _is_stray_scope(project):
+            # Archived projects are read-only and stray topics do not have per-topic AGENTS.md rules.
             raise _refuse(400, "space_refused")
         text = text_of(payload, "text", required=True)
         host = await get_host()
@@ -746,11 +883,26 @@ def build_console_router(
         if not title.strip():
             raise _refuse(400, "bad_text", field="title")
         host = await get_host()
-        await there(host, project)
+        await there(host, project, allow_stray=True)
         entry, _new = await space_call(host.space.file_entry(
             project, title=title, content=content, kind=kind, description=text_of(payload, "description") or "",
         ))
         return {"success": True, "entry": entry.to_json()}
+
+    @router.post("/space/import-guides")
+    async def import_space_guides(payload: dict[str, Any]) -> dict[str, Any]:
+        """Import external Markdown reference guides into the task agent space."""
+        payload = payload or {}
+        project, _ = scope(payload.get("project"))
+        raw_path = text_of(payload, "path", required=True)
+        if not raw_path.strip():
+            raise _refuse(400, "bad_text", field="path")
+        host = await get_host()
+        await there(host, project, allow_stray=True)
+        result = await space_call(
+            host.import_space_guides(raw_path.strip(), project=project)
+        )
+        return {"success": True, **result}
 
     @router.get("/space/entries/{entry_id}")
     async def read_entry(entry_id: str, project: str | None = None, archive_year: str | None = None) -> dict[str, Any]:
@@ -812,7 +964,7 @@ def build_console_router(
         """Return read-only space consolidation and review status."""
         project, _ = scope(project)
         host = await get_host()
-        return {"success": True, "status": await host.space_status(project)}
+        return {"success": True, "status": await space_call(host.space_status(project))}
 
     @router.post("/space/tidy")
     async def trigger_space_tidy(payload: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -1191,6 +1343,47 @@ def build_console_router(
             raise _refuse(409, "unsupported", message=str(exc)) from None
         return {"success": True, **answer}
 
+    @router.post("/sessions/{session_id}/side_ask")
+    async def side_ask_session(session_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """Answer a read-only side question against a live, idle, or archived session."""
+        body = payload or {}
+        question = text_of(body, "question", required=True)
+        if not question.strip():
+            raise _refuse(400, "bad_text", field="question")
+        raw_allow_tools = body.get("allow_tools")
+        if raw_allow_tools is None:
+            allow_tools = False
+        elif isinstance(raw_allow_tools, bool):
+            allow_tools = raw_allow_tools
+        else:
+            raise _refuse(400, "bad_flag", field="allow_tools")
+        parsed_timeout = parse_finite_float(body.get("timeout"), "timeout")
+        timeout = 45.0 if parsed_timeout is None else max(1.0, min(90.0, parsed_timeout))
+        raw_turns = body.get("max_turns")
+        max_turns = 4
+        if raw_turns is not None:
+            if isinstance(raw_turns, bool) or not isinstance(raw_turns, int) or raw_turns < 1:
+                raise _refuse(400, "bad_number", field="max_turns")
+            max_turns = min(raw_turns, 6)
+        host = await get_host()
+        try:
+            answer = await host.side_ask(
+                session_id,
+                question,
+                allow_tools=allow_tools,
+                timeout=timeout,
+                max_turns=max_turns,
+            )
+        except LookupError:
+            raise _refuse(404, "not_found") from None
+        except ValueError:
+            raise _refuse(400, "bad_text", field="question") from None
+        except RuntimeError as exc:
+            if type(exc).__name__ == "HostShuttingDown":
+                raise _refuse(503, "agent_unreachable") from None
+            raise _refuse(409, "unsupported", message=str(exc)) from None
+        return {"success": True, **answer}
+
     @router.post("/commissions/{commission_id}/answer")
     async def answer_commission(commission_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         """Give the user's answer to a task agent that waits for one: ``choice`` for a question with options, else ``text``.
@@ -1225,6 +1418,41 @@ def build_console_router(
         ):
             raise _refuse(400, "bad_text", field="selected")
         host = await get_host()
+        from nekopower.host.governance import (
+            ApprovalValidationConflictError,
+            approval_id_from_task_id,
+            is_approval_task_id,
+        )
+
+        if is_approval_task_id(commission_id):
+            if not text.strip() and not choice:
+                raise _refuse(400, "bad_text", field="text")
+            q_id = approval_id_from_task_id(commission_id)
+            if not q_id or (question_id is not None and question_id != q_id):
+                raise _refuse(409, "not_taken")
+            governance = getattr(host, "governance", None)
+            if governance is None:
+                raise _refuse(409, "not_taken")
+            effective_note = (note or (text if choice else "")).strip()
+            if len(effective_note) > 300:
+                raise _refuse(400, "bad_text", field="note")
+            try:
+                resolved = await governance.resolve_approval_desktop(
+                    q_id,
+                    choice or text,
+                    note=effective_note,
+                    raise_on_validation_conflict=True,
+                )
+            except ValueError:
+                raise _refuse(400, "bad_text", field="choice") from None
+            except ApprovalValidationConflictError as exc:
+                raise _refuse(409, "approval_conflict", reason=exc.reason) from None
+            if resolved is None:
+                raise _refuse(409, "not_taken")
+            response: dict[str, Any] = {"success": True, "approval": resolved}
+            if note:
+                response["note_taken"] = True
+            return response
         if not text.strip() and not choice:
             # Nothing said: what was picked is the answer, where something was, and only to
             # questions that offer something to pick. Any other question would be handed nothing.
@@ -1286,20 +1514,32 @@ def build_console_router(
 
         host = await get_host()
         waiting = await host.ledger.select(statuses=("waiting_user",), oldest_first=True)
-        return {
+        questions: list[dict[str, Any]] = [
+            {
+                "task_id": commission.id,
+                "title": commission.title,
+                "lanlan_name": commission.lanlan_name,
+                "route": commission.route,
+                "question": page_question(commission.question(), commission.lang or "en"),
+            }
+            for commission in waiting
+            if commission.question()
+        ]
+        governance = getattr(host, "governance", None)
+        governance_unavailable = False
+        if governance is not None and callable(getattr(governance, "list_pending_question_rows", None)):
+            try:
+                questions.extend(await governance.list_pending_question_rows())
+            except Exception:  # noqa: BLE001 - isolate governance read failures from regular commission questions
+                logger.warning("reading pending governance approval cards failed", exc_info=True)
+                governance_unavailable = True
+        body: dict[str, Any] = {
             "success": True,
-            "questions": [
-                {
-                    "task_id": commission.id,
-                    "title": commission.title,
-                    "lanlan_name": commission.lanlan_name,
-                    "route": commission.route,
-                    "question": page_question(commission.question(), commission.lang or "en"),
-                }
-                for commission in waiting
-                if commission.question()
-            ],
+            "questions": questions,
         }
+        if governance_unavailable:
+            body["governance_unavailable"] = True
+        return body
 
     @router.post("/commissions/{commission_id}/stop")
     async def stop_commission(commission_id: str) -> dict[str, Any]:
@@ -1402,7 +1642,13 @@ def build_console_router(
         # can be discarded); ``not_opened``: it is there and git could not open it just now (try
         # again in a while); ``moved``: one the user sees to was made from where the project worked
         # before (it moved, or was put away), and is not merged there.
-        return _refuse(409, code if code in ("at_work", "busy", "gone", "not_opened", "moved") else "worktree_refused")
+        return _refuse(
+            409, code if code in (
+                "at_work", "busy", "gone", "not_opened", "moved",
+                "pr_confirmation_required", "pr_update_confirmation_required", "pr_repair_unavailable",
+                "pr_update_closed", "pr_update_merged", "pr_review_feedback_unavailable",
+            ) else "worktree_refused",
+        )
 
     @router.get("/worktrees")
     async def list_worktrees(project: str | None = None) -> dict[str, Any]:
@@ -1434,6 +1680,10 @@ def build_console_router(
                 ):
                     raise _refuse(400, "bad_landing")
                 landing = BranchCommit(branch=branch, message=message, remote=remote, base_branch=base_branch)
+            elif strategy == "update_pr":
+                from nekopower.host.worktrees import UpdatePullRequest
+
+                landing = UpdatePullRequest()
             elif strategy == "pr":
                 from nekopower.host.worktrees import PullRequest
 
@@ -1472,6 +1722,31 @@ def build_console_router(
         except (LookupError, ValueError) as exc:
             raise tree_refused(exc) from None
         return {"success": True, **landed}
+
+    @router.post("/worktrees/{tree_id}/auto-repair-pr")
+    async def set_worktree_pr_auto_repair(
+        tree_id: str, payload: dict[str, Any] | None = Body(default=None),
+    ) -> dict[str, Any]:
+        """Set whether GitHub can resume a familiar in this worktree."""
+        enabled = (payload or {}).get("enabled")
+        if not isinstance(enabled, bool):
+            raise _refuse(400, "bad_pr_auto_repair")
+        host = await get_host()
+        try:
+            await host.set_worktree_pr_auto_repair(tree_id, enabled)
+        except (LookupError, ValueError) as exc:
+            raise tree_refused(exc) from None
+        return {"success": True}
+
+    @router.post("/worktrees/{tree_id}/repair-pr")
+    async def repair_worktree_pr(tree_id: str) -> dict[str, Any]:
+        """Resume its existing task in the same worktree for failing checks or review feedback."""
+        host = await get_host()
+        try:
+            await host.repair_worktree_pr(tree_id)
+        except (LookupError, ValueError) as exc:
+            raise tree_refused(exc) from None
+        return {"success": True}
 
     @router.post("/worktrees/{tree_id}/resolve-conflict")
     async def resolve_worktree_conflict(
@@ -1721,6 +1996,27 @@ def build_console_router(
             raise _refuse(404, "no_familiar")
         return {"success": True, **found}
 
+    @router.get("/familiars/{session_id}/team-tasks")
+    async def get_team_tasks(session_id: str, known_revision: str | None = None) -> dict[str, Any]:
+        """Return the task list a project's leader shares with its team, as it stands now; see ``NekoPowerHost.team_tasks``.
+
+        Read from the leader's ``tasks.json``; no task agent is asked. A
+        list that is not there or cannot be read comes back empty. With
+        ``known_revision``, ``{"revision", "unchanged": True}`` while the list
+        is as that revision had it.
+        """
+        host = await get_host()
+        found = await host.team_tasks(session_id, known_revision or None)
+        if found is None:
+            raise _refuse(404, "no_familiar")
+        return {"success": True, **found}
+
+    @router.get("/familiars/{session_id}/pull-request")
+    async def get_familiar_pull_request(session_id: str) -> dict[str, Any]:
+        """Read the status of the last GitHub pull request delivered by this familiar."""
+        host = await get_host()
+        return {"success": True, "pull_request": await host.latest_worktree_pull_request(session_id)}
+
     @router.get("/familiars/{session_id}/usage")
     async def get_session_usage(session_id: str) -> dict[str, Any]:
         """Return what a task agent used over all it did, and what the commission it has in hand may."""
@@ -1782,6 +2078,100 @@ def build_console_router(
         if usage is None:
             raise _refuse(404, "no_commission")
         return {"success": True, **usage}
+
+    @router.get("/commissions/{commission_id}")
+    async def get_commission_detail(commission_id: str) -> dict[str, Any]:
+        """Return full detail for one commission including archived full_result."""
+        host = await get_host()
+        detail = await host.commission_detail(commission_id)
+        if detail is None:
+            raise _refuse(404, "no_commission")
+        return {"success": True, **detail}
+
+    @router.get("/commissions/{commission_id}/events")
+    async def get_commission_events(
+        commission_id: str,
+        after: str | None = None,
+        limit: str | None = None,
+    ) -> dict[str, Any]:
+        """Return paginated execution events directly from ``Ledger.events``."""
+        cursor = whole_number(after, "bad_after")
+        page_limit = whole_number(limit, "bad_limit", least=1)
+        host = await get_host()
+        data = await host.commission_events(
+            commission_id,
+            after=0 if cursor is None else cursor,
+            limit=page_limit,
+        )
+        if data is None:
+            raise _refuse(404, "no_commission")
+        return {"success": True, **data}
+
+    @router.get("/commissions/{commission_id}/diff")
+    async def get_commission_diff(
+        commission_id: str,
+        file: str | None = None,
+    ) -> dict[str, Any]:
+        """Return landed diff file summary or one file's unified patch."""
+        host = await get_host()
+        try:
+            data = await host.commission_diff(commission_id, file=file)
+        except ValueError as exc:
+            raise _refuse(400, str(exc) or "bad_path") from None
+        except LookupError as exc:
+            raise _refuse(404, str(exc) or "no_diff_file") from None
+        if data is None:
+            raise _refuse(404, "no_commission")
+        return {"success": True, **data}
+
+    @router.get("/commissions/{commission_id}/plan")
+    async def get_commission_plan(commission_id: str) -> dict[str, Any]:
+        """Return persisted plan copy or active waiting_user plan text."""
+        host = await get_host()
+        data = await host.commission_plan(commission_id)
+        if data is None:
+            raise _refuse(404, "no_commission")
+        return {"success": True, **data}
+
+    @router.get("/commissions/{commission_id}/artifacts")
+    async def get_commission_artifacts(commission_id: str) -> dict[str, Any]:
+        """Return validated media artifact metadata list for one commission."""
+        host = await get_host()
+        data = await host.commission_artifacts(commission_id)
+        if data is None:
+            raise _refuse(404, "no_commission")
+        return {"success": True, **data}
+
+    @router.get("/commissions/{commission_id}/artifacts/{artifact_id}/content")
+    async def get_commission_artifact_content(commission_id: str, artifact_id: str) -> Response:
+        """Stream one validated raster image artifact with strict nosniff headers."""
+        from nekopower.host.media_artifacts import SUPPORTED_MEDIA_MIMES
+
+        if (
+            not artifact_id
+            or artifact_id in (".", "..")
+            or len(artifact_id) > 128
+            or any(not (ch.isascii() and (ch.isalnum() or ch in "._-")) for ch in artifact_id)
+        ):
+            raise _refuse(400, "bad_artifact_id")
+        host = await get_host()
+        found = await host.commission_artifact_content(commission_id, artifact_id)
+        if found is None:
+            raise _refuse(404, "no_artifact")
+        data, mime, filename = found
+        if mime not in SUPPORTED_MEDIA_MIMES:
+            raise _refuse(415, "unsupported_media_type")
+        disposition = _format_inline_content_disposition(filename)
+        return Response(
+            content=data,
+            media_type=mime,
+            headers={
+                "X-Content-Type-Options": "nosniff",
+                "Content-Security-Policy": "default-src 'none'; sandbox",
+                "Cache-Control": "private, max-age=300",
+                "Content-Disposition": disposition,
+            },
+        )
 
     # -- the MCP tools, and how each server is set -----------------------------
 
@@ -2050,5 +2440,9 @@ def build_console_router(
         if result is None:
             raise _refuse(404, "no_cron_job")
         return {"success": True, **result}
+
+    from .api_messenger import register_messenger_console_routes
+
+    register_messenger_console_routes(router, get_host, character=character, refuse=_refuse)
 
     return router

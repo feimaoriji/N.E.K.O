@@ -8,6 +8,7 @@
  */
 import request from '@/utils/request'
 import type { ErrorDisplayRequestConfig } from '@/utils/request'
+import { API_BASE_URL } from '@/utils/constants'
 
 const quiet: ErrorDisplayRequestConfig = { suppressErrorMessage: true }
 
@@ -94,6 +95,11 @@ export interface Place {
   bytes_whole: boolean
 }
 
+export interface ProjectPRDelivery {
+  remote: string
+  base_branch: string | null
+}
+
 export interface SpaceProject {
   name: string
   description: string
@@ -105,6 +111,16 @@ export interface SpaceProject {
   archived_at: number | null
   archive_year: string | null
   directory: string | null
+  pr_delivery?: ProjectPRDelivery
+}
+
+export interface SpaceStrayTopic {
+  topic: string
+  scope: string
+  summary: string
+  entries: number
+  reviews: number
+  updated_at: number
 }
 
 export interface SpaceEntry {
@@ -242,12 +258,27 @@ export interface BoardAsk {
   category?: string
   detail?: Record<string, unknown>
   options?: string[]
+  header?: string
+  header_key?: string
   question?: string
+  question_key?: string
+  question_params?: Record<string, unknown>
   questions?: unknown[]
   plan_approval?: boolean
+  plan_title?: string
+  plan_steps?: number | null
   plan_path?: string
   plan_text?: string
   plan_summary?: string
+  wording?: string
+  subject?: string
+  subject_cut?: boolean
+  subject_parts?: [string, string]
+  content_to?: string
+  content_to_cut?: boolean
+  content_to_parts?: [string, string]
+  line?: string
+  line_cut?: boolean
 }
 
 export interface BoardCommission {
@@ -327,7 +358,7 @@ export interface BoardCard {
 }
 
 /** Where a git worktree stands: `held`, `unlanded` and `kept` are the user's to decide on. */
-export type TreeState = 'making' | 'active' | 'landing' | 'resolving' | 'held' | 'unlanded' | 'kept' | (string & {})
+export type TreeState = 'making' | 'active' | 'landing' | 'resolving' | 'held' | 'unlanded' | 'kept' | 'pr_open' | (string & {})
 
 /** A git worktree a familiar works in, as its card has it. */
 export interface BoardTree {
@@ -347,6 +378,9 @@ export interface BoardTree {
   reason: string
   project_dir: string
   commission_id: string | null
+  pr_target?: { remote: string; base_branch: string; repository: string }
+  pr_url?: string
+  pr_auto_repair?: boolean
 }
 
 /** A git worktree on record, as the list of them has it. */
@@ -364,6 +398,7 @@ export interface Worktree extends BoardTree {
 /** Optional delivery payload when landing a worktree to a branch or pull request. */
 export type LandWorktreePayload =
   | { strategy?: 'working_files' }
+  | { strategy: 'update_pr' }
   | { strategy: 'branch'; branch?: string; message?: string; remote?: string | null; base_branch?: string | null }
   | {
     strategy: 'pr'
@@ -398,6 +433,14 @@ export interface Landing {
   pending_delivery?: boolean
 }
 
+export interface WorktreePullRequest {
+  url: string
+  number: number
+  state: 'draft' | 'open' | 'closed' | 'merged' | 'unavailable'
+  checks: 'checksPassed' | 'checksFailed' | 'checksPending' | null
+  review: 'approved' | 'changesRequested' | 'reviewRequired' | null
+}
+
 /**
  * What becomes of work that waits for a familiar busy with something else, in a project without a
  * leader: `ask` the user whether another is to do it in a worktree of its own, `open` another
@@ -425,12 +468,26 @@ export interface BoardProject {
   members: BoardCard[]
 }
 
+export interface BoardChannel {
+  id: number
+  lanlan_name: string
+  channel_kind: string
+  session_key: string
+  session_id: string
+  runtime_set: string
+  memory_policy: Record<string, unknown>
+  created_at: number
+  updated_at: number
+  card: BoardCard
+}
+
 export interface Board {
   revision: string
   /** True when nothing changed since the revision that was sent along: nothing else is in the answer then. */
   unchanged?: boolean
   projects?: BoardProject[]
   loose?: BoardCard[]
+  channels?: BoardChannel[]
 }
 
 export const getBoard = (knownRevision?: string) =>
@@ -675,6 +732,12 @@ export const listWorktrees = (project?: string | null) =>
 /** Merge what it holds into the project's directory, or commit to a branch / open a PR when `payload` specifies it. */
 export const landWorktree = (id: string, payload?: LandWorktreePayload) =>
   send<Landing>('post', tree(id, 'land'), payload, undefined, payload && payload.strategy && payload.strategy !== 'working_files' ? LAND_TIMEOUT_MS : undefined)
+export const repairWorktreePr = (id: string) =>
+  send<{ success: boolean }>('post', tree(id, 'repair-pr'), undefined, undefined, LAND_TIMEOUT_MS)
+export const setWorktreePrAutoRepair = (id: string, enabled: boolean) =>
+  send<{ success: boolean }>('post', tree(id, 'auto-repair-pr'), { enabled })
+export const getFamiliarPullRequest = (sessionId: string) =>
+  get<{ pull_request: WorktreePullRequest | null }>(`/console/familiars/${encodeURIComponent(sessionId)}/pull-request`)
 /** Remove it with what it holds. */
 export const discardWorktree = (id: string) => send<{ removed: boolean }>('post', tree(id, 'discard'))
 /** Leave it to the user: nothing reminds of it any more. */
@@ -750,6 +813,49 @@ export const getTimelineStart = () =>
   get<{ after: string; latest: string; before?: number; scene?: SceneStanding[] }>('/console/timeline/start')
 export const getWaits = (project?: string | null) =>
   get<{ waits: Wait[]; more: boolean }>('/console/waits', project ? { project } : undefined)
+
+/** One task of the list a leader shares with its team, as the leader and its members wrote it. */
+export interface TeamTask {
+  id: string
+  subject: string
+  status: 'pending' | 'in_progress' | 'completed' | (string & {})
+  /** The name of the member that took it (as the leader named it when it started the team); empty for nobody yet. */
+  owner: string
+  /** The ids of the tasks it waits for, and of those that wait for it. */
+  blocked_by: string[]
+  blocks: string[]
+  description: string
+  /** True when the description is longer than the host gives: only its beginning is here. */
+  description_cut: boolean
+  /**
+   * Of the member whose part a task is, on the tasks the host put there when the team was formed: that
+   * member's commission (kept on the list), and how its part stands (finer than `status`: handed back,
+   * merged, not merged, stuck, failed, stopped) and why it was not merged, both read from the ledger as
+   * the list is asked for. Absent on tasks the leader or a member wrote, and the last two where the
+   * member's commission is not on record.
+   */
+  metadata?: { team_member?: string; team_state?: string; team_reason?: string }
+}
+
+/**
+ * The list a leader shares with its team as it stands now: never as it stood at an earlier moment.
+ * Empty when the team wrote none yet, when it cannot be read, and for a familiar that leads no team.
+ */
+export interface TeamTaskList {
+  tasks: TeamTask[]
+  /** How many more tasks there are than were given. */
+  more: number
+  /** When the list was last written; null when there is none. */
+  updated_at: number | null
+  /** Stands for the file as it was read: passed back as `known_revision`, an unchanged list is not sent again. */
+  revision?: string | null
+}
+
+/** The list a leader shares now; `{ revision, unchanged: true }` while it is as `knownRevision` had it. */
+export const getTeamTasks = (leaderSessionId: string, knownRevision?: string | null) =>
+  get<TeamTaskList & { unchanged?: boolean }>(
+    `/console/familiars/${encodeURIComponent(leaderSessionId)}/team-tasks`, knownRevision ? { known_revision: knownRevision } : undefined,
+  )
 
 // -- one familiar: what was said in it, what it used ---------------------------------
 
@@ -899,6 +1005,159 @@ export const listCommissions = (
   return get<{ commissions: CommissionRow[]; more: boolean }>('/console/commissions', query)
 }
 
+export interface CommissionDetailFamiliar {
+  session_id?: string | null
+  name?: string | null
+  kind?: string | null
+  preset?: string | null
+  title?: string | null
+  level?: number | null
+  leveled?: boolean
+  reached?: number | null
+}
+
+export interface CommissionLandedFile {
+  path: string
+  status?: string | null
+  added?: number | null
+  deleted?: number | null
+}
+
+export interface CommissionDetail {
+  id: string
+  status: string
+  title: string
+  dispatch_text?: string | null
+  user_text?: string | null
+  full_result?: string | null
+  full_result_truncated?: boolean
+  result?: string | null
+  status_reason?: string | null
+  reason?: string | null
+  route?: string | null
+  source?: string | null
+  plugin_id?: string | null
+  parent_id?: string | null
+  session_id?: string | null
+  project?: string | null
+  lanlan_name?: string | null
+  familiar?: CommissionDetailFamiliar | null
+  session?: { name: string; kind: string; preset: string; title: string } | null
+  usage?: {
+    requests?: number
+    tokens?: number
+    input?: number
+    output?: number
+    cache_read?: number
+    cache_write?: number
+    tokens_in?: number
+    tokens_out?: number
+    tokens_cache_read?: number
+    tokens_cache_write?: number
+    allowed?: number | null
+  } | null
+  has_plan?: boolean
+  has_diff?: boolean
+  landed_files?: Array<string | CommissionLandedFile>
+  artifact_count?: number
+  ask?: BoardAsk | null
+  created_at?: number | null
+  started_at?: number | null
+  ended_at?: number | null
+}
+
+export interface CommissionEventItem {
+  seq: number
+  kind: string
+  ts: number
+  payload: Record<string, unknown>
+}
+
+export interface CommissionEventsPage {
+  items: CommissionEventItem[]
+  next_after: number | null
+  has_more: boolean
+}
+
+export interface CommissionDiffFileSummary {
+  path: string
+  status: string
+  additions?: number
+  deletions?: number
+  binary?: boolean
+  size_bytes?: number
+}
+
+export interface CommissionDiffSummary {
+  available: boolean
+  reason?: string | null
+  files: CommissionDiffFileSummary[]
+  truncated?: boolean
+}
+
+export interface CommissionFileDiff {
+  path: string
+  patch: string
+  truncated?: boolean
+  binary?: boolean
+  size_bytes?: number
+}
+
+export interface CommissionPlanView {
+  available: boolean
+  content: string
+  truncated?: boolean
+  approved_at?: number | null
+}
+
+export interface CommissionArtifactItem {
+  artifact_id: string
+  name: string
+  mime: string
+  size_bytes?: number | null
+  caption?: string | null
+  exists: boolean
+  preview_url?: string | null
+}
+
+export interface CommissionArtifactsView {
+  items: CommissionArtifactItem[]
+}
+
+export const getCommissionDetail = (commissionId: string) =>
+  get<CommissionDetail>(`/console/commissions/${encodeURIComponent(commissionId)}`)
+
+export const getCommissionEvents = (
+  commissionId: string,
+  params: { after?: number; limit?: number } = {},
+) => {
+  const query: Record<string, string | number> = {}
+  if (typeof params.after === 'number' && Number.isFinite(params.after)) query.after = params.after
+  if (typeof params.limit === 'number' && Number.isFinite(params.limit)) query.limit = params.limit
+  return get<CommissionEventsPage>(
+    `/console/commissions/${encodeURIComponent(commissionId)}/events`,
+    query,
+  )
+}
+
+export const getCommissionDiff = (commissionId: string) =>
+  get<CommissionDiffSummary>(`/console/commissions/${encodeURIComponent(commissionId)}/diff`)
+
+export const getCommissionFileDiff = (commissionId: string, file: string) =>
+  get<CommissionFileDiff>(
+    `/console/commissions/${encodeURIComponent(commissionId)}/diff`,
+    { file },
+  )
+
+export const getCommissionPlan = (commissionId: string) =>
+  get<CommissionPlanView>(`/console/commissions/${encodeURIComponent(commissionId)}/plan`)
+
+export const getCommissionArtifacts = (commissionId: string) =>
+  get<CommissionArtifactsView>(`/console/commissions/${encodeURIComponent(commissionId)}/artifacts`)
+
+export const getCommissionArtifactContentUrl = (commissionId: string, artifactId: string) =>
+  `${API_BASE_URL}/console/commissions/${encodeURIComponent(commissionId)}/artifacts/${encodeURIComponent(artifactId)}/content`
+
 // -- the model each kind of familiar is sent to ----------------------------------------
 
 export interface RoleModelInEffect {
@@ -1028,10 +1287,34 @@ export const setWindow = (changes: WindowChanges) => send<{ window: ModelWindow 
 
 // -- where things are & disk space management -----------------------------------
 
+/** How much room a disk has for new work: `low` is worth saying, `blocked` means nothing new is begun. */
+export type DiskLevel = 'ok' | 'low' | 'blocked'
+
 export interface DiskUsage {
   total: number
   used: number
   free: number
+  /** Missing from a service older than this page. */
+  level?: DiskLevel
+}
+
+export interface LowDisk {
+  /** As the user knows it: `C:` on Windows, the mount point elsewhere. */
+  disk: string
+  free: number
+  level: DiskLevel
+  /** Whether NekoPower's own data is on it. */
+  data: boolean
+  /** The projects that work on it. */
+  projects: string[]
+}
+
+export interface DiskSpace {
+  level: DiskLevel
+  low_bytes: number
+  block_bytes: number
+  /** The disks that are low, the fullest first. */
+  disks: LowDisk[]
 }
 
 export type StorageCategoryKey =
@@ -1158,6 +1441,7 @@ export type StorageOpenKind = 'place' | 'work_dir' | 'worktree'
 
 export const getPlaces = () => get<{ places: Place[] }>('/console/places')
 export const openPlace = (key: string) => send<{ success: boolean }>('post', '/console/places/open', { key })
+export const getDiskSpace = () => get<DiskSpace>('/console/storage/space')
 export const getStorage = () => get<StorageOverview>('/console/storage')
 export const setStorageSettings = (changes: Partial<StorageSettingsValues>) =>
   send<{ settings: StorageSettings }>('post', '/console/storage/settings', changes)
@@ -1173,8 +1457,11 @@ export const openStorageItem = (kind: StorageOpenKind, id: string) =>
 // -- the task agent space -------------------------------------------------------
 
 export const listProjects = () => get<{ projects: SpaceProject[] }>('/console/space/projects')
+export const listStrayTopics = () => get<{ topics: SpaceStrayTopic[] }>('/console/space/stray-topics')
 export const setProjectWorkdir = (project: string, workdir: string) =>
   send<{ project: SpaceProject }>('post', '/console/space/projects/workdir', { project, workdir })
+export const setProjectPRDelivery = (project: string, delivery: ProjectPRDelivery | null) =>
+  send<{ project: SpaceProject }>('post', '/console/space/projects/pr-delivery', { project, delivery })
 /** Put a project away into the archive: nothing is removed, and a commission that names it brings it back. */
 export const archiveProject = (project: string) =>
   send<{ project: SpaceProject }>('post', '/console/space/projects/archive', { project })
@@ -1320,6 +1607,6 @@ export const updateCronJob = (jobId: string, payload: CronJobUpdate) =>
 export const deleteCronJob = (jobId: string) =>
   send<{ success: boolean }>('delete', `/console/cron/jobs/${encodeURIComponent(jobId)}`)
 export const runCronJobNow = (jobId: string) =>
-  send<{ success: boolean; status?: 'dispatched' | 'skipped' | (string & {}); commission_id?: string | null; job?: CronJob }>(
+  send<{ success: boolean; status?: 'dispatched' | 'skipped' | 'low_disk' | (string & {}); commission_id?: string | null; job?: CronJob }>(
     'post', `/console/cron/jobs/${encodeURIComponent(jobId)}/run`,
   )

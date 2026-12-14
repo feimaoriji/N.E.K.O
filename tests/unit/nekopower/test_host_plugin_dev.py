@@ -1253,7 +1253,9 @@ async def test_a_check_left_when_its_commission_is_over_is_given_up_and_lets_its
     )
     assert setup.gate._loans
     setup.desk.forget("c9")
-    await asyncio.sleep(0.05)
+    async with asyncio.timeout(2.0):
+        while setup.desk._checks or setup.gate._loans:
+            await asyncio.sleep(0.01)
     assert setup.desk._checks == {} and not setup.gate._loans
 
 
@@ -1305,7 +1307,9 @@ async def test_a_check_still_running_is_kept_while_its_session_only_leaves_the_r
     hold.clear()
     assert "still running" in await setup.desk.carry_out(commission, "plugin_check", args, project="Weather", workdir=str(setup.mine))
     setup.desk.forget_all()
-    await asyncio.sleep(0.05)
+    async with asyncio.timeout(2.0):
+        while setup.desk._checks or setup.gate._loans:
+            await asyncio.sleep(0.01)
     assert setup.desk._checks == {} and not setup.gate._loans
 
 
@@ -1521,21 +1525,63 @@ async def test_packages_declared_after_they_were_agreed_to_are_not_installed_by_
 
 
 @pytest.mark.parametrize(
-    "text",
+    ("text", "refused"),
     [
-        '[project]\ndependencies = ["requests>=2", "N_E.K-O>=1", "httpx[http2] ; python_version>\'3\'", " ", 3, "pkg @ https://x/y.whl", "  zope.interface >=2  ", "typing_extensions", "n_e_k_o"]\n',
-        '[project]\nname = "x"\n',
-        '[project]\ndependencies = "requests"\n',
-        'project = 1\n',
-        '[tool.x]\ndependencies = ["requests"]\n[dependency-groups]\ndev = ["pytest"]\n[project.optional-dependencies]\nx = ["rich"]\n',
+        ('[project]\ndependencies = ["requests>=2", "N_E.K-O>=1", "httpx[http2] ; python_version>\'3\'", "pkg @ https://x/y.whl", "  zope.interface >=2  ", "typing_extensions", "n_e_k_o"]\n', False),
+        ('[project]\nname = "x"\n', False),
+        ('project = 1\n', False),
+        ('[project]\ndependencies = []\ndynamic = ["version"]\n', False),
+        ('[tool.x]\ndependencies = ["requests"]\n[dependency-groups]\ndev = ["pytest"]\n[project.optional-dependencies]\nx = ["rich"]\n', False),
+        # What sync refuses: the check is not run on a list sync would not install.
+        ('[project]\ndependencies = ["requests>=2", " ", 3]\n', True),
+        ('[project]\ndependencies = "requests"\n', True),
+        ('[project]\ndependencies = ["not a ^ requirement"]\n', True),
+        ('[project]\ndynamic = ["dependencies"]\n', True),
+        ('[project]\ndynamic = "dependencies"\n', True),
+        ('[project]\ndynamic = [1]\n', True),
+        ('[project.dependencies]\nrequests = ">=2"\n', True),
     ],
 )
-def test_the_packages_a_check_lists_are_the_ones_sync_installs(tmp_path, text):
-    from nekopower.host.plugin_dev import _declared_packages
-    from plugin.neko_plugin_cli.commands import deps_cmd
+def test_the_packages_a_check_lists_are_the_ones_sync_installs(tmp_path, text, refused):
+    import tomllib
 
-    (tmp_path / "pyproject.toml").write_text(text, encoding="utf-8")
-    assert _declared_packages(tmp_path) == deps_cmd._filter_external(deps_cmd._read_dependencies(tmp_path / "pyproject.toml"))
+    from nekopower.host.plugin_dev import _declared_packages
+    from plugin.neko_plugin_cli.core import vendor_sync
+
+    path = tmp_path / "pyproject.toml"
+    path.write_text(text, encoding="utf-8")
+
+    def installed() -> list[str]:
+        # As sync_vendor reads them.
+        raw = vendor_sync.read_pyproject_bytes(path)
+        return vendor_sync._filter_external(vendor_sync._dependencies_from_project(tomllib.loads(raw.decode("utf-8"))) or [])
+
+    if refused:
+        with pytest.raises(ValueError):
+            installed()
+        with pytest.raises(ValueError):
+            _declared_packages(tmp_path)
+    else:
+        assert _declared_packages(tmp_path) == installed()
+
+
+def test_no_pyproject_lists_no_packages_as_sync_installs_none(tmp_path):
+    from nekopower.host.plugin_dev import _declared_packages
+    from plugin.neko_plugin_cli.core import vendor_sync
+
+    assert vendor_sync.read_pyproject_bytes(tmp_path / "pyproject.toml") is None
+    assert _declared_packages(tmp_path) == []
+
+
+def test_a_pyproject_that_is_not_a_file_is_refused_as_sync_refuses_it(tmp_path):
+    from nekopower.host.plugin_dev import _declared_packages
+    from plugin.neko_plugin_cli.core import vendor_sync
+
+    (tmp_path / "pyproject.toml").mkdir()
+    with pytest.raises(OSError):
+        vendor_sync.read_pyproject_bytes(tmp_path / "pyproject.toml")
+    with pytest.raises(OSError, match="regular file"):
+        _declared_packages(tmp_path)
 
 
 @pytest.mark.parametrize("tool", ["plugin_run", "plugin_check", "plugin_try", "plugin_dev_mode", "plugin_adopt"])
@@ -1560,3 +1606,40 @@ async def test_a_plugin_whose_id_another_installed_plugin_runs_under_is_not_touc
         await _do(setup, tool, plugin_id="weather_now", **extra)
     assert setup.asker.asked == []
     assert [call[0] for call in setup.bench.calls] == ["list"]
+
+
+def test_a_cut_precheck_report_keeps_its_stages_before_long_environment_issues(monkeypatch, tmp_path, capsys):
+    # plugin_check keeps the start of the report; the git hints can be long, the gate results are what matter.
+    from nekopower.host.plugin_dev import _cut
+    from plugin.neko_plugin_cli import cli as neko_plugin_cli
+    from plugin.neko_plugin_cli.commands import precheck_cmd
+
+    plugin_dir = tmp_path / "weather_now"
+    plugin_dir.mkdir()
+    (plugin_dir / "plugin.toml").write_text(
+        '[plugin]\nid = "weather_now"\nname = "Weather"\nversion = "0.0.1"\ntype = "plugin"\n'
+        'entry = "plugin.plugins.weather_now:WeatherPlugin"\n',
+        encoding="utf-8",
+    )
+    hint = "git 工作区有未提交的改动 / uncommitted changes / コミットされていない変更があります。" * 4
+    monkeypatch.setattr(
+        precheck_cmd, "_diagnose_repository", lambda *_a, **_k: [("warning", f"{n}: {hint}") for n in range(60)]
+    )
+    outputs = {"lint": "All checks passed!", "sync": "synced 2 packages", "check": "release check passed: tests 3/3"}
+
+    def fake_run(argv, **kwargs):
+        # Each stage is a ``python -m plugin.neko_plugin_cli.cli <command> ...`` child.
+        command = argv[argv.index("plugin.neko_plugin_cli.cli") + 1]
+        return types.SimpleNamespace(returncode=0, stdout=outputs[command], stderr="")
+
+    monkeypatch.setattr(precheck_cmd.subprocess, "run", fake_run)
+    monkeypatch.delenv("NEKO_PLUGIN_UV", raising=False)
+    assert neko_plugin_cli.main(["precheck", str(plugin_dir), "--json"]) == 0
+    # As the workbench route hands it on: the last stdout line, parsed, and dumped again by plugin_check.
+    report = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    text = json.dumps(report, ensure_ascii=False)
+    cut = _cut(text)
+    assert len(cut) < len(text), "the environment issues should be long enough to be cut"
+    assert '"passed": true' in cut
+    assert json.dumps(report["stages"], ensure_ascii=False) in cut
+    assert [stage["name"] for stage in report["stages"]] == ["lint", "sync", "release-check"]

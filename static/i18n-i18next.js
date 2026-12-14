@@ -29,8 +29,7 @@
     const SUPPORTED_LANGUAGES = ['zh-CN', 'zh-TW', 'en', 'ja', 'ko', 'ru', 'es', 'pt'];
 
     // locale 资源版本（用于 cache-busting，避免客户端长期缓存旧语言包导致新增 key 不生效）
-    // Refresh caches after merging the watch-together shared-experience hint key with the chat preview privacy keys.
-    const LOCALE_VERSION = '2026-12-02-shared-experience-copy-main-merge';
+    const LOCALE_VERSION = '2026-12-14-chat-toolbar-plugins';
     function initDecorativeImageDragGuard() {
         const markImage = (img) => {
             if (!(img instanceof HTMLImageElement)) return;
@@ -983,6 +982,44 @@
         return params;
     }
 
+    let _languageChangeInFlight = false;
+    let _languageChangeTail = Promise.resolve();
+    let _languageChangeRequestSeq = 0;
+    let _latestRequestedLanguage = null;
+
+    function enqueueLanguageChange(lng) {
+        const reqSeq = ++_languageChangeRequestSeq;
+        _latestRequestedLanguage = lng;
+        const runCurrent = () => {
+            if (reqSeq !== _languageChangeRequestSeq) {
+                return Promise.resolve(i18next.t ? i18next.t.bind(i18next) : undefined);
+            }
+            let settleTail;
+            const stepTail = new Promise((resolve) => { settleTail = resolve; });
+            _languageChangeInFlight = true;
+            _languageChangeTail = stepTail;
+            let result;
+            try {
+                result = Promise.resolve(i18next.changeLanguage(lng));
+            } catch (err) {
+                result = Promise.reject(err);
+            }
+            return result.finally(() => {
+                if (reqSeq === _languageChangeRequestSeq) {
+                    _languageChangeInFlight = false;
+                    _latestRequestedLanguage = null;
+                }
+                settleTail();
+            });
+        };
+        if (!_languageChangeInFlight) {
+            return runCurrent();
+        }
+        const next = _languageChangeTail.then(runCurrent, runCurrent);
+        _languageChangeTail = next.catch(() => { });
+        return next;
+    }
+
     /**
      * 同源独立窗口（自定义道具编辑器）收不到主窗口派发的 localechange，只能靠
      * i18nextLng 的 storage 事件跟随主窗口语言。这是编辑器页面的显式选择：其他
@@ -994,8 +1031,14 @@
         if (serverUiLanguageOverride) return;
         if (!document.body || !document.body.classList.contains('avatar-tool-editor-page')) return;
         const language = normalizeSupportedLanguageCode(event.newValue);
-        if (!language || language === i18next.language) return;
-        void i18next.changeLanguage(language);
+        if (!language) return;
+        if (language === i18next.language
+            && (_latestRequestedLanguage === null || _latestRequestedLanguage === language)) {
+            return;
+        }
+        enqueueLanguageChange(language).catch((err) => {
+            console.warn('[i18n] Failed to follow cross-window language:', err);
+        });
     }
 
     /**
@@ -1040,7 +1083,7 @@
                 console.warn(`[i18n] 不支持的语言: ${lng}，支持的语言: ${SUPPORTED_LANGUAGES.join(', ')}`);
                 return Promise.reject(new Error(`不支持的语言: ${lng}`));
             }
-            return i18next.changeLanguage(lng);
+            return enqueueLanguageChange(lng);
         };
 
         // 确保在 DOM 加载完成后更新文本
@@ -1073,6 +1116,13 @@
      */
     function setI18nPlainText(element, text) {
         if (element.children && element.children.length > 0) {
+            const hasNonActionRefChild = Array.from(element.children).some(
+                child => !(child.classList && child.classList.contains('nk-action-ref'))
+            );
+            if (!hasNonActionRefChild) {
+                element.textContent = text;
+                return;
+            }
             const ownTextNode = Array.from(element.childNodes).find(node => (
                 node.nodeType === 3 && node.nodeValue.trim() !== ''
             ));
@@ -1231,6 +1281,11 @@
                 element.setAttribute('aria-label', text);
             }
         });
+
+        // 译文替换会通过 textContent 清除既有 .nk-action-ref 子节点，更新完立即补回操作名高亮
+        if (typeof window !== 'undefined' && window.NekoUI && typeof window.NekoUI.highlightActionRefs === 'function') {
+            window.NekoUI.highlightActionRefs(document);
+        }
     }
 
     /**
@@ -1341,7 +1396,40 @@
         // Support structured error objects: {"code": "XXX", "details": {...}}
         if (message && typeof message === 'object') {
             if (message.code && typeof message.code === 'string') {
-                return i18next.t(`errors.${message.code}`, message.details || {});
+                const details = (message.details && typeof message.details === 'object')
+                    ? message.details
+                    : {};
+                let translated = i18next.t(`errors.${message.code}`, details);
+                if (
+                    message.code === 'API_POLICY_VIOLATION' ||
+                    message.code === 'API_POLICY_VIOLATION_PARTIAL'
+                ) {
+                    const reasonTokens = [];
+                    const ignoredReasons = {
+                        STOP: true,
+                        NONE: true,
+                        NULL: true,
+                        FINISH_REASON_UNSPECIFIED: true,
+                        BLOCK_REASON_UNSPECIFIED: true,
+                        BLOCKED_REASON_UNSPECIFIED: true,
+                        TURN_COMPLETE_REASON_UNSPECIFIED: true
+                    };
+                    [details.block_reason, details.finish_reason].forEach(function (raw) {
+                        if (raw == null) return;
+                        const cleaned = String(raw)
+                            .replace(/^(?:FinishReason|BlockedReason|TurnCompleteReason)\./, '')
+                            .trim();
+                        if (!cleaned || ignoredReasons[cleaned.toUpperCase()]) return;
+                        const duplicate = reasonTokens.some(function (existing) {
+                            return existing.toLowerCase() === cleaned.toLowerCase();
+                        });
+                        if (!duplicate) reasonTokens.push(cleaned);
+                    });
+                    if (reasonTokens.length > 0) {
+                        translated += ' [' + reasonTokens.join(' / ') + ']';
+                    }
+                }
+                return translated;
             }
             if (message.message) {
                 message = message.message;

@@ -154,12 +154,51 @@ class OpeningMixin:
         if tracked is not None:
             tracked.add(commission_id)
 
+    def note_also_new_context(self, commission_id: str, context: Any) -> None:
+        """Store small-model split verdict and verbatim turn reference for an ``also_new`` commission."""
+        tracked = getattr(self, "_also_new_context", None)
+        if tracked is not None:
+            tracked[commission_id] = context
+
+    async def _load_also_new_context(self, commission_id: str) -> Any:
+        """Return ``SplitTaskContext`` from memory, falling back to the ledger event after a restart."""
+        tracked = getattr(self, "_also_new_context", None)
+        if tracked is not None and commission_id in tracked:
+            return tracked[commission_id]
+        events_fn = getattr(getattr(self, "_ledger", None), "events", None)
+        if not callable(events_fn):
+            return None
+        try:
+            events = await events_fn(commission_id, limit=10)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - best-effort recovery
+            logger.warning("reading split_context event for commission %s failed", commission_id, exc_info=True)
+            return None
+        for event in events:
+            if getattr(event, "type", None) == "also_new_split" and isinstance(getattr(event, "payload", None), dict):
+                from nekopower.host.decision import SplitTaskContext
+
+                payload = event.payload
+                restored = SplitTaskContext(
+                    split_reason=str(payload.get("split_reason") or ""),
+                    original_user_text=str(payload.get("original_user_text") or ""),
+                    permission_choice=str(payload.get("permission_choice") or ""),
+                )
+                if tracked is not None:
+                    tracked[commission_id] = restored
+                return restored
+        return None
+
     def drop_excerpt(self, commission_id: str) -> None:
         """Drop what ``note_filed`` kept for a commission that no task agent takes."""
         self._excerpts.pop(commission_id, None)
         tracked = getattr(self, "_voice_dispatched", None)
         if tracked is not None:
             tracked.discard(commission_id)
+        split_ctx = getattr(self, "_also_new_context", None)
+        if split_ctx is not None:
+            split_ctx.pop(commission_id, None)
 
     def _keep_excerpt(self, commission: Commission, *, upto: float | None = None) -> None:
         """Keep what she and the user said just before a commission, until its session is opened.
@@ -469,12 +508,20 @@ class OpeningMixin:
                     continue
                 seen.add(found.id)
                 last = await self._ledger.past_of(found.id, limit=1, skip=commission.id)
+                raw_wd = str(found.workdir or "")
+                wd_clean = (
+                    raw_wd.replace("\r", "\\r").replace("\n", "\\n")
+                    if raw_wd.strip()
+                    else ""
+                )
+                wd_suffix = f", workdir: {wd_clean}" if wd_clean else ""
                 if last:
                     lines.append(
                         words.RELATED_SESSION_LINE.format(name=one_line(found.name), id=found.id, title=one_line(last[0].title))
+                        + wd_suffix
                     )
                 else:
-                    lines.append(words.RELATED_SESSION_LINE_BARE.format(name=one_line(found.name), id=found.id))
+                    lines.append(words.RELATED_SESSION_LINE_BARE.format(name=one_line(found.name), id=found.id) + wd_suffix)
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 - it starts without it
@@ -528,6 +575,7 @@ class OpeningMixin:
         space_prefetch: str = "",
         related: str = "",
         role_note: str = "",
+        pr_available: bool = False,
     ) -> str:
         """Return the message that opens a commission in its session.
 
@@ -594,25 +642,24 @@ class OpeningMixin:
         if back:
             parts.append(texts.TASK_AGENT_COMMISSION_BACK)
         earlier = await self._ledger.get(commission.continues) if commission.continues else None
-        in_copy = ""
+        prior_context = ""
         if earlier is not None:
-            if cleared:
-                result = truncate_to_tokens(
-                    earlier.result_summary or earlier.status_reason or earlier.status,
-                    TASK_AGENT_CONTINUED_RESULT_MAX_TOKENS,
+            result = truncate_to_tokens(
+                earlier.result_summary or earlier.status_reason or earlier.status,
+                TASK_AGENT_CONTINUED_RESULT_MAX_TOKENS,
+            )
+            if (
+                (commission.pr_delivery_requested or commission.pr_auto_allowed)
+                and earlier.session_id and earlier.session_id != commission.session_id
+            ):
+                prior_context = texts.TASK_AGENT_COMMISSION_CONTINUES_IN_OTHER_SESSION.format(
+                    title=earlier.title, session_id=earlier.session_id, result=result,
                 )
+            elif cleared:
                 parts.append(texts.TASK_AGENT_COMMISSION_CONTINUES_CLEARED.format(title=earlier.title, result=result))
             elif commission.session_id and earlier.session_id and await self._not_above(earlier, commission.session_id):
-                # Worked on in a copy of this session, or of the session this
-                # is a copy of (it was followed up there, and this went to
-                # the session itself): nothing of it is above. Said past the
-                # cap below, whole: it is put on record as told
-                # (``_copies_said``), and is within a cap of its own.
-                result = truncate_to_tokens(
-                    earlier.result_summary or earlier.status_reason or earlier.status,
-                    TASK_AGENT_CONTINUED_RESULT_MAX_TOKENS,
-                )
-                in_copy = texts.TASK_AGENT_COMMISSION_CONTINUES_IN_COPY.format(title=earlier.title, result=result)
+                # The result from a copy is told whole, beyond the overall cap.
+                prior_context = texts.TASK_AGENT_COMMISSION_CONTINUES_IN_COPY.format(title=earlier.title, result=result)
             else:
                 parts.append(texts.TASK_AGENT_COMMISSION_CONTINUES.format(title=earlier.title))
         preferences = await self._preferences.render(f"{commission.dispatch_text}\n{commission.user_text}")
@@ -620,9 +667,43 @@ class OpeningMixin:
             parts.append(f"{texts.TASK_AGENT_BRIEF_PREFERENCES_HEADER}\n{preferences}")
         capped = truncate_to_tokens("\n\n".join(parts), TASK_AGENT_BRIEF_MAX_TOKENS) if parts else ""
         opening = "\n\n".join(part for part in (whole, capped) if part)
+        split_ctx = (
+            await self._load_also_new_context(commission.id)
+            if commission.parent_id is None and commission.source not in ("ask", "session")
+            else None
+        )
+        if split_ctx is not None:
+            from config.nekopower_settings import (
+                ANSWER_SPLIT_REASON_MAX_TOKENS,
+                DISPATCH_USER_TEXT_MAX_TOKENS,
+            )
+
+            also_note = texts.TASK_AGENT_ALSO_NEW_CONTEXT_TEMPLATE.format(
+                permission_choice=str(getattr(split_ctx, "permission_choice", "") or "once"),
+                split_reason=truncate_to_tokens(
+                    str(getattr(split_ctx, "split_reason", "") or "separated from a permission reply"),
+                    ANSWER_SPLIT_REASON_MAX_TOKENS,
+                ),
+                original_user_text=truncate_to_tokens(
+                    str(getattr(split_ctx, "original_user_text", "") or ""),
+                    DISPATCH_USER_TEXT_MAX_TOKENS,
+                ),
+            )
+            opening = f"{opening}\n\n{also_note}" if opening else also_note
+        if commission.pr_delivery_requested:
+            opening = f"{texts.TASK_AGENT_COMMISSION_PR_DELIVERY}\n\n{opening}"
+        if pr_available:
+            opening = (
+                "Draft PR delivery is available for this task. Decide from the user's request whether they want "
+                "a new PR for this work. If they do, finish and test your changes, then call report with "
+                "status ready and create_pr true to publish this worktree's changes to its configured GitHub "
+                "repository. Otherwise complete the task normally. If you do more work after a ready report, "
+                "make your choice again in a new ready report.\n\n"
+                + opening
+            )
         # After the cap above, each within a cap of its own.
-        if in_copy:
-            opening += "\n\n" + in_copy
+        if prior_context:
+            opening += "\n\n" + prior_context
         if copies:
             opening += "\n\n" + copies
         if excerpt:
@@ -686,12 +767,24 @@ class OpeningMixin:
         """
         import secrets
 
-        from config.nekopower_settings import SESSION_ASK_MAX_REQUESTS
+        from config.nekopower_settings import (
+            MESSENGER_ASK_SESSION_DIALOGUE_MAX_REQUESTS,
+            SESSION_ASK_MAX_REQUESTS,
+        )
         from config.prompts import prompts_nekopower_sessions as words
 
         asker = await self._ledger.get(commission.parent_id) if commission.parent_id else None
         place = await self._ledger.get_session(asker.session_id) if asker is not None and asker.session_id else None
         copy = await self._ledger.get_session(commission.session_id) if commission.session_id else None
+        ask_requests = self._ask_dialogue_fork_max_requests.get(commission.id)
+        if ask_requests is None and commission.ask_max_requests is not None:
+            ask_requests = max(1, int(commission.ask_max_requests))
+        if ask_requests is None and copy is not None and copy.forked_from:
+            fork_src = await self._ledger.get_session(copy.forked_from)
+            if fork_src is not None and fork_src.kind == "dialogue":
+                ask_requests = int(MESSENGER_ASK_SESSION_DIALOGUE_MAX_REQUESTS)
+        if ask_requests is None:
+            ask_requests = SESSION_ASK_MAX_REQUESTS
         lanlan = place.lanlan_name if place is not None else commission.lanlan_name
         whose = (
             words.SESSION_WHOSE if copy is None or copy.lanlan_name == lanlan else words.SESSION_WHOSE_OTHER
@@ -700,7 +793,7 @@ class OpeningMixin:
         intro = words.ASK_OPENING_FRAME.format(
             asker=place.name if place is not None else commission.parent_id,
             whose=whose,
-            requests=SESSION_ASK_MAX_REQUESTS,
+            requests=ask_requests,
             nonce=nonce,
         )
         return words.frame(intro, commission.dispatch_text, nonce)
@@ -746,6 +839,66 @@ class OpeningMixin:
         lines = [json.dumps(definition, ensure_ascii=False) for definition in definitions]
         return "\n".join([texts.TASK_AGENT_COMMISSION_CANDIDATES_HEADER, *lines])
 
+    def _remember_session_topic(self, session_id: str | None, topic: str | None) -> None:
+        """Record a session's stray topic slug in a bounded LRU map."""
+        if not session_id or not topic:
+            return
+        from .types import _LAST_REQUESTS_KEPT
+
+        self._session_topics.pop(session_id, None)
+        self._session_topics[session_id] = topic
+        while len(self._session_topics) > _LAST_REQUESTS_KEPT:
+            oldest_sid = next(iter(self._session_topics))
+            if oldest_sid == session_id:
+                break
+            self._session_topics.pop(oldest_sid, None)
+
+    def _get_session_topic(self, session_id: str | None) -> str | None:
+        """Return a session's remembered stray topic slug and refresh its LRU position."""
+        if not session_id:
+            return None
+        topic = self._session_topics.get(session_id)
+        if topic is not None:
+            self._remember_session_topic(session_id, topic)
+        return topic
+
+    async def _resolve_stray_topic_for_commission(self, commission: Commission) -> str | None:
+        """Return the stray topic slug for an unprojected commission via session carry-over or literal match (0 LLM)."""
+        from nekopower.host.paths import is_stray_scope
+
+        if commission.project and not is_stray_scope(commission.project):
+            if commission.session_id:
+                self._session_topics.pop(commission.session_id, None)
+            return None
+        sid = commission.session_id
+        remembered = self._get_session_topic(sid)
+        if remembered is not None:
+            return remembered
+        if commission.continues:
+            try:
+                earlier = await self._ledger.get(commission.continues)
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 - best-effort carry-over; fall through to the matcher
+                logger.warning("reading the continued commission's ledger record failed", exc_info=True)
+                earlier = None
+            carried = self._get_session_topic(earlier.session_id) if earlier is not None else None
+            if carried is not None:
+                self._remember_session_topic(sid, carried)
+                return carried
+        matcher = getattr(self._space, "match_stray_topic", None)
+        if callable(matcher):
+            try:
+                matched = await matcher((commission.dispatch_text, commission.user_text))
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 - best-effort topic match
+                matched = None
+            if matched and sid:
+                self._remember_session_topic(sid, matched)
+            return matched
+        return None
+
     async def _space_brief_with_fingerprint(
         self, commission: Commission, receiving: Callable[[], bool] = lambda: True, *, rules_only: bool = False
     ) -> tuple[str | None, dict[str, Any] | None]:
@@ -753,11 +906,22 @@ class OpeningMixin:
         if self._space is None:
             return "", None
         brief_with_fp = getattr(self._space, "brief_with_fingerprint", None)
+        matched_topic = await self._resolve_stray_topic_for_commission(commission)
 
         async def read(action: _SessionAction) -> tuple[str, dict[str, Any] | None]:
             action.record.scope_ref = commission.session_id
             if brief_with_fp is not None:
+                if matched_topic is not None:
+                    try:
+                        return await brief_with_fp(commission.project, topic=matched_topic, rules_only=rules_only)
+                    except TypeError:
+                        pass
                 return await brief_with_fp(commission.project, rules_only=rules_only)
+            if matched_topic is not None:
+                try:
+                    return await self._space.brief(commission.project, topic=matched_topic, rules_only=rules_only), None
+                except TypeError:
+                    pass
             return await self._space.brief(commission.project, rules_only=rules_only), None
 
         for attempt in range(2):
@@ -818,8 +982,24 @@ class OpeningMixin:
         """
         if self._space is None:
             return "", None
+        from nekopower.host.paths import is_stray_scope, stray_scope
+
+        is_stray = commission.project is None or is_stray_scope(commission.project)
+        matched_topic = (
+            (self._get_session_topic(kept.id) or await self._resolve_stray_topic_for_commission(commission))
+            if is_stray
+            else None
+        )
         try:
-            curr = await self._space.brief_fingerprint(commission.project, rules_only=rules_only)
+            if matched_topic is not None:
+                try:
+                    curr = await self._space.brief_fingerprint(
+                        commission.project, topic=matched_topic, rules_only=rules_only
+                    )
+                except TypeError:
+                    curr = await self._space.brief_fingerprint(commission.project, rules_only=rules_only)
+            else:
+                curr = await self._space.brief_fingerprint(commission.project, rules_only=rules_only)
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 - start without update notice on read failure
@@ -835,7 +1015,9 @@ class OpeningMixin:
         raw_index_mark = curr.get("index_mark")
         index_mark = str(raw_index_mark) if raw_index_mark is not None else None
         space_paths = self._paths.space()
-        project_scope = commission.project or DEFAULT_PROJECT
+        project_scope = (
+            stray_scope(matched_topic) if (is_stray and matched_topic) else (commission.project or DEFAULT_PROJECT)
+        )
 
         def changed_paths(old_mark: str, new_mark: str, global_path: Path, project_path: Path) -> str:
             def split_scopes(mark: str) -> tuple[str, str] | None:
@@ -923,7 +1105,25 @@ class OpeningMixin:
         if not query:
             return "", []
         exclude = self._prefetched_by_session.get(session_id, set())
+        from nekopower.host.paths import is_stray_scope
+
+        matched_topic = (
+            (self._get_session_topic(session_id) or await self._resolve_stray_topic_for_commission(commission))
+            if (commission.project is None or is_stray_scope(commission.project))
+            else None
+        )
         try:
+            if matched_topic is not None:
+                try:
+                    return await self._space.prefetch_overflow(
+                        commission.project,
+                        query,
+                        topic=matched_topic,
+                        exclude_ids=exclude,
+                        overflowed_by_scope=overflowed_by_scope,
+                    )
+                except TypeError:
+                    pass
             return await self._space.prefetch_overflow(
                 commission.project,
                 query,

@@ -28,18 +28,23 @@ See ``main_routers/characters_router.py`` docstring or
 enforced by ``scripts/check_api_trailing_slash.py``.
 """
 
+import asyncio
 import json
 import os
+import re
 import time
 import uuid
+from collections.abc import Mapping
 from pathlib import Path
-from urllib.parse import urlencode, urlparse
+from typing import Any
+from urllib.parse import quote, urlencode, urlparse
 
 from utils.logger_config import get_module_logger
 from fastapi import APIRouter, Body, Request
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.routing import APIRoute
 import httpx
+from . import familiar_counts, toolbar_plugins
 from .shared_state import get_session_manager, get_config_manager
 from .system_router._shared import _validate_local_mutation_request
 from config import TOOL_SERVER_PORT, USER_PLUGIN_BASE
@@ -56,18 +61,26 @@ class _AgentMutationRoute(APIRoute):
 
         async def guarded(request: Request):
             if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
-                blocked = _remote_backend_block()
-                if blocked is not None:
-                    return blocked
+                commission_id = request.path_params.get("commission_id")
+                is_self_settings_answer = (
+                    self.path.endswith("/commissions/{commission_id}/answer")
+                    and isinstance(commission_id, str)
+                    and _is_self_settings_task_id(commission_id)
+                )
+                if not is_self_settings_answer:
+                    blocked = _remote_backend_block()
+                    if blocked is not None:
+                        return blocked
 
                 path = request.url.path
-                requires_json = any(
+                requires_json = is_self_settings_answer or any(
                     path.endswith(suffix)
                     for suffix in (
                         "/flags",
                         "/command",
                         "/builtin/browser/settings",
                         "/admin/control",
+                        "/toggle",
                     )
                 )
                 media_type = (
@@ -134,6 +147,7 @@ class _AgentMutationRoute(APIRoute):
 
 
 router = APIRouter(prefix="/api/agent", tags=["agent"], route_class=_AgentMutationRoute)
+internal_router = APIRouter(tags=["agent-internal"])
 logger = get_module_logger(__name__, "Main")
 TOOL_SERVER_BASE = f"http://127.0.0.1:{TOOL_SERVER_PORT}"
 _HTTP_CLIENT: httpx.AsyncClient | None = None
@@ -585,6 +599,23 @@ async def proxy_cu_availability():
 
 
 
+_DASHBOARD_ID_RE = re.compile(r"^(?!\.+$)[A-Za-z0-9._-]{1,128}$")
+_DASHBOARD_COMMISSION_TABS = frozenset({"overview", "trace", "diff", "plan", "artifacts"})
+_DASHBOARD_FAMILIAR_TABS = frozenset({"familiars", "activity", "rules", "notes", "reviews", "preferences"})
+
+
+def _valid_dashboard_project(raw: str) -> str:
+    """Validate optional dashboard ``project`` query value (<=128 chars, no traversal or control chars)."""
+    value = raw.strip()
+    if not value or len(value) > 128:
+        return ""
+    if ".." in value or "/" in value or "\\" in value:
+        return ""
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        return ""
+    return value
+
+
 @router.get('/user_plugin/dashboard')
 async def redirect_plugin_dashboard(request: Request):
     # Docker deployment behind an Nginx reverse proxy: use relative path /ui,
@@ -595,12 +626,35 @@ async def redirect_plugin_dashboard(request: Request):
     else:
         user_plugin_base = await _resolve_user_plugin_base()
         target_url = f"{user_plugin_base}/ui"
-    # Only named built-in manager pages may influence this redirect. Reuse the
-    # same runtime endpoint for desktop knowledge entry without a fixed port.
-    page = {"model-api": "/model-api", "knowledge": "/knowledge"}.get(request.query_params.get("page"))
-    if page:
-        target_url += page
     query_params: dict[str, str] = {}
+    # Only named built-in manager pages may influence this redirect. Reuse the
+    # same runtime endpoint for desktop knowledge and commission/familiar deep links
+    # without a fixed port.
+    raw_page = (request.query_params.get("page") or "").strip()
+    if raw_page in ("model-api", "knowledge"):
+        target_url += f"/{raw_page}"
+    elif raw_page == "commission":
+        commission_id = (request.query_params.get("commission") or "").strip()
+        if _DASHBOARD_ID_RE.match(commission_id):
+            target_url += f"/familiars/commissions/{quote(commission_id, safe='')}"
+            raw_tab = (request.query_params.get("tab") or "").strip()
+            query_params["tab"] = raw_tab if raw_tab in _DASHBOARD_COMMISSION_TABS else "overview"
+    elif raw_page == "familiar":
+        target_url += "/familiars/space"
+        project = _valid_dashboard_project(request.query_params.get("project") or "")
+        if project:
+            query_params["project"] = project
+        familiar = (request.query_params.get("familiar") or "").strip()
+        if _DASHBOARD_ID_RE.match(familiar):
+            query_params["familiar"] = familiar
+        raw_tab = (request.query_params.get("tab") or "").strip()
+        query_params["tab"] = raw_tab if raw_tab in _DASHBOARD_FAMILIAR_TABS else "familiars"
+    elif raw_page == "plugin":
+        plugin_id = (request.query_params.get("plugin") or "").strip()
+        if _DASHBOARD_ID_RE.match(plugin_id) and not plugin_id.startswith("_"):
+            target_url += f"/plugins/{quote(plugin_id, safe='')}"
+        else:
+            target_url += "/plugins"
     if "v" in request.query_params:
         v = request.query_params["v"].strip()
         if v:
@@ -626,6 +680,490 @@ async def proxy_up_availability():
             return JSONResponse({"ready": False, "reasons": [f"user_plugin server responded {r.status_code}"]}, status_code=502)
     except Exception as e:
         return JSONResponse({"ready": False, "reasons": [f"proxy error: {e}"]}, status_code=502)
+
+
+_TOOLBAR_RUN_POLL_INTERVAL_S = toolbar_plugins.TOOLBAR_RUN_POLL_INTERVAL_S
+_TOOLBAR_RUN_POLL_TIMEOUT_S = toolbar_plugins.TOOLBAR_RUN_POLL_TIMEOUT_S
+
+
+def _manager_has_nekopower_enabled(mgr: object) -> bool:
+    flags = getattr(mgr, "agent_flags", None)
+    if isinstance(flags, Mapping) and "agent_enabled" in flags:
+        return bool(flags.get("agent_enabled"))
+    checker = getattr(mgr, "_is_agent_enabled", None)
+    if callable(checker):
+        try:
+            return bool(checker())
+        except Exception:
+            return False
+    return False
+
+
+async def _is_nekopower_enabled_for_toolbar(lanlan_name: str | None = None) -> bool:
+    """Return whether NekoPower master switch is enabled for the active/target character.
+
+    Unlike ``_is_any_agent_enabled`` (which fails open for ``/questions``), toolbar
+    execution and plugin start/stop fail closed (False) when session state is off or absent.
+    """
+    try:
+        sm = get_session_manager()
+    except Exception:
+        return False
+    if not isinstance(sm, Mapping) or not sm:
+        return False
+
+    target_name = str(lanlan_name or "").strip()
+    if target_name:
+        mgr = sm.get(target_name)
+        return _manager_has_nekopower_enabled(mgr) if mgr is not None else False
+
+    try:
+        cfg = get_config_manager()
+        if not hasattr(cfg, "aget_character_data"):
+            return False
+        _, her_name_current, _, _, _, _, _, _, _ = await cfg.aget_character_data()
+    except Exception:
+        return False
+
+    current_name = str(her_name_current or "").strip()
+    if not current_name:
+        return False
+    mgr = sm.get(current_name)
+    return _manager_has_nekopower_enabled(mgr) if mgr is not None else False
+
+
+@router.get('/user_plugin/toolbar_plugins')
+async def get_toolbar_plugins(
+    locale: str | None = None,
+    lanlan_name: str | None = None,
+):
+    """Return normalized plugin summaries for the compact chat toolbar without importing plugin code."""
+    nekopower_enabled = await _is_nekopower_enabled_for_toolbar(lanlan_name)
+    try:
+        client = _get_http_client()
+        user_plugin_base = await _resolve_user_plugin_base()
+        params: dict[str, str] = {"summary": "true"}
+        if isinstance(locale, str) and locale.strip():
+            params["locale"] = locale.strip()
+        r = await client.get(
+            f"{user_plugin_base}/plugins",
+            params=params,
+            timeout=httpx.Timeout(3.5, connect=1.0),
+        )
+        if not r.is_success:
+            return JSONResponse(
+                {
+                    "success": False,
+                    "code": "plugin_server_unavailable",
+                    "nekopower_enabled": nekopower_enabled,
+                    "plugins": [],
+                    "error": f"user_plugin server responded {r.status_code}",
+                },
+                status_code=502,
+            )
+        payload = r.json()
+        raw_plugins = payload.get("plugins") if isinstance(payload, Mapping) else None
+        if not isinstance(raw_plugins, list):
+            return JSONResponse(
+                {
+                    "success": False,
+                    "code": "plugin_server_unavailable",
+                    "nekopower_enabled": nekopower_enabled,
+                    "plugins": [],
+                    "error": "user_plugin server returned unexpected payload",
+                },
+                status_code=502,
+            )
+        projected = [
+            item
+            for raw_plugin in raw_plugins
+            if isinstance(raw_plugin, Mapping)
+            and (item := toolbar_plugins.project_toolbar_plugin(raw_plugin)) is not None
+        ]
+        return {
+            "success": True,
+            "nekopower_enabled": nekopower_enabled,
+            "plugins": projected,
+        }
+    except Exception as e:
+        return JSONResponse(
+            {
+                "success": False,
+                "code": "plugin_server_unavailable",
+                "nekopower_enabled": nekopower_enabled,
+                "plugins": [],
+                "error": f"proxy error: {e}",
+            },
+            status_code=502,
+        )
+
+
+@router.post('/user_plugin/plugins/{plugin_id}/run/{entry_id}')
+async def run_toolbar_plugin_entry(
+    plugin_id: str,
+    entry_id: str,
+    request: Request,
+):
+    """Execute one zero-required-param toolbar quick action via the plugin server Run Protocol."""
+    blocked = _remote_backend_block()
+    if blocked is not None:
+        return blocked
+    if not toolbar_plugins.valid_toolbar_plugin_id(plugin_id) or not toolbar_plugins.valid_toolbar_entry_id(entry_id):
+        return JSONResponse(
+            {"success": False, "code": "invalid_identifier", "error": "Invalid plugin_id or entry_id"},
+            status_code=400,
+        )
+
+    lanlan_name = (request.query_params.get("lanlan_name") or "").strip() or None
+    raw_body = await request.body()
+    if raw_body:
+        try:
+            decoded = json.loads(raw_body.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            decoded = None
+        if isinstance(decoded, Mapping):
+            raw_lanlan = decoded.get("lanlan_name")
+            if isinstance(raw_lanlan, str) and raw_lanlan.strip():
+                lanlan_name = raw_lanlan.strip()
+
+    if not await _is_nekopower_enabled_for_toolbar(lanlan_name):
+        return JSONResponse(
+            {"success": False, "code": "nekopower_disabled", "error": "NekoPower is currently disabled"},
+            status_code=409,
+        )
+
+    from config import AUTOSTART_CSRF_TOKEN
+
+    run_id: str | None = None
+    run_status = "queued"
+    try:
+        client = _get_http_client()
+        user_plugin_base = await _resolve_user_plugin_base()
+        summary_resp = await client.get(
+            f"{user_plugin_base}/plugins",
+            params={"summary": "true"},
+            timeout=httpx.Timeout(3.5, connect=1.0),
+        )
+        if not summary_resp.is_success:
+            return JSONResponse(
+                {
+                    "success": False,
+                    "code": "plugin_server_unavailable",
+                    "error": f"user_plugin server responded {summary_resp.status_code}",
+                },
+                status_code=502,
+            )
+        summary_payload = summary_resp.json()
+        raw_plugins = summary_payload.get("plugins") if isinstance(summary_payload, Mapping) else None
+        if not isinstance(raw_plugins, list):
+            return JSONResponse(
+                {
+                    "success": False,
+                    "code": "plugin_server_unavailable",
+                    "error": "user_plugin server returned unexpected payload",
+                },
+                status_code=502,
+            )
+
+        plugin_row = next(
+            (
+                row for row in raw_plugins
+                if isinstance(row, Mapping) and str(row.get("id") or "").strip() == plugin_id
+            ),
+            None,
+        )
+        if plugin_row is None:
+            return JSONResponse(
+                {"success": False, "code": "plugin_not_found", "error": f"Plugin '{plugin_id}' was not found"},
+                status_code=404,
+            )
+
+        plugin_status = str(plugin_row.get("status") or "stopped")
+        if plugin_status in toolbar_plugins.TOOLBAR_ATTENTION_STATUSES:
+            return JSONResponse(
+                {
+                    "success": False,
+                    "code": "plugin_needs_attention",
+                    "status": plugin_status,
+                    "error": f"Plugin '{plugin_id}' requires attention ({plugin_status})",
+                },
+                status_code=409,
+            )
+        if plugin_status not in toolbar_plugins.TOOLBAR_RUNNABLE_STATUSES:
+            return JSONResponse(
+                {
+                    "success": False,
+                    "code": "plugin_not_running",
+                    "status": plugin_status,
+                    "error": f"Plugin '{plugin_id}' is not running ({plugin_status})",
+                },
+                status_code=409,
+            )
+
+        toolbar = toolbar_plugins.normalize_toolbar_config(plugin_row.get("toolbar"))
+        toolbar_entry_id = toolbar.get("entry_id") if toolbar else None
+        raw_entries = plugin_row.get("entries")
+        entry_row = (
+            next(
+                (
+                    item for item in raw_entries
+                    if isinstance(item, Mapping) and str(item.get("id") or "").strip() == entry_id
+                ),
+                None,
+            )
+            if isinstance(raw_entries, list)
+            else None
+        )
+        if entry_row is None or not toolbar_plugins.is_toolbar_entry_eligible(
+            entry_row, toolbar_entry_id=toolbar_entry_id
+        ):
+            return JSONResponse(
+                {
+                    "success": False,
+                    "code": "entry_not_toolbar_eligible",
+                    "error": f"Entry '{entry_id}' is not eligible for one-click toolbar execution",
+                },
+                status_code=403,
+            )
+
+        create_resp = await client.post(
+            f"{user_plugin_base}/runs",
+            json={"plugin_id": plugin_id, "entry_id": entry_id, "args": {}},
+            headers={"X-CSRF-Token": AUTOSTART_CSRF_TOKEN},
+            timeout=httpx.Timeout(8.0, connect=1.0),
+        )
+        if not create_resp.is_success:
+            err_code, err_msg = toolbar_plugins.extract_upstream_error(
+                create_resp, default_code="run_create_failed"
+            )
+            out_status = create_resp.status_code if 400 <= create_resp.status_code < 500 else 502
+            headers = {"X-Error-Code": err_code} if err_code else None
+            return JSONResponse(
+                {"success": False, "code": err_code, "error": err_msg},
+                status_code=out_status,
+                headers=headers,
+            )
+
+        create_payload = create_resp.json()
+        run_id = str(create_payload.get("run_id") or "").strip() if isinstance(create_payload, Mapping) else ""
+        if not run_id:
+            return JSONResponse(
+                {
+                    "success": False,
+                    "code": "run_create_failed",
+                    "error": "user_plugin server did not return a run_id",
+                },
+                status_code=502,
+            )
+        run_status = str(create_payload.get("status") or "queued")
+        run_record: Mapping[str, Any] | None = None
+        quoted_run_id = quote(run_id, safe="")
+
+        deadline = time.monotonic() + _TOOLBAR_RUN_POLL_TIMEOUT_S
+        while run_status not in toolbar_plugins.TOOLBAR_RUN_TERMINAL_STATUSES:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            await asyncio.sleep(min(_TOOLBAR_RUN_POLL_INTERVAL_S, remaining))
+            poll_remaining = deadline - time.monotonic()
+            if poll_remaining <= 0:
+                break
+            try:
+                poll_resp = await client.get(
+                    f"{user_plugin_base}/runs/{quoted_run_id}",
+                    timeout=httpx.Timeout(min(3.0, max(0.5, poll_remaining)), connect=1.0),
+                )
+            except httpx.TimeoutException:
+                continue
+            if poll_resp.is_success:
+                poll_payload = poll_resp.json()
+                if isinstance(poll_payload, Mapping):
+                    run_record = poll_payload
+                    run_status = str(poll_payload.get("status") or run_status)
+            elif poll_resp.status_code == 404:
+                return JSONResponse(
+                    {
+                        "success": False,
+                        "run_id": run_id,
+                        "code": "run_not_found",
+                        "error": "Plugin run could not be found while polling",
+                    },
+                    status_code=502,
+                )
+
+        if run_status == "succeeded":
+            export_payload: object = None
+            try:
+                export_resp = await client.get(
+                    f"{user_plugin_base}/runs/{quoted_run_id}/export",
+                    params={"limit": "20"},
+                    timeout=httpx.Timeout(2.0, connect=1.0),
+                )
+                if export_resp.is_success:
+                    export_payload = export_resp.json()
+            except Exception:
+                export_payload = None
+            fallback_msg = run_record.get("message") if isinstance(run_record, Mapping) else None
+            summary = toolbar_plugins.extract_run_export_summary(
+                export_payload, fallback_message=fallback_msg
+            )
+            return JSONResponse(
+                {"success": True, "run_id": run_id, "status": "succeeded", "summary": summary},
+                status_code=200,
+            )
+
+        if run_status in toolbar_plugins.TOOLBAR_RUN_TERMINAL_STATUSES:
+            if run_record is None:
+                try:
+                    detail_resp = await client.get(
+                        f"{user_plugin_base}/runs/{quoted_run_id}",
+                        timeout=httpx.Timeout(2.0, connect=1.0),
+                    )
+                    if detail_resp.is_success:
+                        detail_payload = detail_resp.json()
+                        if isinstance(detail_payload, Mapping):
+                            run_record = detail_payload
+                except Exception as detail_exc:
+                    # Best-effort detail lookup for an already-terminal run; fall back to
+                    # the generic run_<status> error payload below.
+                    logger.debug(
+                        "toolbar run terminal detail lookup failed: run_id=%s err=%s",
+                        run_id,
+                        detail_exc,
+                    )
+            err_code, err_msg = toolbar_plugins.extract_run_terminal_error(
+                run_record, run_status=run_status
+            )
+            return JSONResponse(
+                {
+                    "success": False,
+                    "run_id": run_id,
+                    "status": run_status,
+                    "code": err_code,
+                    "error": err_msg,
+                },
+                status_code=502,
+            )
+
+        return JSONResponse(
+            {"success": True, "run_id": run_id, "status": run_status, "pending": True},
+            status_code=202,
+        )
+    except Exception as e:
+        if run_id:
+            return JSONResponse(
+                {
+                    "success": False,
+                    "run_id": run_id,
+                    "status": run_status,
+                    "code": "run_status_unknown",
+                    "outcome_unknown": True,
+                    "error": f"Run '{run_id}' was created, but polling failed: {e}",
+                },
+                status_code=502,
+            )
+        return JSONResponse(
+            {"success": False, "code": "plugin_server_unavailable", "error": f"proxy error: {e}"},
+            status_code=502,
+        )
+
+
+@router.post('/user_plugin/plugins/{plugin_id}/toggle')
+async def toggle_toolbar_plugin(
+    plugin_id: str,
+    request: Request,
+    payload: dict = Body(...),
+):
+    """Start or stop a user plugin from the compact chat toolbar."""
+    blocked = _remote_backend_block()
+    if blocked is not None:
+        return blocked
+    if not toolbar_plugins.valid_toolbar_plugin_id(plugin_id):
+        return JSONResponse(
+            {"success": False, "code": "invalid_identifier", "error": "Invalid plugin_id"},
+            status_code=400,
+        )
+    raw_enabled = payload.get("enabled")
+    if not isinstance(raw_enabled, bool):
+        return JSONResponse(
+            {"success": False, "code": "invalid_enabled", "error": "Field 'enabled' must be a boolean"},
+            status_code=400,
+        )
+
+    raw_lanlan = payload.get("lanlan_name")
+    lanlan_name = (
+        raw_lanlan.strip()
+        if isinstance(raw_lanlan, str) and raw_lanlan.strip()
+        else (request.query_params.get("lanlan_name") or "").strip() or None
+    )
+    if not await _is_nekopower_enabled_for_toolbar(lanlan_name):
+        return JSONResponse(
+            {"success": False, "code": "nekopower_disabled", "error": "NekoPower is currently disabled"},
+            status_code=409,
+        )
+
+    from config import AUTOSTART_CSRF_TOKEN
+
+    action = "start" if raw_enabled else "stop"
+    try:
+        client = _get_http_client()
+        user_plugin_base = await _resolve_user_plugin_base()
+        r = await client.post(
+            f"{user_plugin_base}/plugin/{quote(plugin_id, safe='')}/{action}",
+            headers={"X-CSRF-Token": AUTOSTART_CSRF_TOKEN},
+            timeout=httpx.Timeout(25.0, connect=1.0),
+        )
+        if not r.is_success:
+            err_code, err_msg = toolbar_plugins.extract_upstream_error(
+                r, default_code=f"plugin_{action}_failed"
+            )
+            out_status = r.status_code if 400 <= r.status_code < 500 else 502
+            headers = {"X-Error-Code": err_code} if err_code else None
+            return JSONResponse(
+                {"success": False, "plugin_id": plugin_id, "code": err_code, "error": err_msg},
+                status_code=out_status,
+                headers=headers,
+            )
+        try:
+            upstream_payload = r.json()
+        except Exception:
+            upstream_payload = {}
+        reported_status = (
+            upstream_payload.get("status")
+            if isinstance(upstream_payload, Mapping)
+            and upstream_payload.get("status") in {"running", "standby", "stopped"}
+            else ("running" if raw_enabled else "stopped")
+        )
+        return JSONResponse(
+            {
+                "success": True,
+                "plugin_id": plugin_id,
+                "enabled": raw_enabled,
+                "status": reported_status,
+                "result": upstream_payload if isinstance(upstream_payload, Mapping) else {},
+            },
+            status_code=200,
+        )
+    except httpx.ReadTimeout as e:
+        return JSONResponse(
+            {
+                "success": False,
+                "plugin_id": plugin_id,
+                "code": "plugin_toggle_timeout",
+                "error": f"plugin {action} timed out: {e}",
+            },
+            status_code=504,
+        )
+    except Exception as e:
+        return JSONResponse(
+            {
+                "success": False,
+                "plugin_id": plugin_id,
+                "code": "plugin_server_unavailable",
+                "error": f"proxy error: {e}",
+            },
+            status_code=502,
+        )
 
 
 async def _proxy_browser_availability(upstream_path: str):
@@ -704,17 +1242,82 @@ async def proxy_task_cancel(task_id: str):
         return JSONResponse({"success": False, "error": f"proxy error: {e}"}, status_code=502)
 
 
+_SELF_SETTINGS_TASK_ID_PREFIX = "self-settings:"
+
+
+def _is_self_settings_task_id(task_id: object) -> bool:
+    """Return whether ``task_id`` belongs to an in-process self_settings card."""
+    try:
+        from main_logic.self_settings import cards as self_settings_cards
+        return bool(self_settings_cards.is_task_id(task_id))
+    except ImportError:
+        return isinstance(task_id, str) and task_id.startswith(_SELF_SETTINGS_TASK_ID_PREFIX)
+
+
+def _waiting_self_settings_rows() -> list[dict]:
+    """Return waiting self_settings card rows, or an empty list when unavailable."""
+    try:
+        from main_logic.self_settings import cards as self_settings_cards
+    except ImportError:
+        return []
+    try:
+        rows = self_settings_cards.waiting_rows()
+        return list(rows) if rows else []
+    except Exception as exc:
+        logger.warning("[self_settings] failed to list waiting cards: %s", type(exc).__name__)
+        return []
+
+
+def _is_any_agent_enabled() -> bool:
+    """Return True if any live session manager has NekoPower (agent_enabled) enabled.
+
+    Fails closed (returns True) when session state is empty or unreadable so
+    ``/api/agent/questions`` preserves HTTP 502 on agent_server failure instead
+    of returning a partial snapshot that could dismiss pending task questions.
+    """
+    try:
+        sm = get_session_manager()
+    except Exception:
+        return True
+    if not isinstance(sm, Mapping):
+        return True
+    try:
+        managers = list(sm.values())
+    except Exception:
+        return True
+    if not managers:
+        return True
+    for mgr in managers:
+        flags = getattr(mgr, "agent_flags", None)
+        if isinstance(flags, Mapping) and bool(flags.get("agent_enabled")):
+            return True
+        checker = getattr(mgr, "_is_agent_enabled", None)
+        if callable(checker):
+            try:
+                if bool(checker()):
+                    return True
+            except Exception:
+                return True
+    return False
+
+
 @router.get('/questions')
-async def proxy_questions():
+async def proxy_questions(local_only: bool = False):
     """Return what NekoPower commissions ask the user right now, for the chat window to show.
 
     A page that opens, or comes back after its connection was away, missed
     the questions put meanwhile; and a task agent's own task agent is not
     among the tasks of the HUD. Read from the agent process's
-    ``/console/questions``; the cards of ``enable_nekopower`` that wait
-    (``main_logic/nekopower_enable.py``) are added, or a page that comes back
-    would take them down.
+    ``/console/questions``; the in-process cards of ``enable_nekopower`` and
+    ``self_settings`` that wait are added, or a page that comes back would
+    take them down. When ``local_only`` is true, return only those in-process
+    cards without querying the agent process.
     """
+    local_rows = nekopower_enable.waiting_rows() + _waiting_self_settings_rows()
+    if local_only:
+        return {"questions": local_rows}
+
+    agent_active = _is_any_agent_enabled()
     from config import AUTOSTART_CSRF_TOKEN
 
     try:
@@ -725,10 +1328,59 @@ async def proxy_questions():
             timeout=httpx.Timeout(5.0, connect=1.0),
         )
         if not r.is_success:
+            if local_rows and not agent_active:
+                return {"questions": local_rows, "agent_unreadable": True}
             return JSONResponse({"questions": [], "error": f"tool_server responded {r.status_code}"}, status_code=502)
-        return {"questions": (r.json().get("questions") or []) + nekopower_enable.waiting_rows()}
+        payload = r.json()
+        resp: dict[str, Any] = {"questions": (payload.get("questions") or []) + local_rows}
+        if payload.get("governance_unavailable"):
+            resp["governance_unavailable"] = True
+        return resp
     except Exception as e:
+        if local_rows and not agent_active:
+            return {"questions": local_rows, "agent_unreadable": True}
         return JSONResponse({"questions": [], "error": f"proxy error: {e}"}, status_code=502)
+
+
+# The quick panel waits four seconds.
+_FAMILIAR_COUNTS_DEADLINE_S = 3.5
+
+
+@router.get('/familiars/counts')
+async def proxy_familiar_counts():
+    """Return how many task agents are at work and how many wait for the user, for the quick panel beside her.
+
+    Read from the agent process as the NekoPower console reads them and
+    counted as it counts (``familiar_counts``). No model is asked. The page
+    asks only while the panel is open and NekoPower is on. Where anything
+    could not be read, 502 and no numbers: a count that leaves some out
+    would be taken for what is so. Both readings together are given less
+    time than the page waits (``COUNTS_TIMEOUT_MS`` in
+    ``static/avatar/avatar-ui-menu-power.js``), so that it is told.
+    """
+    from config import AUTOSTART_CSRF_TOKEN
+
+    async def read(path: str, params: dict | None = None) -> dict:
+        answer = await _get_http_client().get(
+            f"{TOOL_SERVER_BASE}/console/{path}",
+            params=params,
+            headers={"X-CSRF-Token": AUTOSTART_CSRF_TOKEN},
+            timeout=httpx.Timeout(5.0, connect=1.0),
+        )
+        payload = answer.json() if answer.is_success else None
+        if not isinstance(payload, dict):
+            raise ValueError(f"tool_server responded {answer.status_code}")
+        return payload
+
+    try:
+        async with asyncio.timeout(_FAMILIAR_COUNTS_DEADLINE_S):
+            board = await read("board")
+            waiting: list = []
+            if familiar_counts.project_may_ask(board):
+                waiting = (await read("commissions", {"status": "waiting_user"})).get("commissions") or []
+        return {"success": True, **familiar_counts.count(board, waiting)}
+    except Exception as e:
+        return JSONResponse({"success": False, "error": f"proxy error: {e}"}, status_code=502)
 
 
 async def _switch_nekopower_on(mgr, lanlan: str) -> str:
@@ -788,6 +1440,51 @@ async def _answer_enable_nekopower_card(task_id: str, payload: dict):
     return {"success": True, "outcome": outcome}
 
 
+async def _answer_self_settings_card(task_id: str, payload: dict):
+    """Handle an answer to an in-process self_settings confirmation card."""
+    not_taken = JSONResponse({"success": False, "detail": {"code": "not_taken"}}, status_code=409)
+    if not isinstance(payload, dict):
+        return not_taken
+    try:
+        from main_logic.self_settings import cards as self_settings_cards
+    except ImportError:
+        return JSONResponse({"success": False, "detail": {"code": "not_found"}}, status_code=404)
+    text = str(payload.get("text") or payload.get("note") or "")
+    result = await self_settings_cards.answer_card(
+        task_id,
+        question_id=str(payload.get("question_id") or ""),
+        choice=str(payload.get("choice") or ""),
+        text=text,
+        session_manager=get_session_manager(),
+    )
+    if not isinstance(result, dict):
+        return not_taken
+    status_code = result.get("status_code")
+    if isinstance(status_code, int) and status_code >= 400:
+        body = {k: v for k, v in result.items() if k != "status_code"}
+        return JSONResponse(body, status_code=status_code)
+    outcome = str(result.get("outcome") or "").strip().lower()
+    detail = result.get("detail")
+    code = str(
+        result.get("code")
+        or (detail.get("code") if isinstance(detail, dict) else "")
+        or ""
+    ).strip().lower()
+    if result.get("success") is False:
+        if code in {"not_found", "unknown_card"}:
+            body = dict(result)
+            body.setdefault("detail", {"code": code})
+            return JSONResponse(body, status_code=404)
+        body = dict(result)
+        body.setdefault("detail", {"code": code or "not_taken"})
+        return JSONResponse(body, status_code=409)
+    if outcome == "stale":
+        return not_taken
+    body = {k: v for k, v in result.items() if k != "status_code"}
+    body.setdefault("success", True)
+    return body
+
+
 @router.post('/commissions/{commission_id}/answer')
 async def proxy_commission_answer(commission_id: str, payload: dict = Body(...)):
     """Give the user's answer to a NekoPower commission that waits for one, as the console pages do.
@@ -800,12 +1497,13 @@ async def proxy_commission_answer(commission_id: str, payload: dict = Body(...))
     or replaced by another meanwhile. 502 says the answer never got there;
     504 that it was sent and nothing is known of what came of it.
 
-    The card of ``enable_nekopower`` (its id starts with
-    ``nekopower_enable.TASK_ID_PREFIX``) is no commission: it is answered
-    here, in this process.
+    In-process cards (``enable_nekopower`` and ``self_settings``) are no
+    commissions: they are answered here, in this process.
     """
     if nekopower_enable.is_task_id(commission_id):
         return await _answer_enable_nekopower_card(commission_id, payload)
+    if _is_self_settings_task_id(commission_id):
+        return await _answer_self_settings_card(commission_id, payload)
 
     from urllib.parse import quote
 
@@ -899,6 +1597,50 @@ async def proxy_commission_redirect(commission_id: str, payload: dict = Body(...
 async def proxy_commission_ask_ephemeral(commission_id: str, payload: dict = Body(...)):
     """Ask a zero-tool, non-persisted one-shot side question on an active commission."""
     return await _proxy_console_commission_post(commission_id, "ask_ephemeral", payload, timeout_seconds=65.0)
+
+
+@router.post('/sessions/{session_id}/side_ask')
+async def proxy_session_side_ask(session_id: str, payload: dict = Body(...)):
+    """Ask a read-only side question against any active, idle, or archived session."""
+    from urllib.parse import quote
+
+    from config import AUTOSTART_CSRF_TOKEN
+    from utils.internal_http_client import InternalServiceSigningError
+
+    blocked = _remote_backend_block()
+    if blocked is not None:
+        return blocked
+    try:
+        client = _get_http_client()
+        r = await client.post(
+            f"{TOOL_SERVER_BASE}/console/sessions/{quote(session_id, safe='')}/side_ask",
+            json=payload or {},
+            headers={"X-CSRF-Token": AUTOSTART_CSRF_TOKEN},
+            timeout=httpx.Timeout(95.0, connect=1.0),
+        )
+        try:
+            body = r.json()
+        except ValueError:
+            unknown = not 400 <= r.status_code < 500
+            return JSONResponse(
+                {"success": False, "error": f"tool_server responded {r.status_code}"},
+                status_code=504 if unknown else 502,
+            )
+        return JSONResponse(body, status_code=r.status_code)
+    except (
+        httpx.ConnectError,
+        httpx.ConnectTimeout,
+        httpx.PoolTimeout,
+        httpx.WriteError,
+        httpx.WriteTimeout,
+        httpx.LocalProtocolError,
+        InternalServiceSigningError,
+    ) as e:
+        return JSONResponse({"success": False, "error": f"proxy error: {e}"}, status_code=502)
+    except httpx.ReadTimeout as e:
+        return JSONResponse({"success": False, "error": f"proxy timeout: {e}"}, status_code=504)
+    except Exception as e:
+        return JSONResponse({"success": False, "error": f"proxy error: {e}"}, status_code=504)
 
 
 @router.get('/builtin/activity')
@@ -1042,3 +1784,50 @@ async def proxy_admin_control(payload: dict = Body(...)):
             "success": False,
             "error": f"Failed to execute admin control: {str(e)}"
         }, status_code=500)
+
+
+@internal_router.post("/internal/agent/side_answer")
+async def internal_agent_side_answer(request: Request):
+    """Run a silent, read-only body-side side-answer for cross-session ``ask_session('main')``.
+
+    Strictly internal loopback service-to-service only (refuses browser headers and
+    non-loopback peers). Produces zero TTS, zero chat-history writes, and zero memory writes.
+    """
+    if any(header in request.headers for header in ("origin", "referer", "sec-fetch-site")):
+        return JSONResponse({"ok": False, "reason": "untrusted_origin"}, status_code=403)
+    client_host = getattr(getattr(request, "client", None), "host", "") or ""
+    if client_host not in ("127.0.0.1", "::1", "localhost", "testclient"):
+        return JSONResponse({"ok": False, "reason": "loopback_only"}, status_code=403)
+    media_type = (
+        request.headers.get("content-type", "")
+        .split(";", 1)[0]
+        .strip()
+        .lower()
+    )
+    if media_type != "application/json":
+        return JSONResponse({"ok": False, "reason": "json_required"}, status_code=415)
+    try:
+        payload = await request.json()
+    except Exception:
+        return JSONResponse({"ok": False, "reason": "invalid_json"}, status_code=400)
+    if not isinstance(payload, dict):
+        return JSONResponse({"ok": False, "reason": "invalid_payload"}, status_code=422)
+
+    lanlan_name = str(payload.get("lanlan_name") or "").strip()
+    question = str(payload.get("question") or "").strip()
+    caller_label = str(payload.get("caller_label") or "").strip()
+    language = payload.get("language")
+    if not lanlan_name or not question:
+        return JSONResponse({"ok": False, "reason": "missing_required_fields"}, status_code=422)
+
+    from main_logic.proactive_chat.side_answer import run_main_side_answer
+
+    result = await run_main_side_answer(
+        lanlan_name=lanlan_name,
+        question=question,
+        caller_label=caller_label,
+        language=str(language) if isinstance(language, str) and language.strip() else None,
+        session_manager=get_session_manager(),
+        config_manager=get_config_manager(),
+    )
+    return JSONResponse(result, status_code=200)

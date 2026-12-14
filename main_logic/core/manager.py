@@ -33,6 +33,8 @@ from queue import Queue
 import soxr
 from ._shared import logger, ContextAppendResult, _ReplyTurn
 
+from main_logic.dialogue_output import DialogueOutput
+
 from .context_append import ContextAppendMixin
 from .focus import FocusMixin
 from .tts_runtime import TtsRuntimeMixin
@@ -75,7 +77,12 @@ class LLMSessionManager(
     # signal lost" case. Mirror of ProactiveDeliveryManager.max_play_s.
     _VOICE_PLAYBACK_STALE_S = 45.0
 
-    def __init__(self, sync_message_queue, lanlan_name, lanlan_prompt):
+    def __init__(
+        self, sync_message_queue, lanlan_name, lanlan_prompt,
+        *, dialogue_output: DialogueOutput | None = None,
+    ):
+        # Host-owned output; None preserves the desktop transport.
+        self._dialogue_output = dialogue_output
         self.websocket = None
         self.sync_message_queue = sync_message_queue
         self.session = None
@@ -90,6 +97,13 @@ class LLMSessionManager(
         self.tts_response_queue = Queue()  # TTS response (thread queue).
         self.tts_thread = None  # TTS thread.
         self._tts_runtime_key = None
+        # Following the saved "disable TTS" switch in a live session
+        # (schedule_tts_switch_follow): the follower task, the end of the
+        # cooldown and a count of the requests, which tells a request that
+        # came in while the worker was being rebuilt.
+        self._tts_switch_follow_task = None
+        self._tts_switch_quiet_until = 0.0
+        self._tts_switch_requests = 0
         # Runtime fallback excludes only providers that failed in this session;
         # the remaining dispatcher order is never rewritten.
         # Runtime fallback excludes only providers failing this session; preserve remaining dispatch order.
@@ -117,7 +131,8 @@ class LLMSessionManager(
         self.lock = asyncio.Lock()  # Use asynchronous rather than synchronous lock.
         self.websocket_lock = None  # Shared WebSocket-operation lock, assigned by main_server.
         self._bg_tasks: set = set()  # Prevent garbage collection of fire-and-forget tasks.
-        self._screenshot_future: asyncio.Future | None = None
+        # Pending frontend screenshot requests by request ID (see request_fresh_screenshot).
+        self._screenshot_requests: dict = {}
         self._proactive_screenshot_request_id: str | None = None
         # Live browser consent can arrive before the settings POST is persisted.
         self._proactive_vision_enabled: bool | None = None
@@ -126,12 +141,6 @@ class LLMSessionManager(
         # declined proactive screenshot); voice-turn live frames are fenced by it.
         self._screen_consent_revocation_epoch: int = 0
         self._avatar_position: dict | None = None  # Frontend normalized Avatar coordinates {centerX, centerY, width, height}.
-        # One-shot handoff slot between request_fresh_screenshot and resolve_screenshot_request.
-        # Deliberately separate from _avatar_position, overwritten by every stream_data (screen-share frames,
-        # proactive single-frame vision). Pairing it with Phase 2 screenshot would let intervening frames
-        # replace coordinates or clear them to None. Only resolve_screenshot_request writes, and only its paired
-        # request reads.
-        self._pending_screenshot_avatar_position: dict | None = None
         self.current_speech_id = None
         # Per-speech playback overrides are bounded and released on audio_done,
         # interruption, or session teardown. Ordinary speech is absent and
@@ -196,7 +205,7 @@ class LLMSessionManager(
         self.core_api_type = realtime_config.get('api_type', '') or self._config_manager.get_core_config().get('CORE_API_TYPE', '')
         self.memory_server_port = MEMORY_SERVER_PORT
         self.audio_api_key = self._config_manager.get_core_config()['AUDIO_API_KEY']  # For CosyVoice custom voices.
-        self._apply_voice_id_for_route()
+        self._apply_voice_id_for_route(self.settings_voice_over_default(self._get_voice_id()))
         # Note: start_session resets use_tts according to input_mode.
         self.use_tts = False
         self.generation_config = {}  # Currently unused for Qwen.
@@ -324,6 +333,37 @@ class LLMSessionManager(
         self._turn_acted_through_tools = False
         self._turn_has_spoken = False
         self._tool_wait_bubble = False
+        # The speech id of the latest turn she started herself (proactive
+        # chat, greetings, avatar interactions, agent callbacks). The toolkit
+        # refuses calls belonging to it (TurnMixin._carry_reply_turn keeps it
+        # across the rotations that start no turn).
+        self._assistant_turn_speech_id = None
+        # Realtime turns that called a tool, and which turn continues which
+        # after such a call (ToolCallingMixin._link_tool_continuation).
+        self._tool_call_turn_ids = {}
+        # Provisional acted marks of calls under a name another source holds
+        # (ToolCallingMixin._on_tool_call); the turn counts them as acted.
+        self._turn_provisional_acts = set()
+        self._tool_continued_from = {}
+        # Bumped by every toolkit music stop: a play still resolving drops.
+        self._toolkit_music_stop_generation = 0
+        # The track the toolkit last handed to the player, until a stop or
+        # the player's ended / error receipt for it.
+        self._toolkit_music_handed_name = None
+        # Counts the user's turns (TurnMixin._note_user_turn): a post-turn
+        # follow-up is good only while no newer user turn came.
+        self._user_turn_serial = 0
+        # ("component.action", status) of each toolkit call in the current
+        # turn; moved to _last_closed_turn_toolkit (serial, calls) when the
+        # turn closes, for the builtin post-turn check.
+        self._turn_toolkit_outcomes = []
+        self._last_closed_turn_toolkit = None
+        # (user turn serial, monotonic expiry) while a builtin follow-up may
+        # use the toolkit in a turn she starts (main_logic.toolkit.turn_check).
+        self._toolkit_followup_grant = None
+        # The user turn serial the latest builtin follow-up notice was queued
+        # for: one notice per user turn (main_logic.toolkit.turn_check).
+        self._toolkit_followup_serial = None
         # The user's own words of the current turn (text input or transcript).
         self._latest_user_utterance = ''
         

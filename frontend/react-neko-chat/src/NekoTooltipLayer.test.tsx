@@ -212,17 +212,12 @@ describe('NekoTooltipLayer', () => {
     }
   });
 
-  it('keeps generic and compact-wheel tooltips in the same restrained frosted style', () => {
+  it('keeps one restrained frosted tooltip style (the compact drawer reuses it, no wheel-only bubble)', () => {
     const genericRule = chatStyles.match(/\.neko-chat-tooltip\s*\{[\s\S]*?\n\}/)?.[0] ?? '';
-    const wheelRule = chatStyles.match(
-      /\.compact-input-tool-fan \.compact-input-tool-tooltip\s*\{[\s\S]*?\n\}/,
-    )?.[0] ?? '';
 
     expect(genericRule).toContain('border-radius: 10px');
     expect(genericRule).toContain('backdrop-filter: blur(16px)');
-    expect(wheelRule).toContain('border-radius: 9px');
-    expect(wheelRule).toContain('backdrop-filter: blur(16px)');
-    expect(wheelRule).not.toContain('border-radius: 0');
+    expect(chatStyles).not.toContain('.compact-input-tool-tooltip');
   });
 
   it('hides pointer focus chrome while preserving a custom keyboard focus indicator', () => {
@@ -230,7 +225,7 @@ describe('NekoTooltipLayer', () => {
       /\.compact-chat-minimize-ball:focus:not\(:focus-visible\)\s*\{[\s\S]*?outline: none;[\s\S]*?box-shadow: none;/,
     );
     expect(chatStyles).toMatch(
-      /\.compact-chat-minimize-ball:focus-visible\s*\{[\s\S]*?outline: 2px solid[\s\S]*?box-shadow: inset 0 0 0 3px/,
+      /\.compact-chat-minimize-ball:focus-visible\s*\{[\s\S]*?outline: 2px solid var\(--nk-primary-ink-base\);/,
     );
   });
 

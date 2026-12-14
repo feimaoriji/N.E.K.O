@@ -29,12 +29,18 @@ from utils.token_tracker import set_call_type
 
 from memory import facts as _facts_facade
 from ._shared import (
+    awaiting_arbitration,
     _RECHECK_MEM_BOOTSTRAP,
-    _merge_archive_entries,
+    _fact_scoped_identity,
     _readable_fact_id,
     safe_importance,
     safe_int_field,
 )
+
+# Set on a fact a reflection synthesis batch passed over once; see
+# ``RecheckManualMixin.mark_synthesis_leftover``.
+SYNTHESIS_CARRIED_KEY = 'synthesis_carried'
+
 
 class RecheckManualMixin:
     def get_unabsorbed_facts(
@@ -95,6 +101,7 @@ class RecheckManualMixin:
                     'tags',
                     'event_start_at',
                     'importance',
+                    'messenger_note',
                 ):
                     if key in extra_snapshot:
                         entry[key] = extra_snapshot[key]
@@ -166,7 +173,7 @@ class RecheckManualMixin:
             if isinstance(f, dict)
             and f.get('id')
             and not f.get('absorbed')
-            and not f.get('_near_dup_pending')
+            and not awaiting_arbitration(f)
             # safe_importance: nonnumeric values in manually edited rows (e.g. "high") would
             # raise TypeError in native comparisons, killing this character's scoped synthesis every tick.
             and safe_importance(f, 0) >= min_importance
@@ -193,6 +200,103 @@ class RecheckManualMixin:
 
     async def amark_absorbed(self, name: str, fact_ids: list[str]) -> None:
         await _facts_facade.asyncio.to_thread(self.mark_absorbed, name, fact_ids)
+
+    def mark_synthesis_leftover(
+        self, name: str, fact_ids: list[str], batch_id: str,
+    ) -> None:
+        """Keep facts a synthesis batch passed over for one more batch.
+
+        A fact no new or restated line rested on stays unabsorbed once, with
+        ``SYNTHESIS_CARRIED_KEY`` set to ``batch_id``, so the next batch sees it
+        again; passed over by a different batch, it is absorbed like the rest.
+        The same batch marking it again (a concurrent run of that batch) is a
+        no-op. Carried facts do not count toward the batch threshold
+        (``memory.reflection.synthesis``), so the carry adds no synthesis call.
+        """
+        facts = self.load_facts(name)
+        id_set = set(fact_ids)
+        changed = False
+        for f in facts:
+            if not isinstance(f, dict):
+                continue
+            if f.get('id') not in id_set or f.get('absorbed'):
+                continue
+            carried = f.get(SYNTHESIS_CARRIED_KEY)
+            if carried == batch_id:
+                continue
+            if carried:
+                f['absorbed'] = True
+            else:
+                f[SYNTHESIS_CARRIED_KEY] = batch_id
+            changed = True
+        if changed:
+            self.save_facts(name)
+
+    async def amark_synthesis_leftover(
+        self, name: str, fact_ids: list[str], batch_id: str,
+    ) -> None:
+        await _facts_facade.asyncio.to_thread(
+            self.mark_synthesis_leftover, name, fact_ids, batch_id,
+        )
+
+    async def acheck_synthesis_sources_locked(self, name: str, sources: list, subject: MemorySubject | None,
+                                              *, mark=False, require_unabsorbed=False, scoring_inputs=None,
+                                              used=None, batch_id=None) -> bool:
+        """Called with the persistence lock held, in the same lock order as incoming sync."""
+        from memory._reflection.schema import mobile_batch_sources, synthesis_scoring_inputs
+
+        def matches(rows):
+            return ((scoring_inputs is None or synthesis_scoring_inputs(rows) == scoring_inputs)
+                    and mobile_batch_sources((r.get('entity') or '', r['id'], r['text']) for r in rows) == sources)
+
+        return await self._acheck_synthesis_facts_locked(name, [s[1] for s in sources], subject, matches,
+                                                         mark=mark, require_unabsorbed=require_unabsorbed,
+                                                         used=used, batch_id=batch_id, entities={s[1]: s[0] for s in sources})
+
+    async def amark_partial_synthesis_locked(self, name, ids, marker, subject):
+        from memory.long_term_sync import matches_mobile_partial_synthesis
+        def matches(rows):
+            if not any(not row.get('absorbed') for row in rows):
+                return False
+            chats = {chat for row in rows if len(row.get('source_message_ids') or ()) > 200
+                     for chat in row['source_message_ids']}
+            evidence = self._time_indexed.get_original_source_evidence(name, chats) if chats and self._time_indexed else None
+            return matches_mobile_partial_synthesis(rows, marker, evidence)
+
+        return await self._acheck_synthesis_facts_locked(name, ids, subject, matches, mark=True)
+
+    async def _acheck_synthesis_facts_locked(self, name, source_ids, subject, matches, *, mark, require_unabsorbed=False,
+                                             used=None, batch_id=None, entities=None):
+        ids = set(source_ids)
+
+        def check() -> bool:
+            with self._get_lock(name):
+                rows = [row for row in self._load_facts_locked(name)
+                        if isinstance(row, dict) and _readable_fact_id(row) in ids
+                        and (entities is None or entities[row['id']] == (row.get('entity') or ''))
+                        and entry_matches_subject(row, subject)]
+                if (not ids or len(ids) != len(source_ids) or len(rows) != len(ids)
+                        or any(not isinstance(row.get('text'), str) or (require_unabsorbed and row.get('absorbed'))
+                               or awaiting_arbitration(row) or safe_importance(row, 0) < 5 for row in rows)
+                        or not matches(rows)):
+                    return False
+                if mark:
+                    changed = False
+                    for row in rows:
+                        if row.get('absorbed'):
+                            continue
+                        if used is None or row['id'] in used:
+                            row['absorbed'] = True
+                        elif row.get(SYNTHESIS_CARRIED_KEY):
+                            continue
+                        else:
+                            row[SYNTHESIS_CARRIED_KEY] = batch_id
+                        changed = True
+                    if changed:
+                        self.save_facts(name, _fact_lock_held=True)
+                return True
+
+        return await self._run_shielded_async(lambda: _facts_facade.asyncio.to_thread(check))
 
     def mark_signal_processed(self, name: str, fact_ids: list[str]) -> None:
         """Mark facts as having gone through Stage-2 signal detection.
@@ -513,6 +617,7 @@ class RecheckManualMixin:
                 timeout=60, max_retries=0,
                 max_completion_tokens=LLM_OUTPUT_GUARD_MAX_TOKENS,  # runaway guard; the answer is one small event_when JSON
                 provider_type=api_config.get('provider_type'),
+                api_protocol=api_config.get('api_protocol'),
             )
             try:
                 resp = await llm.ainvoke(prompt)  # noqa: LLM_INPUT_BUDGET  # recheck prompt assembled from token-capped memory components.
@@ -731,24 +836,20 @@ class RecheckManualMixin:
                 target = matches[0]
                 removed = dict(target)
                 kept = [fact for fact in current if fact is not target]
-                now_iso = datetime.now().isoformat()
+                now_dt = datetime.now()
+                now_iso = now_dt.isoformat()
                 removed["archived_at"] = now_iso
                 removed["arbitration_archived_at"] = now_iso
                 removed["arbitration_reason"] = "manual_forget"
                 removed["archive_reason"] = "manual_forget"
-                archive_path = self._facts_archive_path(name)
-                existing_archive: list[dict] = []
-                if os.path.exists(archive_path):
-                    with open(archive_path, encoding="utf-8") as fh:
-                        loaded = json.load(fh)
-                    if not isinstance(loaded, list):
-                        raise ValueError(
-                            f"facts_archive.json expected list, got {type(loaded).__name__}"
-                        )
-                    existing_archive = loaded
-                merged_archive = _merge_archive_entries(existing_archive, [removed])
-                _facts_facade.atomic_write_json(
-                    archive_path, merged_archive, indent=2, ensure_ascii=False,
+                from memory.archive_shards import append_fact_archive_sync
+
+                append_fact_archive_sync(
+                    self._character_dir(name),
+                    [removed],
+                    today=now_dt,
+                    identity_fn=_fact_scoped_identity,
+                    write_fn=_facts_facade.atomic_write_json,
                 )
                 # Mutate cached list in-place to preserve list identity for concurrent holders.
                 current[:] = kept
@@ -810,20 +911,21 @@ class RecheckManualMixin:
                 ):
                     raise ValueError("Cannot merge facts from different subjects or scopes")
 
-                archive_path = self._facts_archive_path(name)
-                orig_archive_bytes: bytes | None = None
-                existing_archive: list[dict] = []
-                if os.path.exists(archive_path):
-                    with open(archive_path, "rb") as raw_fh:
-                        orig_archive_bytes = raw_fh.read()
-                    loaded = json.loads(orig_archive_bytes.decode("utf-8"))
-                    if not isinstance(loaded, list):
-                        raise ValueError(
-                            f"facts_archive.json expected list, got {type(loaded).__name__}"
-                        )
-                    existing_archive = loaded
+                from memory.archive_shards import (
+                    append_fact_archive_sync,
+                    fact_archive_shard_paths,
+                )
 
-                now_iso = datetime.now().isoformat()
+                now_dt = datetime.now()
+                now_iso = now_dt.isoformat()
+                today_prefix = f"{now_dt.date().isoformat()}_"
+                char_dir = self._character_dir(name)
+                orig_today_bytes: dict[str, bytes] = {}
+                for shard_path in fact_archive_shard_paths(char_dir):
+                    if os.path.basename(shard_path).startswith(today_prefix):
+                        with open(shard_path, "rb") as raw_fh:
+                            orig_today_bytes[shard_path] = raw_fh.read()
+
                 removed = dict(drop_obj)
                 removed["archived_at"] = now_iso
                 removed["arbitration_archived_at"] = now_iso
@@ -832,10 +934,14 @@ class RecheckManualMixin:
                 removed["merged_into"] = keep_id
 
                 orig_current = [dict(f) if isinstance(f, dict) else f for f in current]
-                merged_archive = _merge_archive_entries(existing_archive, [removed])
+                written_shards: list[str] = []
                 try:
-                    _facts_facade.atomic_write_json(
-                        archive_path, merged_archive, indent=2, ensure_ascii=False,
+                    written_shards = append_fact_archive_sync(
+                        char_dir,
+                        [removed],
+                        today=now_dt,
+                        identity_fn=_fact_scoped_identity,
+                        write_fn=_facts_facade.atomic_write_json,
                     )
                     keep_obj["text"] = cleaned
                     keep_obj["hash"] = self._recompute_fact_hash(keep_obj, cleaned)
@@ -848,14 +954,16 @@ class RecheckManualMixin:
                     self.save_facts(name, _fact_lock_held=True)
                 except Exception:
                     current[:] = orig_current
-                    try:
-                        if orig_archive_bytes is not None:
-                            from utils.file_utils import atomic_write_bytes
-                            atomic_write_bytes(archive_path, orig_archive_bytes)
-                        elif os.path.exists(archive_path):
-                            os.remove(archive_path)
-                    except OSError as rb_exc:
-                        _facts_facade.logger.warning(f"[FactStore] {name}: 合并回滚 archive 失败: {rb_exc}")
+                    from utils.file_utils import atomic_write_bytes
+
+                    for shard_path in written_shards:
+                        try:
+                            if shard_path in orig_today_bytes:
+                                atomic_write_bytes(shard_path, orig_today_bytes[shard_path])
+                            elif os.path.exists(shard_path):
+                                os.remove(shard_path)
+                        except OSError as rb_exc:
+                            _facts_facade.logger.warning(f"[FactStore] {name}: 合并回滚 archive 失败: {rb_exc}")
                     raise
                 return dict(keep_obj)
 

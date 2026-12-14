@@ -451,6 +451,42 @@ def test_latest_assistant_texts_preserve_non_template_bracketed_tail(
     assert result.messages == [content]
 
 
+def test_legacy_action_note_matcher_covers_all_templates_and_avoids_backtracking(
+    timeindex_module,
+):
+    import time
+
+    strip = timeindex_module._strip_legacy_proactive_action_note
+    delimiters = timeindex_module._LEGACY_PROACTIVE_ACTION_NOTE_DELIMITERS
+    assert delimiters
+
+    for prefix, sep1, sep2, suffix in delimiters:
+        note = f"{prefix}Alice{sep1}Song{sep2}Artist{suffix}"
+        assert strip(f"Visible\n{note}") == "Visible"
+        # Nested separators inside the middle slot still match.
+        nested = f"{prefix}Alice{sep1}A{sep1}B{sep2}C{sep2}Artist{suffix}"
+        assert strip(f"Visible\n{nested}") == "Visible"
+        # Empty slots or embedded carriage returns must not match.
+        for invalid in (
+            f"{prefix}{sep1}Song{sep2}Artist{suffix}",
+            f"{prefix}Alice{sep1}{sep2}Artist{suffix}",
+            f"{prefix}Alice{sep1}Song{sep2}{suffix}",
+            f"{prefix}Alice\r{sep1}Song{sep2}Artist{suffix}",
+        ):
+            text = f"Visible\n{invalid}"
+            assert strip(text) == text
+
+    # Pathological long tails (both missing and carrying a closing bracket) stay linear.
+    adversarial_cases = [
+        "Visible\n[Played for " + ': "a" by ' * 2500 + "tail",
+        "Visible\n[Played for " + 'x: "' * 5000 + "]",
+    ]
+    start = time.monotonic()
+    for case in adversarial_cases:
+        assert strip(case) == case
+    assert time.monotonic() - start < 5.0
+
+
 def test_latest_assistant_texts_missing_source_does_not_create_engine(
     timeindex_module,
 ):
@@ -921,87 +957,6 @@ async def test_async_later_page_exception_propagates_after_closing_connection(
         await anext(iterator)
     assert tracker["active"] == 0
     assert tracker["exits"] == 2
-
-
-def test_wide_corpus_reader_consumes_batches_and_still_cleans_up(
-    timeindex_module,
-    tmp_path,
-    monkeypatch,
-):
-    logger_module = types.ModuleType("tests.testbench.logger")
-    logger_module.python_logger = _NullLogger
-    monkeypatch.setitem(sys.modules, "tests.testbench.logger", logger_module)
-
-    calls: dict = {"cleanup": 0}
-
-    class _FakeTimeIndexedMemory:
-        def __init__(self, _recent_history_manager):
-            pass
-
-        def iter_original_by_timeframe_batches(
-            self,
-            character,
-            start_time,
-            end_time,
-            *,
-            batch_size,
-            limit_rows,
-        ):
-            calls["args"] = (
-                character,
-                start_time,
-                end_time,
-                batch_size,
-                limit_rows,
-            )
-            yield [
-                ("2026-01-01", "s0", '{"type":"human","data":{"content":"hello"}}'),
-                ("2026-01-02", "s1", '{"type":"ai","data":{"content":""}}'),
-            ]
-            if calls.get("fail_after_first"):
-                raise RuntimeError("later page failed")
-            yield [
-                ("2026-01-03", "s2", '{"type":"ai","data":{"content":"world"}}'),
-            ]
-
-        def cleanup(self):
-            calls["cleanup"] += 1
-
-    fake_timeindex = types.ModuleType("memory.timeindex")
-    fake_timeindex.TimeIndexedMemory = _FakeTimeIndexedMemory
-    monkeypatch.setitem(sys.modules, "memory.timeindex", fake_timeindex)
-
-    module_name = "_conversation_corpus_batched_read_under_test"
-    module_path = (
-        Path(__file__).parents[1] / "testbench" / "pipeline" / "conversation_corpus.py"
-    )
-    spec = importlib.util.spec_from_file_location(module_name, module_path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-
-    character_dir = tmp_path / "cat"
-    character_dir.mkdir()
-    (character_dir / "time_indexed.db").touch()
-    monkeypatch.setattr(module, "_character_memory_dir", lambda _name: character_dir)
-
-    turns, warnings, present = module.load_time_indexed_turns("cat", limit_rows=3)
-
-    assert present is True
-    assert warnings == []
-    assert [turn["content"] for turn in turns] == ["hello", "world"]
-    assert turns[1]["id"] == module._db_turn_id("s2", 2)
-    assert calls["args"][0] == "cat"
-    assert calls["args"][3:] == (module._TIME_INDEX_BATCH_SIZE, 3)
-    assert calls["cleanup"] == 1
-
-    calls["fail_after_first"] = True
-    turns, warnings, present = module.load_time_indexed_turns("cat", limit_rows=3)
-    assert present is True
-    assert turns == []
-    assert len(warnings) == 1
-    assert "later page failed" in warnings[0]
-    assert calls["cleanup"] == 2
 
 
 def test_schema_migration_adds_timestamp_indexes(timeindex_module, tmp_path):

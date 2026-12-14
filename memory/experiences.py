@@ -67,6 +67,7 @@ from config.experience_settings import (
     EXPERIENCE_APPLIED_SPANS_MAX,
     EXPERIENCE_CATALOG_LINE_MAX_TOKENS,
     EXPERIENCE_CATALOG_RECENT_DAYS,
+    EXPERIENCE_CHANNEL_MAX_ACTIVE,
     EXPERIENCE_DEDUP_WINDOW_DAYS,
     EXPERIENCE_ENTRY_MAX_TOKENS,
     EXPERIENCE_FORGET_FENCE_SECONDS,
@@ -97,13 +98,16 @@ EXPERIENCE_TIER = "experience"
 SCHEMA_VERSION = 1
 
 # What a card can be about. The first four are what a conversation may be
-# summarized into; the last two are written only by their own channels.
+# summarized into; the last three are written only by their own channels.
 FREE_KINDS = ("video", "game", "media", "activity")
-CHANNEL_KINDS = ("theater", "visit")
+CHANNEL_KINDS = ("theater", "visit", "channel")
 KINDS = FREE_KINDS + CHANNEL_KINDS
 STATUSES = ("ongoing", "completed")
 
 SOURCE_COMPRESSION = "recent_compress"
+SOURCE_LEGACY_CLEANUP = "legacy_cleanup"
+SOURCE_CHANNEL_DIGEST = "channel_digest"
+LEGACY_CLEANUP_KEY_PREFIX = "legacy:"
 
 # Key of the optional list in the summary model's JSON answer.
 SUMMARY_EXPERIENCES_KEY = "experiences"
@@ -173,19 +177,19 @@ def has_user_participation(messages: Iterable[Any]) -> bool:
 
 
 def has_keyed_visit_diary(messages: Iterable[Any]) -> bool:
-    """Whether ``messages`` hold a visit diary (an assistant line keyed ``visit-debrief:*``).
+    """Whether ``messages`` hold a keyed diary/memo (``visit-debrief:*`` or ``owner-dm-memo:*``).
 
-    A diary has its own card, tagged with the person it is about so that
-    forgetting them erases it. A card the summary model wrote from the
-    diary's text would carry no such tag, so a span with a diary in it is
-    not asked for cards at all (periodic fact extraction skips diary bodies
-    for the same reason).
+    Each carries its own structured experience card tagged with ``forget_keys`` so
+    forgetting that person or channel erases it. A card the summary model wrote
+    from its text would carry no such tag, so a span holding one is not asked
+    for cards at all (periodic fact extraction skips keyed bodies for the same
+    reason).
     """
-    from utils.recent_file import RECENT_IDEMPOTENCY_META_KEY, VISIT_DIARY_KEY_RE
+    from utils.recent_file import KEYED_CACHE_KEY_RE, RECENT_IDEMPOTENCY_META_KEY
 
     for message in messages or ():
         key = message_metadata(message).get(RECENT_IDEMPOTENCY_META_KEY)
-        if isinstance(key, str) and VISIT_DIARY_KEY_RE.fullmatch(key) is not None:
+        if isinstance(key, str) and KEYED_CACHE_KEY_RE.fullmatch(key) is not None:
             return True
     return False
 
@@ -789,6 +793,9 @@ class ExperienceStore:
         eligible = [
             card for card in cards
             if _ID_RE.fullmatch(str(card.get("id") or "")) is not None and str(card.get("title") or "").strip()
+            and card.get("source") != SOURCE_LEGACY_CLEANUP
+            and card.get("kind") != "channel"
+            and card.get("source") != SOURCE_CHANNEL_DIGEST
             and (card.get("status") == "ongoing" or updated(card) >= horizon)
         ]
         # Newest first, then the ongoing ones ahead of the finished (both sorts are stable).
@@ -833,16 +840,19 @@ class ExperienceStore:
             touched: list[dict] = []
             for op in ops:
                 target = by_id.get(op["id"]) if op["id"] else None
-                if op["id"] and target is None:
+                if op["id"] and (target is None or target.get("source") == SOURCE_LEGACY_CLEANUP):
                     # The card this update names was in the catalog the model
                     # read and is gone now: forgotten since (a person, a
-                    # story), or moved to cold storage. Judging the update by
-                    # its title would write the forgotten card again, without
-                    # the tag it was erased by.
+                    # story), moved to cold storage, or isolated legacy card.
+                    # Judging the update by its title would write the forgotten
+                    # card again, without the tag it was erased by.
                     logger.info("[Experiences] %s: update of %s dropped, no such active card", name, op["id"])
                     continue
                 if target is None and op["title"]:
-                    target = _find_title_match(cards, op["title"], op["kind"], now)
+                    target = _find_title_match(
+                        [card for card in cards if card.get("source") != SOURCE_LEGACY_CLEANUP],
+                        op["title"], op["kind"], now,
+                    )
                 if target is None:
                     if not op["title"]:
                         continue
@@ -873,8 +883,11 @@ class ExperienceStore:
     def upsert_keyed(
         self, name: str, key: str, *, kind: str, source: str, title: str,
         status: str = "completed", progress: str = "", summary: str = "", outcome: str = "",
+        user_reaction: str | None = None,
         event_start_at: str | None = None, event_end_at: str | None = None,
+        event_time_approximate: bool = False,
         forget_keys: Iterable[str] = (), replace_window: bool = False,
+        require_existing: bool = False,
         order: tuple[str, int] | None = None, now: datetime | None = None,
     ) -> tuple[str, str]:
         """Write the card of one structured channel event; the same ``key`` updates the same card.
@@ -882,11 +895,17 @@ class ExperienceStore:
         Returns ``(outcome, card id)`` with outcome ``"created"``,
         ``"updated"``, ``"unchanged"`` (nothing differs; the file is written
         only to record a later ``order``, which the card has to hold either way),
-        ``"fenced"`` (one of ``forget_keys`` was forgotten moments ago) or
-        ``"stale"`` (the card already holds a later write of the same writer).
+        ``"fenced"`` (one of ``forget_keys`` was forgotten moments ago),
+        ``"stale"`` (the card already holds a later write of the same writer),
+        ``"capacity_full"`` (a new ``legacy_cleanup`` card cannot fit into a
+        full active roster without displacing a newer user card or an existing
+        legacy card), or ``"missing_existing"`` (``require_existing=True`` was
+        set, but no active card holds ``key`` under the store lock).
         What a conversation added to the card (its notes and the user's
-        reaction) is kept; the channel owns the rest. A card the compression
-        made for the same title is taken over instead of duplicated.
+        reaction) is kept unless ``user_reaction`` is explicitly provided; the
+        channel owns the rest. A card the compression made for the same title is
+        taken over instead of duplicated (except for ``legacy_cleanup``, which
+        never takes over existing compression cards).
 
         ``order`` is ``(writer, sequence)``: the caller's own numbering of
         its writes. A write whose number is lower than the one the card
@@ -899,9 +918,11 @@ class ExperienceStore:
         The event window normally grows to cover every write of the key.
         ``replace_window`` sets it to this write's times instead, for a write
         that takes a later one back (a theater card going back to an earlier
-        capsule must not stay findable under the retracted date). Cold copies
-        of the key are erased by such a write, and it fails when they cannot
-        be: the card may have gone cold holding what is being taken back.
+        capsule must not stay findable under the retracted date).
+        ``event_time_approximate`` keeps the stored window marked approximate
+        (used when reconstructing historical cards from fact timestamps). Cold
+        copies of the key are erased by such a write, and it fails when they
+        cannot be: the card may have gone cold holding what is being taken back.
         """
         if _KEY_RE.fullmatch(str(key or "")) is None:
             raise ValueError("experience_key_invalid")
@@ -928,19 +949,37 @@ class ExperienceStore:
                 self._remove_cold(name, lambda row: row.get("upsert_key") == key)
             cards = state["experiences"]
             card = next((item for item in cards if item.get("upsert_key") == key), None)
+            if card is None and require_existing:
+                return "missing_existing", ""
             if card is not None and order is not None:
                 held = card.get("write_order")
                 if (isinstance(held, list) and len(held) == 2 and held[0] == order[0]
                         and isinstance(held[1], int) and held[1] > order[1]):
                     return "stale", str(card.get("id") or "")
+            if source == SOURCE_LEGACY_CLEANUP:
+                start = event_start_at or event_end_at or None
+                end = event_end_at or event_start_at or None
+            else:
+                start = event_start_at or event_end_at or stamp
+                end = event_end_at or event_start_at or stamp
             created = False
             if card is None:
                 # Only among the cards no channel owns: a card of another key
                 # with the same title (an earlier viewing) must neither be
                 # taken over nor hide the conversation's card behind it.
-                card = _find_title_match(
-                    [item for item in cards if not item.get("upsert_key")], fields["title"], kind, now,
-                )
+                # Legacy historical cleanup stays isolated from ongoing chat
+                # compression cards and enforces active-roster admission under
+                # the store lock before creating a new card.
+                if source == SOURCE_LEGACY_CLEANUP:
+                    if not self.can_admit_legacy_card(
+                        cards, event_start_at=start, event_end_at=end, now=now,
+                    ):
+                        return "capacity_full", ""
+                    card = None
+                else:
+                    card = _find_title_match(
+                        [item for item in cards if not item.get("upsert_key")], fields["title"], kind, now,
+                    )
                 if card is not None:
                     # The conversation got there first: its summary becomes
                     # the notes of the card this channel now owns.
@@ -953,17 +992,17 @@ class ExperienceStore:
             before = _comparable(card)
             order_before = card.get("write_order")
             card.update(fields)
+            if user_reaction is not None:
+                card["user_reaction"] = _clean_field(user_reaction, "user_reaction")
             card.update(kind=kind, source=source, upsert_key=key, status=status)
-            start = event_start_at or event_end_at or stamp
-            end = event_end_at or event_start_at or stamp
-            if replace_window or card.get("event_time_approximate"):
+            if replace_window or (not event_time_approximate and card.get("event_time_approximate")):
                 # The channel knows when it happened; a window that was only
                 # a compression moment is replaced, not widened.
                 card["event_start_at"], card["event_end_at"] = start, end
             else:
                 card["event_start_at"] = _earlier(card.get("event_start_at"), start)
                 card["event_end_at"] = _later(card.get("event_end_at"), end)
-            card["event_time_approximate"] = False
+            card["event_time_approximate"] = bool(event_time_approximate)
             if order is not None:
                 card["write_order"] = [str(order[0]), int(order[1])]
             merged_keys = sorted({*forget_keys, *(item for item in card.get("forget_keys") or () if isinstance(item, str))})
@@ -1052,43 +1091,97 @@ class ExperienceStore:
         if pending and moved:
             pending.difference_update(moved)
 
+    @staticmethod
+    def _card_overflow_key(card: dict, *, stale_before: datetime) -> tuple[bool, datetime, bool]:
+        """Rank active cards for cold eviction without letting backfill displace live cards."""
+        updated_dt = _parse_iso(card.get("updated_at")) or datetime.min
+        in_use = card.get("status") == "ongoing" and updated_dt >= stale_before
+        effective_dt = (
+            (
+                _parse_iso(card.get("event_end_at"))
+                or _parse_iso(card.get("event_start_at"))
+                or datetime.min
+            )
+            if card.get("source") == SOURCE_LEGACY_CLEANUP
+            else updated_dt
+        )
+        return (in_use, effective_dt, card.get("source") != SOURCE_LEGACY_CLEANUP)
+
+    def can_admit_legacy_card(
+        self,
+        cards: list[dict],
+        *,
+        event_start_at: str | None = None,
+        event_end_at: str | None = None,
+        now: datetime | None = None,
+    ) -> bool:
+        """Return whether a new historical ``legacy:`` card fits without displacing newer user cards.
+
+        Channel digest cards (``kind == "channel"``) live in their own independent
+        ``EXPERIENCE_CHANNEL_MAX_ACTIVE`` bucket and never count against the private roster.
+        """
+        private_cards = [card for card in cards if card.get("kind") != "channel"]
+        overflow = len(private_cards) + 1 - EXPERIENCE_MAX_ACTIVE
+        if overflow <= 0:
+            return True
+        current = now or datetime.now()
+        stale_before = current - timedelta(days=EXPERIENCE_ONGOING_STALE_DAYS)
+        ranked = sorted(
+            private_cards,
+            key=lambda card: self._card_overflow_key(card, stale_before=stale_before),
+        )
+        evicted = ranked[:overflow]
+        if any(card.get("source") == SOURCE_LEGACY_CLEANUP for card in evicted):
+            return False
+        candidate_key = self._card_overflow_key(
+            {
+                "source": SOURCE_LEGACY_CLEANUP,
+                "status": "completed",
+                "event_start_at": event_start_at,
+                "event_end_at": event_end_at,
+            },
+            stale_before=stale_before,
+        )
+        return self._card_overflow_key(evicted[-1], stale_before=stale_before) < candidate_key
+
     def _move_overflow_to_cold(self, name: str, state: dict, now: datetime, *, keep: Iterable[dict] = ()) -> set[str]:
-        """Move the least recently updated cards past the cap into today's cold shard; the ids that moved.
+        """Move the least recently updated cards past their bucket cap into today's cold shard.
 
-        Which cards go: finished ones and ongoing ones nobody has touched
-        for ``EXPERIENCE_ONGOING_STALE_DAYS`` first, oldest update first;
-        an ongoing card still being updated only when nothing else is left.
-        "ongoing" is what a summary writes whenever it is unsure, so without
-        the staleness rule those cards would pile up and push out every
-        finished card the moment it was written. The cards in ``keep`` (the
-        ones this very write created or changed) never go.
+        Active cards are partitioned into two independent eviction buckets:
 
-        Cold is written before the caller rewrites the active file, so a
-        crash in between leaves a card in both places rather than in
-        neither. Such a card may be moved again later, so a move first drops
-        the cold rows it would double: those of the cards whose earlier move
-        was never confirmed, and, on the first move of this process, those
-        of every card still in the active file (a cold row of a card that is
-        still active is what a crash left behind). A move is confirmed card
-        by card, and only by the caller's own rewrite: another card's move,
-        or a write that happens to land in between (a vector being stamped),
-        says nothing about a card that is still in the file.
+        * ``kind == "channel"`` (external channel digests): capped at ``EXPERIENCE_CHANNEL_MAX_ACTIVE``.
+        * All other kinds (private chat / watch / game / theater / visit): capped at ``EXPERIENCE_MAX_ACTIVE``.
+
+        Each bucket evicts only its own overflow so active external channels can never
+        displace private shared experiences (and vice versa). Within each bucket, finished
+        cards and ongoing cards untouched for ``EXPERIENCE_ONGOING_STALE_DAYS`` go first
+        (oldest update first); cards in ``keep`` (created or changed by this write) never go.
         """
         cards = state["experiences"]
-        overflow = len(cards) - EXPERIENCE_MAX_ACTIVE
-        if overflow <= 0:
+        channel_cards = [card for card in cards if card.get("kind") == "channel"]
+        other_cards = [card for card in cards if card.get("kind") != "channel"]
+        channel_overflow = len(channel_cards) - EXPERIENCE_CHANNEL_MAX_ACTIVE
+        other_overflow = len(other_cards) - EXPERIENCE_MAX_ACTIVE
+        if channel_overflow <= 0 and other_overflow <= 0:
             return set()
         kept_now = {id(card) for card in keep}
         stale_before = now - timedelta(days=EXPERIENCE_ONGOING_STALE_DAYS)
 
-        def updated(card: dict) -> datetime:
-            return _parse_iso(card.get("updated_at")) or datetime.min
-
-        def age_key(card: dict):
-            in_use = card.get("status") == "ongoing" and updated(card) >= stale_before
-            return (in_use, updated(card))
-
-        leaving = sorted((card for card in cards if id(card) not in kept_now), key=age_key)[:overflow]
+        leaving: list[dict] = []
+        if channel_overflow > 0:
+            leaving.extend(
+                sorted(
+                    (card for card in channel_cards if id(card) not in kept_now),
+                    key=lambda card: self._card_overflow_key(card, stale_before=stale_before),
+                )[:channel_overflow]
+            )
+        if other_overflow > 0:
+            leaving.extend(
+                sorted(
+                    (card for card in other_cards if id(card) not in kept_now),
+                    key=lambda card: self._card_overflow_key(card, stale_before=stale_before),
+                )[:other_overflow]
+            )
         if not leaving:
             return set()
         leaving_ids = {id(card) for card in leaving}
@@ -1178,12 +1271,28 @@ class ExperienceStore:
 
     # ── embeddings (driven by EmbeddingWarmupWorker) ──────────────
 
-    def embedding_backlog(self, name: str, model_id: str, budget: int) -> list[str]:
+    @staticmethod
+    def _order_by_priority_keys(cards: list[dict], priority_keys: Iterable[str]) -> list[dict]:
+        wanted = {str(item) for item in priority_keys if isinstance(item, str) and item}
+        if not wanted:
+            return cards
+        first = [card for card in cards if card.get("upsert_key") in wanted]
+        rest = [card for card in cards if card.get("upsert_key") not in wanted]
+        return [*first, *rest]
+
+    def embedding_backlog(
+        self,
+        name: str,
+        model_id: str,
+        budget: int,
+        *,
+        priority_keys: Iterable[str] = (),
+    ) -> list[str]:
         """Texts of up to ``budget`` cards whose stored vector does not match their text."""
         from memory.embeddings import is_cached_embedding_valid
 
         try:
-            cards = self.load_cards(name)
+            cards = self._order_by_priority_keys(self.load_cards(name), priority_keys)
         except ExperienceStoreUnreadable:
             return []
         texts: list[str] = []
@@ -1195,17 +1304,38 @@ class ExperienceStore:
                 texts.append(text)
         return texts
 
-    async def aembedding_backlog(self, name: str, model_id: str, budget: int) -> list[str]:
-        return await asyncio.to_thread(self.embedding_backlog, name, model_id, budget)
+    async def aembedding_backlog(
+        self,
+        name: str,
+        model_id: str,
+        budget: int,
+        *,
+        priority_keys: Iterable[str] = (),
+    ) -> list[str]:
+        return await asyncio.to_thread(
+            self.embedding_backlog,
+            name,
+            model_id,
+            budget,
+            priority_keys=priority_keys,
+        )
 
-    def apply_embeddings(self, name: str, vectors: dict, model_id: str, limit: int) -> int:
+    def apply_embeddings(
+        self,
+        name: str,
+        vectors: dict,
+        model_id: str,
+        limit: int,
+        *,
+        priority_keys: Iterable[str] = (),
+    ) -> int:
         """Stamp the vectors of the cards whose current text was embedded; returns how many."""
         from memory.embeddings import is_cached_embedding_valid, stamp_embedding_fields
 
         with self._lock(name):
             state = self._load_for_write(name)
             touched = 0
-            for card in state["experiences"]:
+            for card in self._order_by_priority_keys(state["experiences"], priority_keys):
                 if touched >= limit:
                     break
                 text = card.get("text")
@@ -1219,8 +1349,23 @@ class ExperienceStore:
                 self._write(name, state)
             return touched
 
-    async def aapply_embeddings(self, name: str, vectors: dict, model_id: str, limit: int) -> int:
-        return await asyncio.to_thread(self.apply_embeddings, name, vectors, model_id, limit)
+    async def aapply_embeddings(
+        self,
+        name: str,
+        vectors: dict,
+        model_id: str,
+        limit: int,
+        *,
+        priority_keys: Iterable[str] = (),
+    ) -> int:
+        return await asyncio.to_thread(
+            self.apply_embeddings,
+            name,
+            vectors,
+            model_id,
+            limit,
+            priority_keys=priority_keys,
+        )
 
 
 # ── card helpers ───────────────────────────────────────────────────────

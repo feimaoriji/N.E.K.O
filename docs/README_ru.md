@@ -2,11 +2,11 @@
 
 ![Logo](https://raw.githubusercontent.com/Project-N-E-K-O/N.E.K.O/main/assets/neko_logo_new.jpg)
 
-[English](https://github.com/Project-N-E-K-O/N.E.K.O/blob/main/README.MD) · [简体中文](README_zh-CN.md) · [日本語](README_ja.md) · **Русский**
+[English](https://github.com/Project-N-E-K-O/N.E.K.O/blob/main/README.MD) · [简体中文](README_zh-CN.md) · [日本語](README_ja.md) · **Русский** · [한국어](README_ko.md)
 
 # Project N.E.K.O.
 
-**Агенты-компаньоны с открытым кодом и сообщество, где люди и кошкодевочки живут вместе.**
+**Открытый проект по созданию цифровой жизни и сообщество, где люди и кошкодевочки живут вместе.**
 
 > **N.E.K.O.** = **N**etworked **E**motional **K**nowledging **O**rganism
 
@@ -25,9 +25,15 @@
 
 Этот README предназначен для разработчиков. Если вы хотите просто пользоваться N.E.K.O., скачайте его бесплатно в [Steam](https://store.steampowered.com/app/4099310/__NEKO/?utm_source=project-neko.online&utm_medium=referral&utm_campaign=docs_readme&utm_content=intro_ru) или зайдите на [project-neko.cn](https://project-neko.cn).
 
-Документация для разработчиков доступна на английском, китайском и японском языках; русской версии сайта пока нет, поэтому ссылки ниже ведут на английские страницы.
+Статья о принципах проектирования N.E.K.O. доступна на русском языке. Остальные ссылки на документацию ведут на английские страницы.
 
 ---
+
+> *Всё — это сеансы.*\
+> *Вся N.E.K.O. — это она.*\
+> *Встреча с тобой меняет её. И у неё всегда есть свобода стать собой.*
+
+**Разработчикам** · [Почему мы решили сделать N.E.K.O. сложной системой?](ru/guide/design-philosophy.md)
 
 ## Что это
 
@@ -210,11 +216,30 @@ uv run python launcher.py
 
 **Docker (Linux)**: нужен Docker Compose v2.24 или новее. В каталоге `docker/` скопируйте `env.template` в `.env`, укажите там провайдера и API-ключ (`NEKO_CORE_API` / `NEKO_CORE_API_KEY`) и выполните `docker compose up -d`. По умолчанию сервис слушает HTTP на 48911 и HTTPS на 48912; порты меняются через `NEKO_HTTP_PORT` / `NEKO_HTTPS_PORT`. Тома, TLS, теги образов, переход со старой схемы монтирования и устранение неполадок описаны в [руководстве по Docker](https://project-neko.online/deployment/docker) и в [`docker/README_Docker.md`](https://github.com/Project-N-E-K-O/N.E.K.O/blob/main/docker/README_Docker.md).
 
+## Пакеты тем
+
+В локальном окне N.E.K.O. откройте меню **Настройки** рядом с аватаром и выберите **Пакеты тем**. В отдельном окне нажмите **Выбрать файл** и посмотрите доступные образцы светлой и тёмной палитр. Нажмите **Установить**, затем выберите пакет в списке и нажмите **Применить**. Одновременно действует один пакет. Для восстановления исходного оформления выберите **Тема по умолчанию** и нажмите **Применить**.
+
+Размер файла ограничен 8 МиБ. Поддерживаются три структуры ZIP-архива.
+
+| Формат | Содержимое архива |
+| --- | --- |
+| Пакет N.E.K.O. v2 (`.zip`) | В корне расположен `manifest.json` с `"format_version": 2`. Настройки компонентов лежат в JSON-файлах в `assets/neko/ui/`. Файл `theme.json` отсутствует. |
+| Пакет N.E.K.O. v1 (`.zip`) | В корне расположены `manifest.json` с `"format_version": 1` и `theme.json` с объектами `vars` и `dark_vars`. |
+| Экспорт Мастерской тем (`.neko-theme`) | В корне расположен `theme.json` с `"schema_version": 1`, именем `name` и объектами `light` и `dark`. Указанные в палитрах изображения также находятся в корне. Этот формат не содержит `manifest.json`. |
+
+Старые ZIP-архивы для обмена темами Мастерской с полями `schema`, `vars` и `dark_vars` в `theme.json` и без `manifest.json` нужно преобразовать в один из поддерживаемых форматов. Переименование файла сохраняет исходную структуру архива.
+
+Для каждого анимированного фонового изображения (GIF, APNG, WebP) допускается до 120 кадров и до 64 млн пикселей суммарно. Общий размер в пикселях рассчитывается как ширина холста × высота холста × полное число кадров.
+
+Описание полей и правила проверки приведены в [англоязычной спецификации пакетов тем](plugins/theme-packages.md).
+
 ## Документация
 
 Всё, что выходит за рамки этой страницы, описано в документации для разработчиков **[project-neko.online](https://project-neko.online)**:
 
 - [Getting started](https://project-neko.online/guide/)
+- [Принципы проектирования](https://project-neko.online/ru/guide/design-philosophy)
 - [Project structure](https://project-neko.online/guide/project-structure)
 - [Architecture](https://project-neko.online/architecture/)
 - [API reference](https://project-neko.online/api/)

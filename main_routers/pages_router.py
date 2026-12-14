@@ -35,6 +35,8 @@ from pathlib import Path
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 
+from utils.static_assets import STATIC_ASSET_CACHE_REVISION
+
 from .local_access import is_direct_loopback_request
 from .shared_state import get_templates
 from .visit_router.local_guard import require_visit_enabled
@@ -42,7 +44,6 @@ from .visit_router.local_guard import require_visit_enabled
 router = APIRouter(tags=["pages"])
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
-_THEME_STUDIO_LOADER_DIR = _PROJECT_ROOT / "static" / "theme-studio" / "loader"
 _TUTORIAL_RUNTIME_ASSET_PATHS = tuple(sorted(
     path
     for pattern in ("**/*.js", "**/*.json")
@@ -64,6 +65,14 @@ _CAT_RESOURCE_ASSET_PATHS = tuple(sorted(
 ))
 _YUI_GUIDE_DIRECTOR_JS_PATHS = tuple(sorted(
     (_PROJECT_ROOT / "static/tutorial/yui-guide/director").glob("*.js")
+))
+# The theater curtain's staging stack is loaded on demand by static/theater/curtain/loader.js
+# with the page's static_asset_version, so its files never appear literally in a template:
+# fold them in here.
+_THEATER_CURTAIN_ASSET_PATHS = tuple(sorted(
+    path
+    for pattern in ("**/*.js", "**/*.css", "**/*.json")
+    for path in (_PROJECT_ROOT / "static/theater/curtain").glob(pattern)
 ))
 _STATIC_ASSET_VERSION_TEMPLATE_PATTERN = re.compile(
     r"/static/([^\"'\s?]+)\?v=\{\{\s*static_asset_version\b"
@@ -95,13 +104,8 @@ _YUI_GUIDE_ASSET_VERSION_PATHS = (
     _PROJECT_ROOT / "static/css/index.css",
     _PROJECT_ROOT / "static/css/window_controls.css",
     _PROJECT_ROOT / "static/js/window_controls.js",
-    # 主题工坊外壳样式：模板扫描表在进程启动时就固定了，新加的样式表必须显式登记，
-    # 否则改完 CSS 浏览器还按旧的 ?v= 拿缓存副本。
-    _PROJECT_ROOT / "static/css/theme_studio_shell.css",
-    _PROJECT_ROOT / "static/theme-studio/style.css",
-    _PROJECT_ROOT / "static/theme-studio/materials.css",
-    _PROJECT_ROOT / "static/theme-studio/app.js",
-    _PROJECT_ROOT / "static/theme-studio/materials.js",
+    _PROJECT_ROOT / "static/js/theme-packages.js",
+    _PROJECT_ROOT / "static/js/theme-packages-settings.js",
     _PROJECT_ROOT / "static/tutorial/yui-guide/days/day1-home-guide.js",
     _PROJECT_ROOT / "static/tutorial/yui-guide/days/day2-screen-voice-guide.js",
     _PROJECT_ROOT / "static/tutorial/yui-guide/days/day3-interaction-guide.js",
@@ -190,16 +194,16 @@ _YUI_GUIDE_ASSET_VERSION_PATHS = (
     _PROJECT_ROOT / "static/app/app-theater-runtime.js",
     _PROJECT_ROOT / "static/vrm/motion/player.js",
     *_TUTORIAL_RUNTIME_ASSET_PATHS,
+    *_THEATER_CURTAIN_ASSET_PATHS,
     *_TEMPLATE_STATIC_ASSET_VERSION_PATHS,
 )
 _STATIC_ASSET_CACHE_TTL = 30.0
 _static_asset_version_cache: tuple[float, str] = (0.0, "0")
-# (computed_at, static_asset_version it was built for, template ctx)
-_theme_loader_ctx_cache: tuple[float, str, dict] = (0.0, "", {})
 _REACT_CHAT_ASSET_VERSION_PATHS = (
     _PROJECT_ROOT / "static/react/neko-chat/neko-chat-window.css",
     _PROJECT_ROOT / "static/react/neko-chat/neko-chat-window.iife.js",
     _PROJECT_ROOT / "static/css/minimized-chat-message.css",
+    _PROJECT_ROOT / "static/css/chat-yarn-ball.css",
     *_PROJECT_ROOT.glob("static/app/app-react-chat-window/*.js"),
     _PROJECT_ROOT / "static/app/app-chat-adapter.js",
     _PROJECT_ROOT / "static/app/app-reply-tail.js",
@@ -237,22 +241,10 @@ def _static_assets_ctx() -> dict:
     cached_at, cached_version = _static_asset_version_cache
     if now - cached_at >= _STATIC_ASSET_CACHE_TTL:
         latest_mtime = _latest_asset_mtime(_YUI_GUIDE_ASSET_VERSION_PATHS)
-        cached_version = f"{APP_VERSION}-{latest_mtime or 0}"
+        cached_version = f"{APP_VERSION}-{STATIC_ASSET_CACHE_REVISION}-{latest_mtime}"
         _static_asset_version_cache = (now, cached_version)
 
-    ctx = {"static_asset_version": cached_version}
-    # 主题工坊加载器两件套：URL 里要带磁盘指纹，否则浏览器侧加载器每 15 秒就得把
-    # 158KB 的样式表整份下载回来，才判断得出「页面里的是不是旧的」（见 assets.py）。
-    # 与上面的版本号共用同一个 TTL，避免每次渲染页面都 stat 磁盘。
-    global _theme_loader_ctx_cache
-    loader_at, loader_base, loader_ctx = _theme_loader_ctx_cache
-    if loader_base != cached_version or now - loader_at >= _STATIC_ASSET_CACHE_TTL:
-        from theme_studio.assets import loader_versions
-
-        loader_ctx = loader_versions(_THEME_STUDIO_LOADER_DIR, cached_version)
-        _theme_loader_ctx_cache = (now, cached_version, loader_ctx)
-    ctx.update(loader_ctx)
-    return ctx
+    return {"static_asset_version": cached_version}
 
 
 def _latest_asset_mtime(paths) -> int:
@@ -273,7 +265,8 @@ def _react_chat_assets_ctx() -> dict:
     if now - cached_at < _REACT_CHAT_ASSET_CACHE_TTL:
         return {"react_chat_asset_version": cached_version}
 
-    version = str(_latest_asset_mtime(_REACT_CHAT_ASSET_VERSION_PATHS) or 0)
+    latest_mtime = _latest_asset_mtime(_REACT_CHAT_ASSET_VERSION_PATHS)
+    version = f"{STATIC_ASSET_CACHE_REVISION}-{latest_mtime}"
     _react_chat_asset_version_cache = (now, version)
     return {"react_chat_asset_version": version}
 
@@ -286,9 +279,18 @@ def _air_basketball_assets_ctx() -> dict:
     if now - cached_at < _AIR_BASKETBALL_ASSET_CACHE_TTL:
         return {"air_basketball_asset_version": cached_version}
 
-    version = str(_latest_asset_mtime(_AIR_BASKETBALL_ASSET_VERSION_PATHS) or 0)
+    latest_mtime = _latest_asset_mtime(_AIR_BASKETBALL_ASSET_VERSION_PATHS)
+    version = f"{STATIC_ASSET_CACHE_REVISION}-{latest_mtime}"
     _air_basketball_asset_version_cache = (now, version)
     return {"air_basketball_asset_version": version}
+
+
+# Prevent cross-site clickjacking of interactive chat-surface pages (which expose
+# local CSRF-bearing toolbar and plugin controls).
+_CHAT_PAGE_FRAME_HEADERS = {
+    "X-Frame-Options": "SAMEORIGIN",
+    "Content-Security-Policy": "frame-ancestors 'self'",
+}
 
 
 @router.get("/", response_class=HTMLResponse)
@@ -299,7 +301,7 @@ async def get_default_index(request: Request):
         **_vrm_defaults_ctx(),
         **_static_assets_ctx(),
         **_react_chat_assets_ctx(),
-    })
+    }, headers=_CHAT_PAGE_FRAME_HEADERS)
 
 
 def _render_model_manager(request: Request):
@@ -446,6 +448,35 @@ async def api_key_settings(request: Request):
     })
 
 
+# Marker header the desktop shell checks before loading the settings page
+# (lanlan_frd src/main/settings-web-bridge.js, SETTINGS_WEB_PAGE_HEADER/MARKER).
+SETTINGS_WINDOW_PAGE_HEADER = "X-Neko-Page"
+SETTINGS_WINDOW_PAGE_MARKER = "settings-window"
+
+
+@router.get("/settings_window", response_class=HTMLResponse)
+async def settings_window_page(request: Request):
+    """Standalone settings window.
+
+    The desktop shell's settings window loads this page and hands it a bridge
+    (window.nekoDesktopSettings) through an isolated preload; the shell checks
+    that every request comes from this exact path on the backend origin it
+    opened. In a plain browser there is no bridge and the page returns to "/".
+
+    The response carries ``X-Neko-Page: settings-window``. Before loading, the
+    shell sends one GET and loads the page only on a 200 with that header:
+    a backend without this route answers the same path through the
+    ``/{lanlan_name}`` fallback with a 200 main page, so the status code alone
+    cannot tell them apart. This route must stay registered before that
+    fallback.
+    """
+    templates = get_templates()
+    return templates.TemplateResponse(request, "templates/settings_window.html", {
+        "request": request,
+        **_static_assets_ctx(),
+    }, headers={SETTINGS_WINDOW_PAGE_HEADER: SETTINGS_WINDOW_PAGE_MARKER})
+
+
 @router.get("/voice_identity", response_class=HTMLResponse)
 async def voice_identity_settings(request: Request):
     """Owner voice identity enrollment page."""
@@ -525,7 +556,7 @@ async def get_chat_page(request: Request):
         **_vrm_defaults_ctx(),
         **_static_assets_ctx(),
         **_react_chat_assets_ctx(),
-    })
+    }, headers=_CHAT_PAGE_FRAME_HEADERS)
 
 
 @router.get("/social_hub", response_class=HTMLResponse)
@@ -560,7 +591,7 @@ async def get_chat_full_page(request: Request):
         **_vrm_defaults_ctx(),
         **_static_assets_ctx(),
         **_react_chat_assets_ctx(),
-    })
+    }, headers=_CHAT_PAGE_FRAME_HEADERS)
 
 
 @router.get("/avatar_tool_editor", response_class=HTMLResponse)
@@ -584,7 +615,7 @@ async def get_web_chat_compact_page(request: Request):
         **_vrm_defaults_ctx(),
         **_static_assets_ctx(),
         **_react_chat_assets_ctx(),
-    })
+    }, headers=_CHAT_PAGE_FRAME_HEADERS)
 
 
 @router.get("/subtitle", response_class=HTMLResponse)
@@ -663,20 +694,6 @@ async def get_toast_page(request: Request):
 
 
 
-@router.get("/theme_studio", response_class=HTMLResponse)
-async def get_theme_studio_page(request: Request):
-    """Theme Studio panel (built-in feature page).
-
-    In the plugin era this page ran on the plugin server port 48916 inside a
-    cross-origin iframe; it is now an ordinary same-origin host page.
-    """
-    templates = get_templates()
-    return templates.TemplateResponse(request, "templates/theme_studio.html", {
-        "request": request,
-        **_static_assets_ctx(),
-    })
-
-
 @router.get("/{lanlan_name}", response_class=HTMLResponse)
 async def get_index(request: Request, lanlan_name: str):
     # Extract lanlan_name from the URL; frontend retrieves configuration through the API.
@@ -686,4 +703,4 @@ async def get_index(request: Request, lanlan_name: str):
         **_vrm_defaults_ctx(),
         **_static_assets_ctx(),
         **_react_chat_assets_ctx(),
-    })
+    }, headers=_CHAT_PAGE_FRAME_HEADERS)

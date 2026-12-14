@@ -226,7 +226,7 @@ function normalizeSurface(raw: any, fallbackKind: PluginUiSurface['kind'] = 'pan
   if (!raw || typeof raw !== 'object') return null
   const id = typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : 'main'
   const kind = raw.kind === 'guide' || raw.kind === 'docs' || raw.kind === 'panel' ? raw.kind : fallbackKind
-  const mode = raw.mode === 'hosted-tsx' || raw.mode === 'markdown' || raw.mode === 'auto' || raw.mode === 'static'
+  const mode = raw.mode === 'hosted-tsx' || raw.mode === 'markdown' || raw.mode === 'auto' || raw.mode === 'static' || raw.mode === 'service'
     ? raw.mode
     : 'static'
   return {
@@ -333,6 +333,8 @@ export function getPluginHostedSurfaceSource(pluginId: string, params: {
   surface_id: string
   mode: string
   entry: string
+  /** The file actually served (e.g. a localized `ui/panel.zh-TW.tsx`), relative to the plugin root. */
+  source_path?: string
   source: string
   dependencies?: Array<{ path: string; source: string }>
   source_locale?: string

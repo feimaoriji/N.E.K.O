@@ -275,6 +275,10 @@ def build_host_tools(
                 artifacts = [str(item).strip() for item in raw_artifacts if isinstance(item, str) and item.strip()]
                 if artifacts:
                     payload["artifacts"] = artifacts
+            if args.get("create_pr") is True:
+                if not ctx.top_level or status != "ready":
+                    raise ToolError("create_pr is only available in a top-level ready report")
+                payload["create_pr"] = True
             told = dict(payload)
             if args.get("duty"):
                 # What the session says it takes from now on: for the host,
@@ -294,6 +298,7 @@ def build_host_tools(
             from config.prompts.prompts_nekopower_tools import (
                 REPORT_ARTIFACTS_PARAMETER,
                 REPORT_DUTY_PARAMETER,
+                REPORT_PR_PARAMETER,
             )
 
             parameters = dict(schema["parameters"])
@@ -301,6 +306,7 @@ def build_host_tools(
                 **parameters["properties"],
                 "artifacts": REPORT_ARTIFACTS_PARAMETER,
                 "duty": REPORT_DUTY_PARAMETER,
+                "create_pr": REPORT_PR_PARAMETER,
             }
             schema = {**schema, "parameters": parameters}
         tools.append(define_tool(schema, report))
@@ -341,6 +347,9 @@ def build_host_tools(
                 "confidence": str(args["confidence"]),
                 "evidence": [str(path) for path in args.get("evidence") or [] if str(path).strip()],
             }
+            raw_topic = args.get("topic")
+            if isinstance(raw_topic, str) and raw_topic.strip():
+                payload["topic"] = raw_topic.strip()
             if supersedes:
                 payload["supersedes"] = supersedes
             if forget:
@@ -351,12 +360,14 @@ def build_host_tools(
         from config.prompts.prompts_nekopower_space import (
             NOTE_LESSON_FORGET_PARAMETER,
             NOTE_LESSON_SUPERSEDES_PARAMETER,
+            NOTE_LESSON_TOPIC_PARAMETER,
         )
 
         note_schema = schemas["note_lesson"]
         note_params = dict(note_schema["parameters"])
         note_params["properties"] = {
             **note_params["properties"],
+            "topic": NOTE_LESSON_TOPIC_PARAMETER,
             "supersedes": NOTE_LESSON_SUPERSEDES_PARAMETER,
             "forget": NOTE_LESSON_FORGET_PARAMETER,
         }

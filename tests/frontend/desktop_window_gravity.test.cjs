@@ -40,7 +40,7 @@ function installYarnActivation(r) {
   for (const name of ['_getNekoIdleCat1PlaygroundScreenPoint', '_recordNekoIdleCat1PlaygroundPointerSample',
     '_getNekoIdleCat1PlaygroundPointerVelocity', '_getNekoIdleCat1PlaygroundThrowAngularVelocity',
     '_handleNekoIdleCat1PlaygroundPointerDownForBody', '_handleNekoIdleCat1PlaygroundPointerUp',
-    '_suppressNekoIdleCat1PlaygroundClick',
+    '_suppressNekoIdleCat1PlaygroundClick', '_getNekoIdleCat1PlaygroundPointerEventTime',
     '_finishNekoIdleCat1PlaygroundBubblePointer',
     '_dispatchNekoIdleCat1PlaygroundDragState', '_disposeNekoIdleCat1PlaygroundBody',
     '_removeNekoIdleCat1PlaygroundYarnBody',
@@ -215,6 +215,7 @@ test('one Playground session recreates yarn across cycles and ignores a late pri
   r.context._startNekoIdleCat1PlaygroundPhysics = () => {};
   Object.assign(r.context, {
     _NEKO_IDLE_CAT1_PLAYGROUND_YARN_BODY_MASS: 1,
+    _readNekoIdleCat1PlaygroundYarnMass: () => 1,
     _NEKO_IDLE_CAT1_PLAYGROUND_YARN_GROUND_DAMPING_AT_60HZ: 0.9,
     _NEKO_IDLE_CAT1_PLAYGROUND_YARN_VISIBLE_INSET_RATIOS: {},
     _NEKO_IDLE_CAT1_PLAYGROUND_YARN_BODY_COLLISION_INSET_RATIOS: {},
@@ -2661,7 +2662,7 @@ function installDragProducer(r, model, { fromCreation = false } = {}) {
     // The button is normally constructed while hidden and revealed later.
     const savedStyle = { ...r.container.style };
     const element = () => ({ style: style(), setAttribute() {}, addEventListener() {}, appendChild() {} });
-    const created = [r.container, r.button, r.art, element(), element(), element()];
+    const created = [r.container, r.button, r.art, element(), element(), element(), element()];
     r.container.appendChild = () => {};
     r.button.addEventListener = () => {};
     r.button.appendChild = () => {};
@@ -2714,6 +2715,11 @@ function installPlaygroundPointerDrag(r) {
     _NEKO_IDLE_CAT1_PLAYGROUND_DRAG_SWEEP_STEP_PX: 16,
     _NEKO_IDLE_CAT1_PLAYGROUND_DRAG_CONTACT_RETAIN_GAP_PX: 24,
     _NEKO_IDLE_CAT1_PLAYGROUND_DRAG_CONTACT_RETAIN_MS: 56,
+    _NEKO_IDLE_CAT1_PLAYGROUND_BODY_PUSH_VELOCITY_PX_PER_SEC: 220,
+    _NEKO_IDLE_CAT1_PLAYGROUND_DRAG_PUSH_SPEED_FACTOR: 0.45,
+    _NEKO_IDLE_CAT1_PLAYGROUND_DRAG_PUSH_MIN_VELOCITY_PX_PER_SEC: 20,
+    _NEKO_IDLE_CAT1_PLAYGROUND_DRAG_SPEED_DECAY_AT_60HZ: 0.85,
+    _NEKO_IDLE_CAT1_PLAYGROUND_DRAG_EJECT_MAX_PX: 24,
     _getNekoIdleCat1PlaygroundBodyVisibleInsetsPx: () => ({ left: 0, right: 0, top: 0, bottom: 0 }),
     _getNekoIdleCat1PlaygroundViewportBottomPx: () => r.window.innerHeight,
     _getNekoIdleCat1PlaygroundViewportTopPx: () => 0,
@@ -2729,6 +2735,8 @@ function installPlaygroundPointerDrag(r) {
     '_beginNekoIdleCat1PlaygroundCollisionDeformation',
     '_handleNekoIdleCat1PlaygroundPointerDownForBody',
     '_handleNekoIdleCat1PlaygroundPointerMove', '_resolveNekoIdleCat1PlaygroundBodyCollisions',
+    '_getNekoIdleCat1PlaygroundDragPushVelocity', '_getNekoIdleCat1PlaygroundDragResolveOptions',
+    '_getNekoIdleCat1PlaygroundPointerEventTime',
     '_stepNekoIdleCat1PlaygroundPhysics', '_startNekoIdleCat1PlaygroundPhysics']) {
     const start = source.indexOf(`function ${name}(`);
     assert.notEqual(start, -1, name);
@@ -2892,6 +2900,63 @@ test('native touch still owns balls and non-Windows cats, and respects edge lock
   r.window.NekoEdgePeekController = { shouldBlockReturnBallDrag: () => true };
   r.window.nekoPetDrag.start = () => { throw new Error('edge lock must block drag'); };
   assert.equal(native.touchDown(360, 260).stopped, true);
+});
+
+test('a fresh edge attachment lets all avatar providers start a second cat drag despite edge lock', () => {
+  for (const model of ['live2d', 'vrm', 'mmd', 'pngtuber']) {
+    const r = runtime({ model });
+    r.window.__NEKO_DESKTOP_RUNTIME__ = { platform: 'win32' };
+    r.sample();
+    const drag = installDragProducer(r, model, { fromCreation: true });
+    r.container.setAttribute('data-edge-peek-locked', 'true');
+    r.window.NekoCatArtInput = { canRedragDuringEdgeEntry: target => target === r.container };
+    drag.down(360, 260);
+    r.advance(20); drag.move(380, 240); r.frame(16);
+    assert.equal(r.container.getAttribute('data-dragging'), 'true', model);
+    drag.up();
+    if (model !== 'vrm') { r.frame(100); r.frame(100); }
+    assert.equal(r.container.getAttribute('data-dragging'), 'false', model);
+  }
+});
+
+test('a cat on a window edge can start a direct mouse or touch drag with edge locking enabled', () => {
+  for (const model of ['live2d', 'vrm', 'mmd', 'pngtuber']) {
+    for (const [mode, edge, visualClass] of [
+      ['desktop-window', 'left', 'is-cat1-desktop-window-edge-peeking'],
+      ['top-edge', 'top', 'is-cat1-desktop-window-top-edge-active'],
+    ]) {
+      for (const input of ['mouse', 'touch']) {
+        const r = runtime({ model });
+        r.window.__NEKO_DESKTOP_RUNTIME__ = { platform: 'win32' };
+        r.window.edgePeekLockEnabled = true;
+        r.sample();
+        const drag = installDragProducer(r, model, { fromCreation: true });
+        r.container.setAttribute('data-neko-goodbye-idle-appearance', 'cat');
+        r.container.toggleAttribute = (name, force) => {
+          if (force) r.container.setAttribute(name, '');
+          else r.container.removeAttribute(name);
+        };
+        vm.runInContext(fs.readFileSync(path.join(avatar, 'edge-peek-controller.js'), 'utf8'), r.context);
+        r.window.NekoEdgePeekController.begin({
+          button: r.button, container: r.container, mode, edge, phase: 'peeking',
+        });
+        r.button.classList.add(visualClass);
+        const label = `${model}/${mode}/${input}`;
+        if (input === 'mouse') drag.down(360, 260);
+        else drag.touchDown(360, 260);
+        assert.equal(r.container.style.cursor, 'grabbing', label);
+        r.advance(20);
+        if (input === 'mouse') drag.move(380, 240);
+        else drag.touchMove(380, 240);
+        r.frame(16);
+        assert.equal(r.container.getAttribute('data-dragging'), 'true', label);
+        if (input === 'mouse') drag.up();
+        else drag.touchUp();
+        if (model !== 'vrm') { r.frame(100); r.frame(100); }
+        assert.equal(r.container.getAttribute('data-dragging'), 'false', label);
+      }
+    }
+  }
 });
 
 test('actual return transitions still interrupt a throw even while drag clicks are suppressed', () => {
@@ -3605,6 +3670,7 @@ test('Playground yarn visual owns rotation and deformation while the positioning
   r.context._startNekoIdleCat1PlaygroundPhysics = () => {};
   Object.assign(r.context, {
     _NEKO_IDLE_CAT1_PLAYGROUND_YARN_BODY_MASS: 1,
+    _readNekoIdleCat1PlaygroundYarnMass: () => 1,
     _NEKO_IDLE_CAT1_PLAYGROUND_YARN_GROUND_DAMPING_AT_60HZ: 0.9,
     _NEKO_IDLE_CAT1_PLAYGROUND_YARN_VISIBLE_INSET_RATIOS: {},
     _NEKO_IDLE_CAT1_PLAYGROUND_YARN_BODY_COLLISION_INSET_RATIOS: {},

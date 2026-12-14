@@ -35,8 +35,7 @@ function isAvatarFramedSettingsWindowUrl(finalUrl) {
             || finalUrl.startsWith('/voice_identity')
             || finalUrl.startsWith('/memory_browser')
             || finalUrl.startsWith('/emote_maker')
-            // 主题工坊：本体页面，用与角色管理同尺寸的窗格打开（面板是宽屏双栏）。
-            || finalUrl.startsWith('/theme_studio')
+            || finalUrl.startsWith('/settings/theme-packages')
         );
 }
 
@@ -709,7 +708,45 @@ function finalizePopupClosedState(popup) {
 /**
  * 创建设置弹窗内容（通用）
  */
+// 设置弹窗用哪一套：'quick' 新的快捷面板，'legacy' 原来的多级菜单。
+// 新手教程（第三、四天那几幕）还在找、还在操作原来的侧面板（character-settings、animation-settings、
+// 间隔那几个），教程进行中照旧用原来那一套，等教程改到新界面再拿掉这条路
+function settingsPopupLayout() {
+    if (window.isInTutorial === true) return 'legacy';
+    return window.NekoAvatarMenu && typeof window.NekoAvatarMenu.buildQuickPanel === 'function' ? 'quick' : 'legacy';
+}
+
+// 弹窗是页面加载时建好的，教程可能晚于那时才开始（结束也一样）：每次打开前看一眼，套数不对就整个重建。
+// 原来那一套的侧面板挂在 body 上，按归属一并拆掉
+function isSettingsPopupLayoutStale(popup) {
+    return !!popup && !!popup.dataset.nekoSettingsLayout
+        && popup.dataset.nekoSettingsLayout !== settingsPopupLayout();
+}
+
+function syncSettingsPopupLayout(manager, prefix, popup) {
+    if (!isSettingsPopupLayoutStale(popup)) return;
+    if (popup.id) {
+        document.querySelectorAll(`[data-neko-sidepanel-owner="${popup.id}"]`).forEach((panel) => {
+            if (window.AvatarPopupUI && typeof window.AvatarPopupUI.unregisterSidePanel === 'function') {
+                window.AvatarPopupUI.unregisterSidePanel(panel);
+            }
+            panel.remove();
+        });
+    }
+    while (popup.firstChild) popup.removeChild(popup.firstChild);
+    createSettingsPopupContent(manager, prefix, popup);
+}
+
 function createSettingsPopupContent(manager, prefix, popup) {
+    // 首页用新的快捷面板（static/avatar/avatar-ui-menu.js）：喵能力、三行常用设置加一组磁贴，其余设置在「设置」窗口里。
+    // 没加载那个模块的页面、以及新手教程进行中，仍走下面原来的多级菜单（见 settingsPopupLayout）。
+    const layout = settingsPopupLayout();
+    popup.dataset.nekoSettingsLayout = layout;
+    if (layout === 'quick') {
+        window.NekoAvatarMenu.buildQuickPanel(manager, prefix, popup);
+        return;
+    }
+
     // 1. 对话设置按钮
     const chatSettingsBtn = manager._createSettingsMenuButton({
         label: window.t ? window.t('settings.toggles.chatSettings') : '对话设置',
@@ -1115,6 +1152,101 @@ function createCatSettingsSidePanel(manager, prefix, popup) {
         }
     });
 
+    // Yarn ball weight slider: physics mass of the Playground yarn ball, grouped
+    // with Gravity Cat. Applies live and persists through the playground state
+    // layer (localStorage), so a missing value keeps the original default mass.
+    const yarnMassHost = window.nekoIdleCat1Playground;
+    let syncYarnMassDisplay = null;
+    if (yarnMassHost && typeof yarnMassHost.getYarnMass === 'function'
+        && typeof yarnMassHost.setYarnMass === 'function') {
+        const yarnMassLabelText = window.t ? window.t('settings.toggles.yarnMass') : '毛线球重量';
+        const yarnMassWrap = document.createElement('div');
+        Object.assign(yarnMassWrap.style, {
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '4px',
+            padding: '6px 10px 4px',
+            userSelect: 'none',
+            WebkitUserSelect: 'none'
+        });
+
+        const yarnMassLabelRow = document.createElement('div');
+        Object.assign(yarnMassLabelRow.style, {
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            gap: '8px'
+        });
+
+        const yarnMassLabel = document.createElement('span');
+        yarnMassLabel.textContent = yarnMassLabelText;
+        yarnMassLabel.setAttribute('data-i18n', 'settings.toggles.yarnMass');
+        Object.assign(yarnMassLabel.style, {
+            fontSize: '12px',
+            color: 'var(--neko-popup-text, #333)',
+            flexShrink: '0'
+        });
+
+        const yarnMassValue = document.createElement('span');
+        Object.assign(yarnMassValue.style, {
+            fontSize: '12px',
+            color: 'var(--neko-popup-active, #2a7bc4)',
+            fontWeight: '500',
+            minWidth: '36px',
+            textAlign: 'right'
+        });
+
+        yarnMassLabelRow.appendChild(yarnMassLabel);
+        yarnMassLabelRow.appendChild(yarnMassValue);
+
+        const yarnMassSlider = document.createElement('input');
+        yarnMassSlider.type = 'range';
+        // Keep in sync with _NEKO_IDLE_CAT1_YARN_MASS_SETTING_MIN/MAX in idle-playground.js.
+        yarnMassSlider.min = '0.2';
+        yarnMassSlider.max = '5';
+        yarnMassSlider.step = '0.05';
+        yarnMassSlider.id = `${prefix}-yarn-mass`;
+        yarnMassSlider.setAttribute('aria-label', yarnMassLabelText);
+        yarnMassSlider.setAttribute('data-i18n-aria', 'settings.toggles.yarnMass');
+        Object.assign(yarnMassSlider.style, {
+            width: '100%',
+            margin: '0',
+            cursor: 'pointer',
+            accentColor: 'var(--neko-popup-accent, #44b7fe)'
+        });
+
+        syncYarnMassDisplay = () => {
+            const current = Number(yarnMassHost.getYarnMass());
+            yarnMassSlider.value = String(current);
+            yarnMassValue.textContent = current.toFixed(2);
+        };
+        yarnMassSlider.addEventListener('input', () => {
+            const next = Number(yarnMassHost.setYarnMass(Number.parseFloat(yarnMassSlider.value)));
+            yarnMassValue.textContent = next.toFixed(2);
+        });
+
+        yarnMassWrap.appendChild(yarnMassLabelRow);
+        yarnMassWrap.appendChild(yarnMassSlider);
+        container.appendChild(yarnMassWrap);
+        syncYarnMassDisplay();
+        // Another window may change the weight while this panel is open; the
+        // storage event only fires in the other windows, so re-read on it. The
+        // listener drops itself once the slider has left the document.
+        if (typeof window.addEventListener === 'function') {
+            const onYarnMassStorage = (event) => {
+                if (yarnMassSlider.isConnected === false) {
+                    window.removeEventListener('storage', onYarnMassStorage);
+                    return;
+                }
+                // Same key as the playground state layer; null means storage.clear().
+                const key = event ? event.key : null;
+                if (key !== null && key !== undefined && key !== 'neko.gravityCat.yarnMass') return;
+                syncYarnMassDisplay();
+            };
+            window.addEventListener('storage', onYarnMassStorage);
+        }
+    }
+
     // 双入口同步：弹层 DOM 在页面加载时只创建一次，桌面壳聚合设置页回写状态层后
     // （N.E.K.O.-PC petPreference 管线），复选框会停留在创建时的旧值。展开面板时
     // 重读三个 getter 再刷样式，保证两个入口看到同一份状态。
@@ -1140,6 +1272,7 @@ function createCatSettingsSidePanel(manager, prefix, popup) {
     const originalExpand = container._expand;
     container._expand = () => {
         syncCheckedStates();
+        if (syncYarnMassDisplay) syncYarnMassDisplay();
         originalExpand();
     };
 
@@ -3115,6 +3248,8 @@ function createSettingsToggleItem(manager, prefix, toggle) {
     });
     checkbox.setAttribute('aria-hidden', 'true');
     checkbox.setAttribute('tabindex', '-1');
+    // 这个开关是不是反着显示的（checked = 底层值取反）。弹窗打开时的同步逻辑按它对齐，不再写死在同步代码里。
+    checkbox.dataset.nekoInverted = toggle.inverted ? 'true' : 'false';
 
     if (toggle.id === 'merge-messages') {
         if (typeof window.mergeMessagesEnabled !== 'undefined') {
@@ -3682,8 +3817,8 @@ const AvatarPopupMixin = {
                                 windowName = 'neko_memory_browser';
                             } else if (typeof finalUrl === 'string' && finalUrl.startsWith('/emote_maker')) {
                                 windowName = 'neko_emote_maker';
-                            } else if (typeof finalUrl === 'string' && finalUrl.startsWith('/theme_studio')) {
-                                windowName = 'neko_theme_studio';
+                            } else if (typeof finalUrl === 'string' && finalUrl.startsWith('/settings/theme-packages')) {
+                                windowName = 'neko_theme_packages';
                             }
                             features = getAvatarNavigationWindowFeatures(finalUrl);
                         }
@@ -3719,6 +3854,10 @@ const AvatarPopupMixin = {
             return false;
         }
 
+        ManagerProto.isSettingsPopupLayoutStale = function (popup) {
+            return isSettingsPopupLayoutStale(popup);
+        };
+
         // 新增的核心方法
         ManagerProto.showPopup = function (buttonId, popup) {
             const isVisible = popup.style.display === 'flex' && !popup._hideTimeoutId;
@@ -3729,7 +3868,9 @@ const AvatarPopupMixin = {
                 window.dispatchEvent(new CustomEvent('neko-popup-opening'));
             }
 
-            if (isVisible) {
+            // 面板开着、但套数不对（开着的时候教程开始或结束了）：不关，按打开走一遍，重建内容并重新定位
+            const relayout = isVisible && buttonId === 'settings' && isSettingsPopupLayoutStale(popup);
+            if (isVisible && !relayout) {
                 if (isTutorialGuardedSettingsClose(buttonId)) return;
 
                 // 关闭弹窗
@@ -3775,6 +3916,7 @@ const AvatarPopupMixin = {
                 }
 
                 this.closeAllPopupsExcept(buttonId);
+                if (buttonId === 'settings') syncSettingsPopupLayout(this, prefix, popup);
                 // goodbye 隐藏路径（app-ui）会给弹窗 inline pointer-events:none!important，
                 // 返回路径负责成对清除；此处自愈兜底，与 display/opacity/visibility 的覆盖行为对齐
                 popup.style.removeProperty('pointer-events');
@@ -3809,8 +3951,10 @@ const AvatarPopupMixin = {
                                 topMargin: 8,
                                 gap: 8,
                                 // 移动端不为侧面板预留宽度：侧面板此时向下展开（goDown），
-                                // 右侧预留 320px 会让 opensLeft 误判把弹窗推出屏幕左缘
-                                sidePanelWidth: (buttonId === 'settings' || buttonId === 'agent')
+                                // 右侧预留 320px 会让 opensLeft 误判把弹窗推出屏幕左缘。
+                                // 快捷面板（data-nk-quick）没有侧面板，也不预留，否则她在屏幕中间时面板会被挤到她身上。
+                                sidePanelWidth: (buttonId === 'agent'
+                                    || (buttonId === 'settings' && !popup.querySelector('[data-nk-quick]')))
                                     && !(typeof window.isMobileWidth === 'function' && window.isMobileWidth()) ? 320 : 0
                             });
                             popup.dataset.opensLeft = String(!!(pos && pos.opensLeft));
@@ -3924,13 +4068,14 @@ const AvatarPopupMixin = {
             }
 
             const settingsItems = [
-                { id: 'api-keys', label: window.t ? window.t('settings.menu.apiKeys') : 'API密钥', labelKey: 'settings.menu.apiKeys', icon: '/static/icons/api_key_icon.png', action: 'navigate', url: '/api_key' },
+                { id: 'api-keys', label: window.t ? window.t('settings.menu.apiKeys') : 'AI 服务', labelKey: 'settings.menu.apiKeys', icon: '/static/icons/api_key_icon.png', action: 'navigate', url: '/api_key' },
             { id: 'voice-identity', label: window.t ? window.t('settings.menu.voiceIdentity') : '声纹身份', labelKey: 'settings.menu.voiceIdentity', icon: '/static/icons/voice_clone_icon.png', action: 'navigate', url: '/voice_identity' },
                 { id: 'memory', label: window.t ? window.t('settings.menu.memoryBrowser') : '记忆浏览', labelKey: 'settings.menu.memoryBrowser', icon: '/static/icons/memory_icon.png', action: 'navigate', url: '/memory_browser' },
-                // 主题工坊（本体内置功能）：配色、材质、聊天背景与按时段自动换主题。
-                { id: 'theme-studio', label: window.t ? window.t('settings.menu.themeStudio') : '主题工坊', labelKey: 'settings.menu.themeStudio', icon: '/static/icons/theme_studio_icon.png', action: 'navigate', url: '/theme_studio' },
             ];
 
+            if (document.getElementById('neko-theme-package')) {
+                settingsItems.push({ id: 'theme-packages', label: window.t ? window.t('themePackages.title') : '主题包', labelKey: 'themePackages.title', icon: '/static/favicon.ico', action: 'navigate', url: '/settings/theme-packages' });
+            }
             settingsItems.forEach(item => {
                 const menuItem = this._createMenuItem(item);
                 popup.appendChild(menuItem);
@@ -4205,3 +4350,16 @@ const AvatarPopupMixin = {
 };
 
 window.AvatarPopupMixin = AvatarPopupMixin;
+
+// 给「设置」窗口（avatar-ui-menu.js）用的两个零件：这两处的显示条件由后端状态决定，逻辑只留在本文件一份。
+window.NekoAvatarPopupParts = {
+    // 「保存截图到本地」：只在本机直连时显示，开关状态跟后端同步
+    attachScreenshotLocalSaveEntry(toggleItem) {
+        if (!toggleItem) return;
+        toggleItem.setAttribute(SCREENSHOT_LOCAL_SAVE_ENTRY_ATTR, '');
+        syncScreenshotLocalSaveEntry(toggleItem);
+        void refreshScreenshotLocalSaveToggles();
+    },
+    // 「声纹身份」：功能关闭且没有录过声纹时隐藏入口
+    hideVoiceIdentityEntryWhenDisabled: hideAvatarVoiceIdentityEntryWhenDisabled
+};

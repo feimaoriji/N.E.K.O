@@ -10,7 +10,7 @@ import os
 import re
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Callable, Type, Optional, Iterable, cast
+from typing import Any, Dict, List, Callable, Mapping, Type, Optional, Iterable, cast
 
 from plugin.logging_config import logger
 
@@ -63,6 +63,7 @@ from plugin.server.infrastructure.runtime_overrides import (
     get_runtime_override,
 )
 from plugin.core.state import state
+from plugin.core.status import notify_plugin_status_available
 from plugin.core.entry_points import normalize_plugin_entry_point
 from plugin._types.models import PluginMeta, PluginAuthor, PluginDependency
 from plugin._types.plugin_types import (
@@ -121,6 +122,9 @@ class PluginContext:
     sdk_conflicts_list: List[str]
     enabled: bool
     auto_start: bool
+    activation: str = "always"
+    idle_freeze_seconds: Optional[int] = None
+    runtime_timeout: Optional[float] = None
     python_requirements: List[str] = field(default_factory=list)
     python_requirement_paths: List[Path] = field(default_factory=list)
 
@@ -128,6 +132,19 @@ class PluginContext:
 def _extract_plugin_ui_config(conf: Dict[str, Any], *, plugin_id: str, logger: Any) -> Optional[Dict[str, Any]]:
     _ = logger
     return normalize_plugin_ui_manifest(conf, plugin_id=plugin_id)
+
+
+def _extract_plugin_service_config(conf: Dict[str, Any], pdata: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+    raw = pdata.get("service")
+    if not isinstance(raw, Mapping):
+        plugin_sec = conf.get("plugin")
+        raw = plugin_sec.get("service") if isinstance(plugin_sec, Mapping) else None
+    if not isinstance(raw, Mapping):
+        return None
+    return {
+        "enabled": parse_bool_config(raw.get("enabled"), default=False),
+        "websocket": parse_bool_config(raw.get("websocket"), default=False),
+    }
 
 
 # Mapping from (plugin_id, entry_id) -> actual python method name on the instance.
@@ -223,30 +240,70 @@ def is_builtin_plugin_dir(plugin_dir: Path) -> bool:
         return False
 
 
-def lock_dependencies_stale(plugin_dir: Path) -> bool:
+def lock_dependencies_stale(plugin_dir: Path, *, plugin_id: str | None = None) -> bool:
     """A lock-installed vendor/ made for another uv.lock, Python or platform.
 
     Its versions may still satisfy the declared requirements, so the missing
     check alone would list the plugin as stopped; the start gate refuses it
     and the plugin manager offers to install again, so the list says so too.
     """
-    from plugin.neko_plugin_cli.core.uv_lock_install import lock_install_applies, lock_vendor_stale
+    from plugin.neko_plugin_cli.core.uv_lock_install import lock_install_applies
 
     try:
-        return (
-            lock_install_applies(plugin_dir) and not is_builtin_plugin_dir(plugin_dir)
-            and lock_vendor_stale(plugin_dir)
-        )
+        if not (
+            lock_install_applies(plugin_dir)
+            and not is_builtin_plugin_dir(plugin_dir)
+        ):
+            return False
     except OSError:
         return False
+
+    try:
+        from plugin.server.application.plugin_lock_dependencies import dependencies_pending
+
+        return bool(dependencies_pending(plugin_dir, plugin_id=plugin_id))
+    except Exception:
+        return True
 
 
 def _plugin_vendor_path(toml_path: Path) -> Path:
     return toml_path.parent / "vendor"
 
 
-def _collect_plugin_python_requirement_paths(toml_path: Path) -> List[Path]:
+def _collect_plugin_python_requirement_paths(
+    toml_path: Path,
+    plugin_id: str | None = None,
+) -> List[Path]:
+    plugin_dir = toml_path.parent
     vendor_dir = _plugin_vendor_path(toml_path)
+    try:
+        from plugin.neko_plugin_cli.core.uv_lock_install import (
+            lock_install_applies,
+            lock_vendor_stale,
+        )
+        from plugin.server.application.plugin_lock_dependencies import (
+            dependencies_pending,
+            resolve_effective_vendor_dir,
+        )
+
+        if lock_install_applies(plugin_dir) and not is_builtin_plugin_dir(plugin_dir):
+            if lock_vendor_stale(plugin_dir):
+                if not dependencies_pending(plugin_dir, plugin_id=plugin_id):
+                    ext_vendor = resolve_effective_vendor_dir(plugin_dir, plugin_id=plugin_id)
+                    if (
+                        ext_vendor is not None
+                        and ext_vendor.resolve(strict=False) != vendor_dir.resolve(strict=False)
+                        and ext_vendor.is_dir()
+                    ):
+                        return [ext_vendor]
+                return []
+            if not dependencies_pending(plugin_dir, plugin_id=plugin_id):
+                ext_vendor = resolve_effective_vendor_dir(plugin_dir, plugin_id=plugin_id)
+                if ext_vendor is not None and ext_vendor.is_dir():
+                    return [ext_vendor]
+            return []
+    except (ImportError, OSError):
+        pass
     if vendor_dir.is_dir():
         return [vendor_dir]
     return []
@@ -940,6 +997,42 @@ def _remove_scanned_metadata(pid: str) -> None:
         state.invalidate_snapshot_cache("handlers")
 
 
+def _extract_plugin_toolbar_config(pdata: dict) -> Optional[Dict[str, Any]]:
+    """Normalize optional ``[plugin.toolbar]`` recommendations without failing plugin load."""
+    raw = pdata.get("toolbar")
+    if not isinstance(raw, Mapping):
+        return None
+    try:
+        from plugin.config.schema import PluginToolbarSchema
+
+        validated = PluginToolbarSchema.model_validate(dict(raw))
+        dumped = validated.model_dump(exclude_none=True)
+        return dumped or None
+    except Exception:
+        return None
+
+
+def _normalize_quick_action_config(raw: Any) -> Optional[Dict[str, Any]]:
+    """Serialize ``QuickActionConfig`` dataclasses or dicts to a bounded wire mapping."""
+    if raw is None:
+        return None
+    if isinstance(raw, Mapping):
+        icon_raw = raw.get("icon")
+        priority_raw = raw.get("priority", 0)
+    else:
+        icon_raw = getattr(raw, "icon", None)
+        priority_raw = getattr(raw, "priority", 0)
+    icon = icon_raw.strip() if isinstance(icon_raw, str) and icon_raw.strip() else None
+    try:
+        priority = int(priority_raw) if not isinstance(priority_raw, bool) else 0
+    except (TypeError, ValueError, OverflowError):
+        priority = 0
+    result: Dict[str, Any] = {"priority": priority}
+    if icon is not None:
+        result["icon"] = icon
+    return result
+
+
 def _build_plugin_meta(
     pid: str,
     pdata: dict,
@@ -951,6 +1044,7 @@ def _build_plugin_meta(
     dependencies: Optional[List[PluginDependency]] = None,
     input_schema: Optional[Dict[str, Any]] = None,
     plugin_ui: Optional[Dict[str, Any]] = None,
+    service_config: Optional[Dict[str, Any]] = None,
 ) -> PluginMeta:
     """Build PluginMeta centrally, removing disabled/normal duplication."""
     author_data = pdata.get("author")
@@ -1002,6 +1096,11 @@ def _build_plugin_meta(
     )
     if plugin_ui is not None:
         setattr(meta, "plugin_ui", plugin_ui)
+    toolbar_config = _extract_plugin_toolbar_config(pdata)
+    if toolbar_config is not None:
+        setattr(meta, "toolbar", toolbar_config)
+    if service_config is not None:
+        setattr(meta, "service", service_config)
     i18n_config = pdata.get("i18n")
     if not isinstance(i18n_config, dict):
         i18n_config = {}
@@ -1093,6 +1192,11 @@ def _entry_preview(pid: str, eid: str, event_meta: Any) -> Dict[str, Any]:
     meta_dict = getattr(event_meta, "metadata", None)
     if isinstance(meta_dict, dict) and "llm_result_fields" in meta_dict:
         preview["llm_result_fields"] = meta_dict["llm_result_fields"]
+    if bool(getattr(event_meta, "quick_action", False)):
+        preview["quick_action"] = True
+        qa_cfg = _normalize_quick_action_config(getattr(event_meta, "quick_action_config", None))
+        if qa_cfg is not None:
+            preview["quick_action_config"] = qa_cfg
     for name, value in unhandled_entry_contract_fields(event_meta, ENTRY_PROJECTION_SHAPED_FIELDS).items():
         preview[name] = _entry_mapping(value) if name in ENTRY_CONTRACT_MAPPING_FIELDS else value
     return preview
@@ -1511,9 +1615,25 @@ def _parse_single_plugin_config(
     enabled_val = True
     # 没写 plugin_runtime.auto_start 时默认关闭，和 PluginRuntimeSchema 一致。
     auto_start_val = False
+    activation_val = "always"
+    idle_freeze_seconds_val: Optional[int] = None
+    runtime_timeout_val: Optional[float] = None
     if isinstance(runtime_cfg, dict):
         enabled_val = parse_bool_config(runtime_cfg.get("enabled"), default=True)
         auto_start_val = parse_bool_config(runtime_cfg.get("auto_start"), default=False)
+        raw_activation = runtime_cfg.get("activation")
+        if isinstance(raw_activation, str):
+            norm_activation = raw_activation.strip().lower()
+            if norm_activation in {"always", "on_demand"}:
+                activation_val = norm_activation
+        raw_idle = runtime_cfg.get("idle_freeze_seconds")
+        if isinstance(raw_idle, int) and not isinstance(raw_idle, bool) and 10 <= raw_idle <= 86400:
+            idle_freeze_seconds_val = raw_idle
+        raw_timeout = runtime_cfg.get("timeout")
+        if isinstance(raw_timeout, (int, float)) and not isinstance(raw_timeout, bool):
+            t_float = float(raw_timeout)
+            if 0 < t_float <= 300.0:
+                runtime_timeout_val = t_float
 
     # Apply plugin_runtime_overrides.json user enablement written by plugin-manager
     # disable/enable buttons, with precedence manifest -> profile overlay ->
@@ -1563,7 +1683,7 @@ def _parse_single_plugin_config(
     dependencies = _parse_plugin_dependencies(conf, logger, pid)
     # Parse third-party Python runtime dependencies.
     python_requirements = _collect_plugin_python_requirements(conf, toml_path, logger, pid)
-    python_requirement_paths = _collect_plugin_python_requirement_paths(toml_path)
+    python_requirement_paths = _collect_plugin_python_requirement_paths(toml_path, plugin_id=pid)
     
     return PluginContext(
         pid=pid,
@@ -1578,6 +1698,9 @@ def _parse_single_plugin_config(
         sdk_conflicts_list=sdk_conflicts_list,
         enabled=enabled_val,
         auto_start=auto_start_val,
+        activation=activation_val,
+        idle_freeze_seconds=idle_freeze_seconds_val,
+        runtime_timeout=runtime_timeout_val,
         python_requirements=python_requirements,
         python_requirement_paths=python_requirement_paths,
     )
@@ -1746,10 +1869,12 @@ def _migrate_plugin_id(
     )
     
     # Update plugin_hosts.
+    notify_after_lock = False
     with state.acquire_plugin_hosts_write_lock():
         if old_pid in state.plugin_hosts:
             existing_host = state.plugin_hosts.pop(old_pid)
             state.plugin_hosts[new_pid] = existing_host
+            notify_after_lock = True
             if hasattr(existing_host, 'plugin_id'):
                 existing_host.plugin_id = new_pid
             logger.info("Plugin host moved from '{}' to '{}' in plugin_hosts", old_pid, new_pid)
@@ -1757,11 +1882,14 @@ def _migrate_plugin_id(
             # old_pid not in plugin_hosts; register the passed-in host under new_pid
             if host is not None:
                 state.plugin_hosts[new_pid] = host
+                notify_after_lock = True
                 if hasattr(host, 'plugin_id'):
                     host.plugin_id = new_pid
                 logger.warning("Plugin host for '{}' not found during migration; registered passed-in host under '{}'", old_pid, new_pid)
             else:
                 logger.warning("Plugin host for '{}' not found during migration and passed-in host is None; skipping host registration for '{}'", old_pid, new_pid)
+    if notify_after_lock:
+        notify_plugin_status_available()
     
     # Migrate downlink sender
     with state._plugin_downlink_senders_lock:
@@ -1815,6 +1943,7 @@ def _load_disabled_plugin(
         sdk_conflicts_list=ctx.sdk_conflicts_list,
         dependencies=ctx.dependencies,
         plugin_ui=_extract_plugin_ui_config(ctx.conf, plugin_id=ctx.pid, logger=logger),
+        service_config=_extract_plugin_service_config(ctx.conf, ctx.pdata),
     )
     
     resolved_id = register_plugin(
@@ -1899,6 +2028,7 @@ def _register_failed_plugin(
         sdk_conflicts_list=ctx.sdk_conflicts_list,
         dependencies=ctx.dependencies,
         plugin_ui=_extract_plugin_ui_config(ctx.conf, plugin_id=pid, logger=logger),
+        service_config=_extract_plugin_service_config(ctx.conf, ctx.pdata),
     )
 
     resolved_id = register_plugin(
@@ -2011,6 +2141,7 @@ def _load_adapter_plugin(
         sdk_conflicts_list=ctx.sdk_conflicts_list,
         dependencies=ctx.dependencies,
         plugin_ui=_extract_plugin_ui_config(ctx.conf, plugin_id=pid, logger=logger),
+        service_config=_extract_plugin_service_config(ctx.conf, ctx.pdata),
     )
     
     # Create process hosts.
@@ -2018,6 +2149,13 @@ def _load_adapter_plugin(
     try:
         logger.debug("Adapter {}: creating process host...", pid)
         host = process_host_factory(pid, entry, toml_path)
+        set_service_config = getattr(host, "set_service_config", None)
+        if callable(set_service_config):
+            svc_cfg = _extract_plugin_service_config(ctx.conf, ctx.pdata)
+            set_service_config(
+                enabled=bool(svc_cfg and svc_cfg.get("enabled")),
+                websocket=bool(svc_cfg and svc_cfg.get("websocket")),
+            )
         logger.info(
             "Adapter {}: process host created successfully (pid: {}, alive: {})",
             pid,
@@ -2029,6 +2167,7 @@ def _load_adapter_plugin(
         with state.acquire_plugin_hosts_write_lock():
             state.plugin_hosts[pid] = host
         state.invalidate_snapshot_cache("hosts")
+        notify_plugin_status_available()
         
     except (OSError, RuntimeError) as e:
         logger.error("Failed to start adapter process for {}: {}", pid, e, exc_info=True)
@@ -2302,7 +2441,10 @@ def load_plugins_from_roots(
         )
         if (unsatisfied_python_requirements and missing_dependencies_error_type(toml_path.parent) == (
             PYTHON_DEPENDENCIES_PENDING
-        )) or (not unsatisfied_python_requirements and lock_dependencies_stale(toml_path.parent)):
+        )) or (
+            not unsatisfied_python_requirements
+            and lock_dependencies_stale(toml_path.parent, plugin_id=pid)
+        ):
             logger.info(
                 "Plugin {}: Python dependencies not installed yet; they install from its uv.lock on first start: {}",
                 pid,
@@ -2423,6 +2565,13 @@ def load_plugins_from_roots(
             try:
                 logger.debug("Plugin {}: creating process host...", pid)
                 host = process_host_factory(pid, entry, toml_path)
+                set_service_config = getattr(host, "set_service_config", None)
+                if callable(set_service_config):
+                    svc_cfg = _extract_plugin_service_config(ctx.conf, ctx.pdata)
+                    set_service_config(
+                        enabled=bool(svc_cfg and svc_cfg.get("enabled")),
+                        websocket=bool(svc_cfg and svc_cfg.get("websocket")),
+                    )
                 logger.info(
                     "Plugin {}: process host created successfully (pid: {}, alive: {})",
                     pid,
@@ -2436,6 +2585,7 @@ def load_plugins_from_roots(
                     logger.debug("Updated host plugin_id to '{}'", pid)
                 
                 skip_register = False
+                notify_after_lock = False
                 with state.acquire_plugin_hosts_write_lock():
                     # Check existing entries to prevent duplicate registration.
                     if pid in state.plugin_hosts:
@@ -2455,6 +2605,7 @@ def load_plugins_from_roots(
                     if not skip_register:
                         # Register hosts.
                         state.plugin_hosts[pid] = host
+                        notify_after_lock = True
                         # Immediately verify registration succeeded.
                         registered_keys = list(state.plugin_hosts.keys())
                         logger.info(
@@ -2471,8 +2622,11 @@ def load_plugins_from_roots(
                             )
                             # Reregister hosts possibly cleared accidentally.
                             state.plugin_hosts[pid] = host
+                            notify_after_lock = True
                             logger.debug("Plugin {}: re-registered in plugin_hosts", pid)
 
+                if notify_after_lock:
+                    notify_plugin_status_available()
                 if skip_register:
                     _shutdown_host_safely(host, logger, pid)
                     continue
@@ -2510,6 +2664,7 @@ def load_plugins_from_roots(
             dependencies=dependencies,
             input_schema=getattr(cls, "input_schema", {}) or {"type": "object", "properties": {}},
             plugin_ui=_extract_plugin_ui_config(conf, plugin_id=pid, logger=logger),
+            service_config=_extract_plugin_service_config(conf, pdata),
         )
         
         # Verify plugin_hosts still contains the host before register_plugin.

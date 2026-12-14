@@ -134,46 +134,35 @@ class ForgetArchiveMixin:
             # facts. Otherwise a corrupt/transiently unreadable archive raises
             # only after facts.json has already been durably deleted, yielding
             # a permanent partial forget.
-            archive_path = self._facts_archive_path(lanlan_name)
-            archived: list = []
-            archive_exists = await _facts_facade.asyncio.to_thread(
-                os.path.exists, archive_path,
+            from memory.archive_shards import (
+                read_fact_archive_sync,
+                rewrite_fact_archive_sync,
             )
-            kept_archive: list = []
-            if archive_exists:
-                def _read_archive() -> object:
-                    with open(archive_path, encoding='utf-8') as f:
-                        return json.load(f)
-
-                try:
-                    archived = await _facts_facade.asyncio.to_thread(_read_archive)
-                except (json.JSONDecodeError, OSError) as exc:
-                    # Explicitly fail corrupt archives: silently skipping lets "fully deleted" responses
-                    # conceal copies still retrievable by BM25.
-                    raise RuntimeError(
-                        f"facts_archive unreadable during forget: {exc}"
-                    ) from exc
-                if not isinstance(archived, list):
-                    raise RuntimeError(
-                        "facts_archive is not a list during forget"
-                    )
-                removed_from_archive = [
-                    f for f in archived
-                    if (
-                        isinstance(f, dict)
-                        and entry_matches_subject(f, memory_subject)
-                    )
-                ]
-                kept_archive = [
-                    f for f in archived
-                    if not (
-                        isinstance(f, dict)
-                        and entry_matches_subject(f, memory_subject)
-                    )
-                ]
-                removed_archive = len(removed_from_archive)
 
             character_dir = self._character_dir(lanlan_name)
+            archive_path = self._facts_archive_path(lanlan_name)
+            try:
+                archived = await _facts_facade.asyncio.to_thread(
+                    read_fact_archive_sync,
+                    character_dir,
+                    strict=True,
+                    legacy_path=archive_path,
+                )
+            except RuntimeError as exc:
+                # Explicitly fail corrupt archives: silently skipping lets "fully deleted" responses
+                # conceal copies still retrievable by BM25.
+                raise RuntimeError(
+                    f"facts_archive unreadable during forget: {exc}"
+                ) from exc
+            removed_from_archive = [
+                f for f in archived
+                if (
+                    isinstance(f, dict)
+                    and entry_matches_subject(f, memory_subject)
+                )
+            ]
+            removed_archive = len(removed_from_archive)
+
             try:
                 removed_from_cold = [
                     f for f in await cold_store.aread_full(character_dir)
@@ -231,14 +220,31 @@ class ForgetArchiveMixin:
                     ) from exc
                 removed_archive += len(removed_from_cold)
             if removed_from_archive:
-                _facts_facade.assert_cloudsave_writable(
-                    self._config_manager,
-                    operation="save",
-                    target=f"memory/{lanlan_name}/facts_archive.json",
-                )
+                def _drop_subject_rows(rows: list[dict]) -> tuple[list[dict], bool]:
+                    kept = [
+                        f for f in rows
+                        if not (
+                            isinstance(f, dict)
+                            and entry_matches_subject(f, memory_subject)
+                        )
+                    ]
+                    return kept, len(kept) != len(rows)
+
+                def _assert_archive_writable(_path: str) -> None:
+                    _facts_facade.assert_cloudsave_writable(
+                        self._config_manager,
+                        operation="save",
+                        target=f"memory/{lanlan_name}/facts_archive.json",
+                    )
+
                 await _facts_facade.asyncio.to_thread(
-                    _facts_facade.atomic_write_json, archive_path, kept_archive,
-                    indent=2, ensure_ascii=False,
+                    rewrite_fact_archive_sync,
+                    character_dir,
+                    _drop_subject_rows,
+                    assert_writable=_assert_archive_writable,
+                    strict=True,
+                    legacy_path=archive_path,
+                    write_fn=_facts_facade.atomic_write_json,
                 )
 
             if removed:
@@ -269,8 +275,55 @@ class ForgetArchiveMixin:
         from memory import ensure_character_dir
         return os.path.join(ensure_character_dir(self._config_manager.memory_dir, name), 'facts_archive.json')
 
+    def _facts_archive_dir(self, name: str) -> str:
+        """Return the sharded searchable fact-archive directory for ``name``."""
+        from memory.archive_shards import fact_archive_dir
+        return fact_archive_dir(self._character_dir(name))
+
+    async def aone_shot_archive_migration(self, lanlan_name: str) -> bool:
+        """Migrate legacy flat ``facts_archive.json`` into sharded ``fact_archive/``.
+
+        Idempotent one-shot migration called at startup (symmetric with
+        ``ReflectionManager.aone_shot_archive_migration``). Failure logs and
+        keeps the legacy file intact so boot is never blocked.
+        """
+        from memory.archive_shards import migrate_fact_archive_to_shards_sync
+
+        def _migrate() -> tuple[bool, int, int]:
+            with self._get_lock(lanlan_name):
+                _facts_facade.assert_cloudsave_writable(
+                    self._config_manager,
+                    operation="archive",
+                    target=f"memory/{lanlan_name}/facts_archive.json",
+                )
+                return migrate_fact_archive_to_shards_sync(
+                    self._character_dir(lanlan_name),
+                    legacy_path=self._facts_archive_path(lanlan_name),
+                )
+
+        async with self._get_persist_alock(lanlan_name):
+            try:
+                migrated, n_entries, n_shards = await _facts_facade.asyncio.to_thread(_migrate)
+            except MaintenanceModeError as exc:
+                _facts_facade.logger.debug(
+                    f"[FactStore] {lanlan_name}: 维护态跳过旧 facts_archive 分片迁移: {exc}"
+                )
+                return False
+            except Exception as exc:
+                _facts_facade.logger.warning(
+                    f"[FactStore] {lanlan_name}: 旧 facts_archive 迁移失败 (保留原文件 fallback): {exc}"
+                )
+                return False
+        if migrated:
+            _facts_facade.logger.info(
+                f"[FactStore] {lanlan_name}: 旧 facts_archive 迁移完成 ({n_entries} 条 → {n_shards} 分片)"
+            )
+        return migrated
+
     def _load_archived_speaker_trust_signal_facts(self, name: str) -> list[dict]:
         """Strictly load archived and cold rows carrying issued trust signals (cold ones as stubs)."""
+        from memory.archive_shards import read_fact_archive_sync
+
         try:
             cold = [
                 dict(row) for row in self._cold_fact_stubs(name)
@@ -280,17 +333,17 @@ class ForgetArchiveMixin:
             raise RuntimeError(f"cold facts unreadable during trust replay: {exc}") from exc
         cold_identities = {_fact_scoped_identity(row) for row in cold}
         archive_path = self._facts_archive_path(name)
-        if not os.path.exists(archive_path):
-            return cold
         try:
-            with open(archive_path, encoding='utf-8') as fh:
-                archived = json.load(fh)
-        except (json.JSONDecodeError, UnicodeDecodeError, OSError) as exc:
+            archived = read_fact_archive_sync(
+                self._character_dir(name),
+                strict=True,
+                identity_fn=_fact_scoped_identity,
+                legacy_path=archive_path,
+            )
+        except RuntimeError as exc:
             raise RuntimeError(
                 f"facts_archive unreadable during trust replay: {exc}"
             ) from exc
-        if not isinstance(archived, list):
-            raise RuntimeError("facts_archive is not a list during trust replay")
         return [
             dict(row)
             for row in archived
@@ -386,6 +439,7 @@ class ForgetArchiveMixin:
         expected_losers: dict[tuple[object, str, str, str], dict] | None = None,
         archive_check: Callable[[list, list], bool] | None = None,
         archived_at: str | None = None,
+        _persist_lock_held: bool = False,
     ) -> int:
         """Move trust/dedup losers into cold storage with a cold-first two-file commit.
 
@@ -410,7 +464,11 @@ class ForgetArchiveMixin:
             raise ValueError("loser snapshots must match archive specs")
         if set(survivor_updates) != set(expected_survivors):
             raise ValueError("survivor updates require matching expected snapshots")
-        async with self._get_persist_alock(name):
+        persist_context = (
+            nullcontext()
+            if _persist_lock_held else self._get_persist_alock(name)
+        )
+        async with persist_context:
             def _archive() -> int:
                 with self._get_lock(name):
                     _facts_facade.assert_cloudsave_writable(
@@ -513,21 +571,20 @@ class ForgetArchiveMixin:
                             "fact arbitration loser mismatch: "
                             + ",".join(map(str, sorted(stale_losers)))
                         )
+                    from memory.archive_shards import read_fact_archive_sync
+
                     archive_path = self._facts_archive_path(name)
-                    archived: list[dict] = []
-                    if os.path.exists(archive_path):
-                        try:
-                            with open(archive_path, encoding='utf-8') as fh:
-                                data = json.load(fh)
-                        except (json.JSONDecodeError, UnicodeDecodeError, OSError) as exc:
-                            raise RuntimeError(
-                                f"facts_archive unreadable during arbitration: {exc}"
-                            ) from exc
-                        if not isinstance(data, list):
-                            raise RuntimeError(
-                                "facts_archive is not a list during arbitration"
-                            )
-                        archived = data
+                    try:
+                        archived = read_fact_archive_sync(
+                            self._character_dir(name),
+                            strict=True,
+                            identity_fn=_fact_scoped_identity,
+                            legacy_path=archive_path,
+                        )
+                    except RuntimeError as exc:
+                        raise RuntimeError(
+                            f"facts_archive unreadable during arbitration: {exc}"
+                        ) from exc
                     if archive_check is not None and not archive_check(archived, facts):
                         raise RuntimeError("fact arbitration archive check failed")
                     now_iso = archived_at or datetime.now().isoformat()
@@ -644,13 +701,15 @@ class ForgetArchiveMixin:
                     facts = self._facts.get(name, [])
                     # A copy restored earlier may itself have aged into the
                     # archive or gone cold since; it still counts as restored.
+                    from memory.archive_shards import read_fact_archive_sync
+
                     archive_path = self._facts_archive_path(name)
-                    archived: list = []
-                    if os.path.exists(archive_path):
-                        with open(archive_path, encoding='utf-8') as fh:
-                            archived = json.load(fh)
-                        if not isinstance(archived, list):
-                            raise RuntimeError('facts_archive is not a list during restore')
+                    archived = read_fact_archive_sync(
+                        self._character_dir(name),
+                        strict=True,
+                        identity_fn=_fact_scoped_identity,
+                        legacy_path=archive_path,
+                    )
                     already = {
                         row.get('restored_from')
                         for row in [*facts, *archived, *self._cold_fact_stubs(name)]
@@ -713,7 +772,7 @@ class ForgetArchiveMixin:
                 )
 
     def _migrate_cold_rows_locked(self, name: str) -> int | None:
-        """Move demoted rows still in facts_archive.json into cold storage. Caller holds the fact lock.
+        """Move demoted rows still in fact archive files into cold storage. Caller holds the fact lock.
 
         Rows demoted before cold storage existed (arbitration losers, archived
         group subjects) and rows a cloud save brought back after they went cold
@@ -722,29 +781,42 @@ class ForgetArchiveMixin:
         how many rows left the archive, or None when either store is unreadable
         (nothing changes then).
         """
+        from memory.archive_shards import (
+            fact_archive_file_paths,
+            read_fact_archive_sync,
+            rewrite_fact_archive_sync,
+        )
+
         archive_path = self._facts_archive_path(name)
-        if not os.path.exists(archive_path):
+        directory = self._character_dir(name)
+        if not fact_archive_file_paths(directory, legacy_path=archive_path):
             return 0
         try:
-            with open(archive_path, encoding='utf-8') as fh:
-                archived = json.load(fh)
-        except (json.JSONDecodeError, UnicodeDecodeError, OSError) as exc:
+            archived = read_fact_archive_sync(
+                directory,
+                strict=True,
+                legacy_path=archive_path,
+            )
+        except RuntimeError as exc:
             _facts_facade.logger.warning(f"[FactStore] {name}: 读取归档文件失败，跳过冷存迁移: {exc}")
             return None
-        if not isinstance(archived, list):
-            return None
-        directory = self._character_dir(name)
         try:
             cold = self._cold_identities(name)
         except cold_store.ColdStoreUnreadable as exc:
             _facts_facade.logger.warning(f"[FactStore] {name}: 读取冷存失败，跳过冷存迁移: {exc}")
             return None
         moving = [row for row in archived if _is_cold_row(row)]
-        staying = [
-            row for row in archived
-            if not _is_cold_row(row) and _fact_scoped_identity(row) not in cold
-        ]
-        if len(staying) == len(archived):
+        moving_identities = {
+            ident
+            for row in moving
+            if (ident := _fact_scoped_identity(row)) is not None
+        }
+        cold_or_moving = cold | moving_identities
+        removed_count = sum(
+            1 for row in archived
+            if _is_cold_row(row) or _fact_scoped_identity(row) in cold_or_moving
+        )
+        if removed_count == 0:
             return 0
         _facts_facade.assert_cloudsave_writable(
             self._config_manager,
@@ -752,11 +824,28 @@ class ForgetArchiveMixin:
             target=f"memory/{name}/{cold_store.FACT_COLD_DIRNAME}",
         )
         cold_store.append(directory, moving, identity=_fact_scoped_identity)
-        _facts_facade.atomic_write_json(archive_path, staying, indent=2, ensure_ascii=False)
-        _facts_facade.logger.info(
-            f"[FactStore] {name}: {len(archived) - len(staying)} 条降级事实从归档挪进冷存"
+
+        def _strip_cold(rows: list[dict]) -> tuple[list[dict], bool]:
+            kept = [
+                row for row in rows
+                if not (
+                    isinstance(row, dict)
+                    and (_is_cold_row(row) or _fact_scoped_identity(row) in cold_or_moving)
+                )
+            ]
+            return kept, len(kept) != len(rows)
+
+        rewrite_fact_archive_sync(
+            directory,
+            _strip_cold,
+            strict=True,
+            legacy_path=archive_path,
+            write_fn=_facts_facade.atomic_write_json,
         )
-        return len(archived) - len(staying)
+        _facts_facade.logger.info(
+            f"[FactStore] {name}: {removed_count} 条降级事实从归档挪进冷存"
+        )
+        return removed_count
 
     def _archive_matching_facts_locked(
         self,
@@ -771,6 +860,12 @@ class ForgetArchiveMixin:
 
         Caller holds ``self._get_lock(name)``.
         """
+        from memory.archive_shards import (
+            ShardCorruptError,
+            append_fact_archive_sync,
+            read_fact_archive_sync,
+        )
+
         _facts_facade.assert_cloudsave_writable(
             self._config_manager,
             operation="archive",
@@ -785,25 +880,32 @@ class ForgetArchiveMixin:
                 active.append(f)
         if not to_archive:
             return 0
-        # Append to archive file.
         archive_path = self._facts_archive_path(name)
-        existing_archive: list[dict] = []
+        directory = self._character_dir(name)
         if os.path.exists(archive_path):
             try:
-                with open(archive_path, encoding='utf-8') as fh:
-                    data = json.load(fh)
-                if isinstance(data, list):
-                    existing_archive = data
-            except (json.JSONDecodeError, OSError) as e:
+                read_fact_archive_sync(
+                    directory,
+                    strict=True,
+                    legacy_path=archive_path,
+                )
+            except RuntimeError as e:
                 # Corrupt archive -> abort this archive attempt, avoiding overwrite/data loss.
                 _facts_facade.logger.warning(f"[FactStore] {name}: 读取归档文件失败，跳过本次归档: {e}")
                 return 0
         archive_copies = [transform(f) for f in to_archive] if transform is not None else to_archive
-        # Idempotently merge appends by ID: after partial commit (archive succeeded, facts.json failed),
-        # next archive resubmits the same facts; extend would leave two permanent
-        # archive copies. Also repair historical on-disk duplicates.
-        existing_archive = _merge_archive_entries(existing_archive, archive_copies)
-        _facts_facade.atomic_write_json(archive_path, existing_archive, indent=2, ensure_ascii=False)
+        # Append into today's sharded archive file (O(today) instead of rewriting all history).
+        # Idempotent by scoped identity within today's shard on partial-commit retries.
+        try:
+            append_fact_archive_sync(
+                directory,
+                archive_copies,
+                identity_fn=_fact_scoped_identity,
+                write_fn=_facts_facade.atomic_write_json,
+            )
+        except (ShardCorruptError, OSError) as e:
+            _facts_facade.logger.warning(f"[FactStore] {name}: 归档失败（写入分片异常），跳过本次归档: {e}")
+            return 0
         # Two-file commit order is always archive then facts.json: interruption leaves
         # both copies (duplicates converged by load_facts_full ID deduplication and next archive's
         # idempotent ID append), rather than neither (permanent archived-fact loss, including daily
@@ -1052,27 +1154,28 @@ class ForgetArchiveMixin:
                     )
                     return None
                 to_archive.append(f)
+            from memory.archive_shards import (
+                read_fact_archive_sync,
+                rewrite_fact_archive_sync,
+            )
+
             archive_path = self._facts_archive_path(name)
-            existing_archive: list[dict] = []
-            if os.path.exists(archive_path):
-                try:
-                    with open(archive_path, encoding='utf-8') as fh:
-                        data = json.load(fh)
-                    if not isinstance(data, list):
-                        _facts_facade.logger.warning(
-                            f"[FactStore] {name}: 归档文件顶层不是列表，"
-                            "中止本轮 subject 归档"
-                        )
-                        return None
-                    existing_archive = data
-                except (json.JSONDecodeError, OSError) as e:
-                    # Corrupt archives return abort (None), not ordinary zero, telling
-                    # caller to skip reflection/persona too; otherwise repeated failures permanently
-                    # split the subject into active facts but archived higher layers.
-                    _facts_facade.logger.warning(
-                        f"[FactStore] {name}: 读取归档文件失败，中止本轮 subject 归档: {e}"
-                    )
-                    return None
+            directory = self._character_dir(name)
+            try:
+                existing_archive = read_fact_archive_sync(
+                    directory,
+                    strict=True,
+                    identity_fn=_fact_scoped_identity,
+                    legacy_path=archive_path,
+                )
+            except RuntimeError as e:
+                # Corrupt archives return abort (None), not ordinary zero, telling
+                # caller to skip reflection/persona too; otherwise repeated failures permanently
+                # split the subject into active facts but archived higher layers.
+                _facts_facade.logger.warning(
+                    f"[FactStore] {name}: 读取归档文件失败，中止本轮 subject 归档: {e}"
+                )
+                return None
             # Same-subject rows already archived by absorbed shrinkage leave for
             # cold storage too, removed from recall together with active rows.
             # (The migration above already moved every marked row.)
@@ -1092,18 +1195,26 @@ class ForgetArchiveMixin:
                 stamped.append(copy)
             try:
                 cold_store.append(
-                    self._character_dir(name), stamped, identity=_fact_scoped_identity,
+                    directory, stamped, identity=_fact_scoped_identity,
                 )
             except cold_store.ColdStoreUnreadable as e:
                 _facts_facade.logger.warning(f"[FactStore] {name}: 读取冷存失败，中止本轮 subject 归档: {e}")
                 return None
             try:
                 if from_archive:
-                    leaving = {id(f) for f in from_archive}
-                    _facts_facade.atomic_write_json(
-                        archive_path,
-                        [f for f in existing_archive if id(f) not in leaving],
-                        indent=2, ensure_ascii=False,
+                    def _drop_archived_subject(rows: list[dict]) -> tuple[list[dict], bool]:
+                        kept = [
+                            row for row in rows
+                            if not (isinstance(row, dict) and entry_matches_subject(row, subject))
+                        ]
+                        return kept, len(kept) != len(rows)
+
+                    rewrite_fact_archive_sync(
+                        directory,
+                        _drop_archived_subject,
+                        strict=True,
+                        legacy_path=archive_path,
+                        write_fn=_facts_facade.atomic_write_json,
                     )
                 if to_archive:
                     active = [f for f in facts if id(f) not in {id(x) for x in to_archive}]
@@ -1222,3 +1333,151 @@ class ForgetArchiveMixin:
             self._restore_subject_facts, name, subject, restored_at_iso,
             archived_after_iso,
         )
+
+    # ── archived-fact embeddings ─────────────────────────────────────
+    #
+    # Reflection synthesis ranks archived facts too (``aload_facts_full``)
+    # and only uses rows whose vector is valid for the current model id.
+    # The embedding worker therefore re-embeds archived rows as well; these
+    # two methods are its collect / apply halves, the same shape as the
+    # shared-experience store's ``aembedding_backlog`` / ``aapply_embeddings``.
+
+    def archived_embedding_backlog(
+        self, name: str, model_id: str, budget: int, *, clean_signature: tuple | None = None,
+    ) -> tuple[list[str], tuple | None]:
+        """Texts of archived (non-cold) facts lacking a valid vector, and the archive's signature.
+
+        The signature is every archive file with its mtime and size, or None
+        when the read was incomplete or there is no archive. ``clean_signature``
+        is the signature an earlier call returned while finding no backlog for
+        the same ``model_id``: while every file keeps its version, nothing can
+        have become stale, so the files are not read again. An unreadable file
+        raises (``RuntimeError``) instead of reading as "nothing stale", so a
+        caller never marks a partly read archive as clean.
+        """
+        from memory._embeddings.schema import is_cached_embedding_valid
+        from memory.archive_shards import fact_archive_file_paths, read_fact_archive_sync
+        from memory.long_term_sync import consistent_view_read
+
+        char_dir = self._character_dir(name)
+        archive_path = self._facts_archive_path(name)
+        # Taken before reading: a write during the read changes it, so the
+        # caller never caches a signature older than what it saw.
+        signature = _archive_signature(fact_archive_file_paths(char_dir, legacy_path=archive_path))
+        if not signature or budget <= 0:
+            return [], None
+        if clean_signature is not None and signature == clean_signature:
+            return [], signature
+        # consistent_view_read refuses (LongTermMemoryRecoveryRequired) while a
+        # long-term snapshot commit or recovery owns the character's files.
+        with consistent_view_read(archive_path):
+            rows = read_fact_archive_sync(
+                char_dir,
+                strict=True,
+                identity_fn=_fact_scoped_identity,
+                legacy_path=archive_path,
+            )
+        texts: list[str] = []
+        seen: set[str] = set()
+        for row in rows:
+            if len(texts) >= budget:
+                break
+            if not isinstance(row, dict) or _is_cold_row(row):
+                continue
+            text = row.get('text')
+            if not isinstance(text, str) or not text.strip() or text in seen:
+                continue
+            if is_cached_embedding_valid(row, text, model_id):
+                continue
+            seen.add(text)
+            texts.append(text)
+        return texts, signature
+
+    async def aarchived_embedding_backlog(
+        self, name: str, model_id: str, budget: int, *, clean_signature: tuple | None = None,
+    ) -> tuple[list[str], tuple | None]:
+        return await _facts_facade.asyncio.to_thread(
+            self.archived_embedding_backlog, name, model_id, budget, clean_signature=clean_signature,
+        )
+
+    def apply_archived_embeddings(
+        self, name: str, vectors: dict, model_id: str, limit: int,
+    ) -> int:
+        """Stamp archived facts whose current text was embedded; returns how many rows.
+
+        Reloads every archive file under the fact lock and stamps every row
+        that still lacks a valid vector and still carries an embedded text.
+        ``limit`` bounds the distinct texts used (the collect phase's share of
+        the budget, which is counted in distinct texts), not the rows: one
+        fact stored twice (legacy flat file and a shard) or many rows sharing a
+        wording all get the one vector in the same pass. A shard that cannot be
+        read is left alone.
+        """
+        from memory._embeddings.schema import is_cached_embedding_valid, stamp_embedding_fields
+        from memory.archive_shards import rewrite_fact_archive_sync
+        from memory.long_term_sync import consistent_view_read
+
+        touched = 0
+        used: set[str] = set()
+
+        def _stamp(rows: list) -> tuple[list, bool]:
+            nonlocal touched
+            changed = False
+            for row in rows:
+                if not isinstance(row, dict) or _is_cold_row(row):
+                    continue
+                text = row.get('text')
+                if not isinstance(text, str) or vectors.get(text) is None:
+                    continue
+                if text not in used and len(used) >= limit:
+                    continue
+                if is_cached_embedding_valid(row, text, model_id):
+                    continue
+                stamp_embedding_fields(row, vectors[text], text, model_id)
+                used.add(text)
+                touched += 1
+                changed = True
+            return rows, changed
+
+        def _assert_writable(_path: str) -> None:
+            _facts_facade.assert_cloudsave_writable(
+                self._config_manager,
+                operation="save",
+                target=f"memory/{name}/facts_archive.json",
+            )
+
+        archive_path = self._facts_archive_path(name)
+        with self._get_lock(name):
+            # Like every other fact reader / writer: never rewrite the archive
+            # while a long-term snapshot commit or recovery owns these files.
+            with consistent_view_read(archive_path):
+                rewrite_fact_archive_sync(
+                    self._character_dir(name),
+                    _stamp,
+                    assert_writable=_assert_writable,
+                    strict=False,
+                    legacy_path=archive_path,
+                    write_fn=_facts_facade.atomic_write_json,
+                )
+        return touched
+
+    async def aapply_archived_embeddings(
+        self, name: str, vectors: dict, model_id: str, limit: int,
+    ) -> int:
+        # Lock order is persist -> fact everywhere (see aforget_subject).
+        async with self._get_persist_alock(name):
+            return await _facts_facade.asyncio.to_thread(
+                self.apply_archived_embeddings, name, vectors, model_id, limit,
+            )
+
+
+def _archive_signature(paths: list[str]) -> tuple:
+    """Each archive file with its mtime and size; files gone meanwhile are left out."""
+    entries = []
+    for path in paths:
+        try:
+            stat = os.stat(path)
+        except OSError:
+            continue
+        entries.append((os.path.abspath(path), stat.st_mtime_ns, stat.st_size))
+    return tuple(sorted(entries))

@@ -267,6 +267,71 @@ const nekopowerAskBlockSchema = z.object({
   noNote: z.boolean().optional(),
 });
 
+export const powerDetailRefSchema = z.object({
+  page: z.enum(['commission', 'familiar', 'plugin']),
+  commission: z.string().min(1).optional(),
+  familiar: z.string().min(1).optional(),
+  plugin: z.string().min(1).optional(),
+  project: z.string().min(1).optional(),
+  tab: z.enum([
+    'overview', 'trace', 'diff', 'plan', 'artifacts',
+    'familiars', 'activity', 'rules', 'notes', 'reviews', 'preferences',
+  ]).optional(),
+});
+
+export interface UiNoticeNode {
+  key?: string;
+  params?: Record<string, unknown>;
+  fallback?: string;
+  parts?: Array<string | UiNoticeNode>;
+  prefix_text?: string;
+  has_prefix?: boolean;
+  joiner?: string;
+}
+
+export const uiNoticeNodeSchema: z.ZodType<UiNoticeNode> = z.lazy(() =>
+  z.object({
+    key: z.string().optional(),
+    params: z.record(z.string(), z.unknown()).optional(),
+    fallback: z.string().optional(),
+    parts: z.array(z.union([z.string(), uiNoticeNodeSchema])).optional(),
+    prefix_text: z.string().optional(),
+    has_prefix: z.boolean().optional(),
+    joiner: z.string().optional(),
+  }),
+);
+
+export const taskOutcomeBlockSchema = z.object({
+  type: z.literal('task_outcome'),
+  commissionId: z.string().min(1),
+  status: z.enum(['completed', 'failed', 'blocked', 'cancelled']),
+  title: z.string().min(1),
+  familiar: z.object({
+    title: z.string().min(1),
+    preset: z.string().optional(),
+    level: z.number().int().nonnegative().optional(),
+    leveled: z.boolean().optional(),
+    reached: z.number().int().positive().nullable().optional(),
+  }).optional(),
+  highlights: z.array(z.string().min(1)).max(3).optional(),
+  errorPreview: z.string().optional(),
+  uiNotice: uiNoticeNodeSchema.optional(),
+  artifacts: z.array(z.object({
+    url: z.string().min(1),
+    caption: z.string().optional(),
+    mime: z.string().optional(),
+  })).max(4).optional(),
+  detailRef: powerDetailRefSchema,
+}).superRefine((block, ctx) => {
+  if (block.detailRef.page === 'commission' && !block.detailRef.commission) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['detailRef', 'commission'],
+      message: 'detailRef.commission is required when detailRef.page is "commission"',
+    });
+  }
+});
+
 export const messageBlockSchema = z.discriminatedUnion('type', [
   textBlockSchema,
   // A sent voice message. The recording itself is not stored; audioUrl is an
@@ -286,6 +351,7 @@ export const messageBlockSchema = z.discriminatedUnion('type', [
   musicRecommendationBlockSchema,
   proactiveRecommendationBlockSchema,
   nekopowerAskBlockSchema,
+  taskOutcomeBlockSchema,
 ]);
 
 const turnIdSchema = z.preprocess((value) => {
@@ -328,6 +394,7 @@ export const chatMessageSchema = z.object({
   time: z.string(),
   createdAt: z.number().finite().optional(),
   turnId: turnIdSchema,
+  spokenStreamText: z.string().optional(),
   avatarLabel: z.string().optional(),
   avatarUrl: z.string().optional(),
   blocks: z.array(messageBlockSchema),
@@ -398,7 +465,11 @@ export const chatWindowPropsSchema = z.object({
   compactMinimizeCancelSeq: z.number().int().nonnegative().optional(),
   compactChatState: compactChatStateSchema.optional(),
   onCompactChatStateChange: hostCallback([compactChatStateSchema]).optional(),
-  onCompactMinimizeRequest: hostCallback([]).optional(),
+  onCompactMinimizeRequest: hostCallback([], z.union([z.boolean(), z.void()])).optional(),
+  // 小球换回条时，宿主把小球钉在原地（视口里的中心 x / y）；条从这颗球开始放线，画好第一帧后回调宿主拿掉它。
+  // seq 每次展开递增：同一处位置再展开一次也认得出是新的一次。
+  compactUnfoldFrom: z.object({ x: z.number(), y: z.number(), seq: z.number() }).nullable().optional(),
+  onCompactUnfoldPainted: hostCallback([]).optional(),
   translateEnabled: z.boolean().optional(),
   translateButtonLabel: z.string().optional(),
   translateButtonAriaLabel: z.string().optional(),
@@ -423,7 +494,8 @@ export const chatWindowPropsSchema = z.object({
   // 每点一次截图就往 window 抛一个未捕获错误（debug-health.js 的全局 error 计数会跟着涨）。
   onComposerScreenshot: hostCallback([], z.unknown()).optional(),
   onComposerRemoveAttachment: hostCallback([z.string()]).optional(),
-  onComposerSubmit: hostCallback([composerSubmitSchema]).optional(),
+  // 宿主把发送结果交回来：false（或兑现为 false 的 Promise）表示没发出去
+  onComposerSubmit: hostCallback([composerSubmitSchema], z.unknown()).optional(),
   onAvatarInteraction: hostCallback([avatarInteractionPayloadSchema]).optional(),
   onAvatarToolStateChange: hostCallback([avatarToolStatePayloadSchema]).optional(),
   onJukeboxClick: hostCallback([]).optional(),
@@ -431,7 +503,8 @@ export const chatWindowPropsSchema = z.object({
   onExportConversationClick: hostCallback([]).optional(),
   onTranslateToggle: hostCallback([]).optional(),
   onGalgameModeToggle: hostCallback([]).optional(),
-  onGalgameOptionSelect: hostCallback([galgameOptionSchema]).optional(),
+  // 和 onComposerSubmit 一样：宿主把这句发没发出去交回来
+  onGalgameOptionSelect: hostCallback([galgameOptionSchema], z.unknown()).optional(),
   onTheaterSubmit: hostCallback([z.string()]).optional(),
   onTheaterSuggestedInputSelect: hostCallback([z.string()]).optional(),
   onTheaterEnd: hostCallback([]).optional(),
@@ -444,11 +517,29 @@ export const chatWindowPropsSchema = z.object({
     // 任意 z.string() 会让 zod 验证变松。
     [choiceOptionSchema, choicePromptSourceSchema],
   ).optional(),
+  // 打开使魔详文（桥接至 AgentHUD.openPowerWindow，严禁走 openExternalUrl）。
+  // 必须在 schema 显式声明，否则 z.object().parse() 会默认 strip 未知键。
+  onOpenPowerDetail: hostCallback([powerDetailRefSchema]).optional(),
+  onMiniGameLaunch: hostCallback([z.enum(['soccer', 'badminton', 'air_basketball', 'drawing_guess'])]).optional(),
+  onWatchTogetherLaunch: hostCallback([z.object({
+    mode: z.enum(['open', 'prepare', 'discover']),
+    url: z.string().optional(),
+    topic: z.string().optional(),
+  })]).optional(),
 });
+
+export type MiniGameLaunchType = 'soccer' | 'badminton' | 'air_basketball' | 'drawing_guess';
+export type WatchTogetherLaunchRequest = {
+  mode: 'open' | 'prepare' | 'discover';
+  url?: string;
+  topic?: string;
+};
 
 export type ChatMessageRole = z.infer<typeof chatMessageSchema>['role'];
 export type MessageAction = z.infer<typeof messageActionSchema>;
 export type TextBlock = z.infer<typeof textBlockSchema>;
+export type PowerDetailRef = z.infer<typeof powerDetailRefSchema>;
+export type TaskOutcomeBlock = z.infer<typeof taskOutcomeBlockSchema>;
 export type ImageBlock = z.infer<typeof imageBlockSchema>;
 export type LinkBlock = z.infer<typeof linkBlockSchema>;
 export type StatusBlock = z.infer<typeof statusBlockSchema>;
@@ -490,7 +581,7 @@ export function isDirectScreenObservation(block: MessageBlock): boolean {
 }
 
 export function hasVisibleMessageContent(message: ChatMessage): boolean {
-  return message.blocks.length === 0 || !!message.actions?.length || message.blocks.some(block =>
+  return !!message.actions?.length || message.blocks.some(block =>
     block.type !== 'proactive_recommendation'
       || (hasProactiveRecommendationContent(block) && !isDirectScreenObservation(block)));
 }
@@ -577,7 +668,7 @@ function reportInvalidChatMessage(raw: unknown, index: number, error: z.ZodError
 // turnId is left out on purpose: screen visibility hides assistant messages by
 // turn, so dropping it could show a message that should stay hidden.
 const DROPPABLE_OPTIONAL_MESSAGE_FIELDS = new Set([
-  'createdAt', 'avatarLabel', 'avatarUrl', 'actions', 'reaction', 'status', 'sortKey',
+  'createdAt', 'spokenStreamText', 'avatarLabel', 'avatarUrl', 'actions', 'reaction', 'status', 'sortKey',
 ]);
 
 type RepairedChatMessage = {

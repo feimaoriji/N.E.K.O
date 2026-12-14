@@ -54,6 +54,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import uuid
 from collections.abc import Callable, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
@@ -65,15 +66,17 @@ from nekopower.host.decision import (
     DecisionModel,
     DecisionRequest,
     Selection,
+    SplitTaskContext,
     Triage,
-    can_be_repeated,
     commission_text,
     find_duplicate,
     is_capability_question,
     looks_like_a_task,
     quote_data,
 )
+from nekopower.host.disk_space import DiskGate, DiskShortage
 from nekopower.host.ledger import ACTIVE_STATUSES, ENDED_STATUSES, UNDER_WAY_STATUSES, Commission, Ledger
+from nekopower.host.permissions import has_github_pr_keyword
 from nekopower.host.permissions import DENIED_BY_USER, GrantScope, PermissionGate, PermissionStore
 from nekopower.host.plugin_runs import (
     PluginRunner,
@@ -94,7 +97,6 @@ logger = logging.getLogger(__name__)
 _DIRECT_STATUS = {"completed": "done", "blocked": "blocked", "failed": "failed"}
 BIND_TASK_ENTRY = "bind_task"
 
-
 @dataclass(slots=True)
 class Receipt:
     """What a dispatch is answered with."""
@@ -103,8 +105,11 @@ class Receipt:
     # "answered", "ambiguous", "nothing_active", "unclear_answer" or "stop_failed".
     kind: str
     commissions: list[Commission] = field(default_factory=list)
-    # For "no_capability": disabled, not_installed, not_enabled, denied or no_match.
+    # For "no_capability": disabled, not_installed, not_enabled, denied, no_match, low_disk or
+    # low_disk_project.
     reason: str = ""
+    # What the words of the reason are filled with (for low_disk: which disk, what is left on it).
+    reason_words: dict[str, str] = field(default_factory=dict)
     model_calls: int = 0
     # Whether what the sentence does with the work there is could not be
     # told in time (``Triage.unread``): it was taken for new work, and the
@@ -127,12 +132,12 @@ class Receipt:
     # meant the items it named and the reading was not shown these
     # (``Triage.left_running``). The receipt says they go on.
     left_running: list[Commission] = field(default_factory=list)
-    # For "answered" when the same utterance also tacked on an unrelated new
+    # For "answered" when the same utterance also bundled an independent new
     # task (``Triage.also_new``): the receipt of dispatching that new task.
     also_receipt: Receipt | None = None
-    # True when an ``also_new`` task was mentioned alongside an answer that was
-    # ambiguous, unclear, or failed to deliver, so ``also_new`` was intentionally
-    # not dispatched.
+    # True when a bundled unrelated request was noticed alongside an answer that
+    # was ambiguous, unclear, non-permission, or failed to dispatch cleanly, so
+    # the separate request was not filed.
     also_new_not_dispatched: bool = False
 
     @property
@@ -175,16 +180,25 @@ class TurnCheck:
     verdict: str
     # Why a turn was not checked: "disabled", "empty", "no_capability" or
     # "gate". Or why nothing followed its verdict: "stopped", when everything
-    # was stopped while the turn was being judged.
+    # was stopped while the turn was being judged; "low_disk", when she said
+    # it cannot be done and no new work is begun for want of disk space;
+    # "builtin", when it was
+    # something she can do herself but main_server sent no turn to hold it
+    # against (never dispatched to an agent).
     skipped: str = ""
     # What followed: "" (nothing), "corrected" (she was told and puts it right),
     # "asked" (she said something is done right after being told what is:
-    # she is asked to put it right if she meant something else) or
-    # "dispatched" (filed for her).
+    # she is asked to put it right if she meant something else),
+    # "dispatched" (filed for her), "handoff_settings" (handed to
+    # main_server's self_settings turn check), or "handoff_builtin" (a
+    # "builtin" verdict handed back to main_server).
     action: str = ""
     task: str = ""
     receipt: Receipt | None = None
     model_calls: int = 0
+    scope: str = ""
+    raw_scope: str = ""
+    promoted_by_guard: bool = False
 
 
 # Receipts of a dispatch made for her that she has to act on at once.
@@ -370,6 +384,8 @@ def render_receipt(receipt: Receipt, lang: str) -> str:
         note += f" {templates['also_new_not_dispatched']}"
     if receipt.kind == "no_capability":
         reason = _texts(NO_CAPABILITY_REASONS, lang).get(receipt.reason) or receipt.reason
+        if receipt.reason_words:
+            reason = reason.format(**receipt.reason_words)
         return templates["no_capability"].format(reason=reason) + note
     if receipt.kind == "duplicate" and first is not None:
         return templates["duplicate"].format(title=title, status=status_word(first.status, lang)) + note
@@ -425,8 +441,10 @@ class TaskBrain:
         task_agents: Any = None,
         enabled: Callable[[], bool] | None = None,
         on_progress: ProgressListener | None = None,
+        disk_gate: DiskGate | None = None,
     ) -> None:
         self._on_progress = on_progress
+        self._disk_gate = disk_gate
         self._ledger = ledger
         self._preferences = preferences
         self._registry = registry
@@ -515,6 +533,37 @@ class TaskBrain:
             return False
         available, _reason = await self._task_agents.available()
         return available
+
+    async def _disk_shortage(self) -> DiskShortage | None:
+        """Return the full disk that keeps any new work from beginning; the user is not told of it."""
+        return await self._disk_gate.shortage() if self._disk_gate is not None else None
+
+    async def _room_to_work(self, commission: Commission) -> bool:
+        """Whether the disks a commission is to work on have room, once it is known where that is.
+
+        Its project is only settled as it is handed to a task agent, after
+        the sentence was taken. Without room it is put down as what nothing
+        can do, and she is told why.
+        """
+        if self._disk_gate is None:
+            return True
+        session = None
+        if commission.session_id:
+            try:
+                session = await self._ledger.get_session(commission.session_id)
+            except Exception:  # noqa: BLE001 - where it works cannot be told: that holds nothing up
+                logger.warning("the session of commission %s could not be read", commission.id, exc_info=True)
+        short = await self._disk_gate.refuse(
+            commission.lanlan_name,
+            project=commission.project or (session.project if session is not None else None),
+            directories=(commission.workdir, session.workdir if session is not None else None),
+        )
+        if short is None:
+            return True
+        await self._overturn_no_capability(
+            commission, f"too little room on {short.disk}", reason=short.reason, words=short.words()
+        )
+        return False
 
     async def _no_capability_reason(self) -> str:
         """Say why nothing can take a task: not installed, not switched on, forbidden."""
@@ -664,8 +713,12 @@ class TaskBrain:
         generation: int | None = None,
         source_message_ref: str | None = None,
         input_mode: str = "",
+
     ) -> Receipt:
         """Take one sentence from her and return the receipt of the first round.
+
+        The user's original words can authorize the task agent to publish a PR.
+        Choosing to publish belongs to the task agent.
 
         ``source`` is ``dispatch`` when she called the tool herself and
         ``promised`` when the sentence is filed for her after she agreed to do
@@ -692,8 +745,9 @@ class TaskBrain:
         lang = prompt_language(lang)
         if not self._is_enabled():
             return Receipt(kind="no_capability", reason="disabled")
-        text = truncate_to_tokens(" ".join(str(text).split()), DISPATCH_TEXT_MAX_TOKENS)
+        raw_dispatch_text = str(text)
         raw_user_text = str(user_text or "")
+        text = truncate_to_tokens(" ".join(raw_dispatch_text.split()), DISPATCH_TEXT_MAX_TOKENS)
         user_text = truncate_to_tokens(raw_user_text.strip(), DISPATCH_USER_TEXT_MAX_TOKENS)
         if not text:
             return Receipt(kind="nothing_active")
@@ -793,11 +847,11 @@ class TaskBrain:
         *,
         input_mode: str = "",
         raw_user_text: str = "",
-    ) -> Receipt:
-        from config.nekopower_settings import DISPATCH_USER_TEXT_MAX_TOKENS
 
+    ) -> Receipt:
         if generation is None:
             generation = self._dispatch_generation
+
         await self.expire_deferred()
         request = await self._request(text, user_text, lanlan_name, lang)
         if raw_user_text and not request.raw_user_text:
@@ -841,126 +895,67 @@ class TaskBrain:
         if triage.kind == "answer" and targets:
             target = targets[0]
             is_permission = (target.question() or {}).get("kind") == "permission"
-            also_new = ""
-            also_new_rejected = triage.also_new_deferred
-            anchor_text = request.grounding_user_text
-            if triage.also_new:
-                from nekopower.host.task_agents.types import (
-                    extract_permission_note,
-                    extract_verbatim_also_new_text,
-                    is_also_new_grounded,
-                    within_grounding_budget,
-                )
-
-                grounding_budget = DISPATCH_USER_TEXT_MAX_TOKENS * 2 + 64
-                if not anchor_text or not within_grounding_budget(anchor_text, grounding_budget):
-                    also_new_rejected = True
-                elif is_also_new_grounded(triage.also_new, anchor_text):
-                    verbatim_also = extract_verbatim_also_new_text(anchor_text, triage.also_new)
-                    if verbatim_also and within_grounding_budget(verbatim_also, DISPATCH_USER_TEXT_MAX_TOKENS):
-                        also_new = verbatim_also
-                    else:
-                        also_new_rejected = True
-                elif not is_permission or (
-                    bool(extract_permission_note(anchor_text, denied=False))
-                    and bool(extract_permission_note(anchor_text, denied=True))
-                ):
-                    also_new_rejected = True
-            if is_permission and triage.choice is None:
+            if is_permission and (
+                triage.choice is None
+                or ((triage.has_note or triage.also_new) and not request.grounding_user_text.strip())
+            ):
                 return Receipt(
                     kind="unclear_answer",
                     commissions=[target],
                     model_calls=calls,
-                    also_new_not_dispatched=also_new_rejected or bool(also_new),
-                )
-            if not is_permission and also_new_rejected:
-                # When a non-permission answer carried an ungrounded ``also_new``
-                # task that could not be reliably separated from the reply, never
-                # blindly deliver the potentially rewritten dispatch ``text`` to
-                # the waiting question.
-                return Receipt(
-                    kind="ambiguous",
-                    commissions=[target],
-                    model_calls=calls,
-                    also_new_not_dispatched=True,
+                    also_new_not_dispatched=triage.also_new_deferred or bool(triage.also_new),
                 )
             # Not when NekoPower was switched off, or everything stopped, while
             # the answer was read (two requests to a model): what it allows
             # would start the work again.
             if not self._is_enabled():
-                return Receipt(kind="no_capability", reason="disabled", model_calls=calls)
+                return Receipt(
+                    kind="no_capability",
+                    reason="disabled",
+                    model_calls=calls,
+                    also_new_not_dispatched=triage.also_new_deferred or bool(triage.also_new),
+                )
             if generation != self._dispatch_generation:
-                return Receipt(kind="no_capability", reason="stopped", model_calls=calls)
+                return Receipt(
+                    kind="no_capability",
+                    reason="stopped",
+                    model_calls=calls,
+                    also_new_not_dispatched=triage.also_new_deferred or bool(triage.also_new),
+                )
             # As the answer to the question it was read against: that one
             # may be answered, or gone, by now, with another in its place.
-            answer_text = text
             answer_kwargs: dict[str, Any] = {
                 "choice": triage.choice,
                 "question_id": (target.question() or {}).get("id"),
             }
             if is_permission:
-                if also_new_rejected:
-                    from nekopower.host.task_agents.types import (
-                        has_unprotected_deferred_also_new_clause,
-                        within_grounding_budget,
-                    )
-
-                    grounding_budget = DISPATCH_USER_TEXT_MAX_TOKENS * 2 + 64
-                    if not anchor_text or not within_grounding_budget(anchor_text, grounding_budget):
-                        answer_kwargs["user_text"] = ""
-                    elif has_unprotected_deferred_also_new_clause(anchor_text):
-                        return Receipt(
-                            kind="ambiguous",
-                            commissions=[target],
-                            model_calls=calls,
-                            also_new_not_dispatched=True,
-                        )
-                    else:
-                        answer_kwargs["user_text"] = anchor_text
-                else:
-                    answer_kwargs["user_text"] = anchor_text
-            if also_new:
-                if is_permission:
-                    answer_kwargs["also_new"] = also_new
-                else:
-                    from nekopower.host.task_agents.types import (
-                        strip_also_new_clause_with_match,
-                        within_grounding_budget,
-                    )
-
-                    stripped, matched = strip_also_new_clause_with_match(anchor_text, also_new)
-                    if not matched or not stripped:
-                        # Never deliver an unmatched dispatch paraphrase or the ``also_new``
-                        # task text as the answer to the waiting question when no actual
-                        # answer can be recovered.
-                        return Receipt(
-                            kind="ambiguous",
-                            commissions=[target],
-                            model_calls=calls,
-                            also_new_not_dispatched=True,
-                        )
-                    if not within_grounding_budget(stripped, DISPATCH_USER_TEXT_MAX_TOKENS):
-                        return Receipt(
-                            kind="ambiguous",
-                            commissions=[target],
-                            model_calls=calls,
-                            also_new_not_dispatched=True,
-                        )
-                    answer_text = stripped
-            delivered = await self.answer(target.id, answer_text, **answer_kwargs)
+                answer_kwargs["user_text"] = request.grounding_user_text
+                answer_kwargs["has_note"] = triage.has_note
+                if triage.split_reason:
+                    answer_kwargs["split_reason"] = triage.split_reason
+                if triage.also_new:
+                    answer_kwargs["also_new"] = triage.also_new
+            delivered = await self.answer(target.id, text, **answer_kwargs)
             if not delivered:
                 return Receipt(
                     kind="ambiguous",
                     commissions=[target],
                     model_calls=calls,
-                    also_new_not_dispatched=also_new_rejected or bool(also_new),
+                    also_new_not_dispatched=triage.also_new_deferred or bool(triage.also_new),
                 )
             also_receipt: Receipt | None = None
-            also_new_failed = also_new_rejected
-            if also_new:
+            also_new_failed = triage.also_new_deferred
+            if is_permission and triage.also_new:
+                from nekopower.host.task_agents.types import normalize_permission_note
+
+                split_context = SplitTaskContext(
+                    split_reason=triage.split_reason,
+                    original_user_text=normalize_permission_note(request.grounding_user_text),
+                    permission_choice=triage.choice or "",
+                )
                 try:
-                    also_receipt = await self._dispatch_new_directly(
-                        also_new,
+                    also_receipt = await self._dispatch_also_new(
+                        triage.also_new,
                         lanlan_name=lanlan_name,
                         conversation_id=conversation_id,
                         lang=lang,
@@ -969,6 +964,7 @@ class TaskBrain:
                         source_message_ref=source_message_ref,
                         input_mode=input_mode,
                         base_request=request,
+                        split_context=split_context,
                     )
                 except asyncio.CancelledError:
                     raise
@@ -992,7 +988,26 @@ class TaskBrain:
                 also_receipt=also_receipt,
                 also_new_not_dispatched=also_new_failed,
             )
-        if triage.kind == "tell" and targets:
+        follow_up = targets[0] if targets and triage.kind in ("tell", "continue") else None
+        async def pr_review_refusal() -> Receipt | None:
+            if follow_up is None or follow_up.status in ("done", "cancelled"):
+                return None
+            awaiting_pr = await self._ledger.awaits_project_pr(follow_up.id)
+
+            if awaiting_pr:
+                return Receipt(kind="no_capability", commissions=[follow_up], reason="pr_under_review", model_calls=calls)
+            return None
+
+        refusal = await pr_review_refusal()
+        if refusal is not None:
+            return refusal
+        new_pr_followup = bool(
+            follow_up is not None and follow_up.status == "failed" and not follow_up.pr_auto_allowed
+            and has_github_pr_keyword(request.grounding_user_text)
+        )
+        if new_pr_followup:
+            earlier = follow_up
+        if triage.kind == "tell" and targets and not new_pr_followup:
             # Not when NekoPower was switched off, or everything stopped, while
             # this round was looking (the reading waits for a model): a stop
             # leaves one that is stuck as it is, and passing this on would
@@ -1007,7 +1022,7 @@ class TaskBrain:
             if delivered:
                 return Receipt(kind="told", commissions=targets[:1], model_calls=calls)
             # It could not be passed on; treat the sentence as work of its own.
-        if earlier is not None and earlier.status == "failed":
+        if earlier is not None and earlier.status == "failed" and not new_pr_followup:
             # A commission that failed is taken up again as it is, where its
             # session stands, with what the sentence adds: as when it is
             # told so directly. One that was done or stopped stays over and
@@ -1041,12 +1056,17 @@ class TaskBrain:
             return Receipt(
                 kind="no_capability", reason=await self._no_capability_reason(), model_calls=calls, unread=triage.unread
             )
+        # Delivery may have been refused because a PR started waiting during the attempt.
+        refusal = await pr_review_refusal()
+
         # Read again after the waits above: NekoPower may have been switched
         # off, or everything stopped, while this round was looking.
         if not self._is_enabled():
             return Receipt(kind="no_capability", reason="disabled", model_calls=calls, unread=triage.unread)
         if generation != self._dispatch_generation:
             return Receipt(kind="no_capability", reason="stopped", model_calls=calls, unread=triage.unread)
+        if refusal is not None:
+            return refusal
 
         follows: dict[str, Any] = {}
         if earlier is not None:
@@ -1055,7 +1075,9 @@ class TaskBrain:
             # same working directory, under the same project. That one
             # stays as it ended. Written down in the second round, which
             # chooses for this sentence as for any other.
-            follows = {"session_id": earlier.session_id, "continues": earlier.id, "project": earlier.project}
+            follows = {"continues": earlier.id, "project": earlier.project}
+            if not new_pr_followup:
+                follows["session_id"] = earlier.session_id
         return await self._file_new_commission(
             text,
             user_text,
@@ -1069,6 +1091,83 @@ class TaskBrain:
             triage=triage,
             calls=calls,
             follows=follows,
+
+        )
+
+    async def _dispatch_also_new(
+        self,
+        also_text: str,
+        *,
+        lanlan_name: str,
+        conversation_id: str | None,
+        lang: str,
+        source: str,
+        generation: int,
+        source_message_ref: str | None,
+        input_mode: str,
+        base_request: DecisionRequest,
+        split_context: SplitTaskContext,
+    ) -> Receipt:
+        """Dispatch an independent ``also_new`` task split from a permission reply.
+
+        Avoids re-running ``read_under_way`` on the just-answered permission
+        while preserving duplicate checks, capability probing, and passing
+        ``split_context`` (small-model verdict + verbatim turn utterance) to
+        both the big-model plugin selector and any spawned task agent.
+        """
+        from config.nekopower_settings import DISPATCH_TEXT_MAX_TOKENS
+        from utils.tokenize import truncate_to_tokens
+
+        # Preserve internal repeated spaces (e.g. paths like "/tmp/Q1  report.csv")
+        # while keeping dispatch/title text on a single line.
+        single_line = " ".join(line.strip() for line in str(also_text or "").splitlines() if line.strip())
+        also_dispatch_text = truncate_to_tokens(single_line, DISPATCH_TEXT_MAX_TOKENS)
+        if not also_dispatch_text:
+            return Receipt(kind="nothing_active")
+        if not self._is_enabled():
+            return Receipt(kind="no_capability", reason="disabled")
+        if generation != self._dispatch_generation:
+            return Receipt(kind="no_capability", reason="stopped")
+        under_way = await self._ledger.select(lanlan_name=lanlan_name, statuses=ACTIVE_STATUSES)
+        live_active = [item for item in under_way if item.parent_id is None]
+        best = find_duplicate(also_dispatch_text, also_dispatch_text, live_active)
+        if best is not None:
+            return Receipt(kind="duplicate", commissions=[best])
+        also_request = replace(
+            base_request,
+            dispatch_text=also_dispatch_text,
+            user_text=also_dispatch_text,
+            raw_user_text=also_dispatch_text,
+            active=live_active,
+            answerable=[],
+            recent=[],
+            preferences="",
+            split_context=split_context,
+        )
+        also_triage = await self._decision.probe(also_request)
+        if also_triage.kind == "none":
+            return Receipt(
+                kind="no_capability",
+                reason=await self._no_capability_reason(),
+                model_calls=also_triage.model_calls,
+            )
+        if not self._is_enabled():
+            return Receipt(kind="no_capability", reason="disabled", model_calls=also_triage.model_calls)
+        if generation != self._dispatch_generation:
+            return Receipt(kind="no_capability", reason="stopped", model_calls=also_triage.model_calls)
+        return await self._file_new_commission(
+            also_dispatch_text,
+            also_dispatch_text,
+            lanlan_name=lanlan_name,
+            conversation_id=conversation_id,
+            lang=lang,
+            source=source,
+            source_message_ref=source_message_ref,
+            input_mode=input_mode,
+            request=also_request,
+            triage=also_triage,
+            calls=also_triage.model_calls,
+            split_context=split_context,
         )
 
     async def _file_new_commission(
@@ -1086,12 +1185,51 @@ class TaskBrain:
         triage: Triage,
         calls: int,
         follows: dict[str, Any] | None = None,
+        split_context: SplitTaskContext | None = None,
     ) -> Receipt:
+        if self._disk_gate is not None:
+            generation = self._dispatch_generation
+            short = await self._disk_gate.refuse(lanlan_name, project=(follows or {}).get("project"))
+            if short is not None:
+                return Receipt(
+                    kind="no_capability", reason=short.reason, reason_words=short.words(),
+                    model_calls=calls, unread=triage.unread,
+                )
+            # Read again after that wait: NekoPower may have been switched off, or everything stopped.
+            if not self._is_enabled():
+                return Receipt(kind="no_capability", reason="disabled", model_calls=calls, unread=triage.unread)
+            if generation != self._dispatch_generation:
+                return Receipt(kind="no_capability", reason="stopped", model_calls=calls, unread=triage.unread)
+
         from config.nekopower_settings import COMMISSION_TITLE_MAX_TOKENS
         from utils.tokenize import truncate_to_tokens
 
+        if split_context is not None:
+            # Auto-PR eligibility must come strictly from verbatim user words for this
+            # split clause: never from a small-model paraphrase and never from Target 1.
+            single_line_orig = " ".join(
+                line.strip() for line in split_context.original_user_text.splitlines() if line.strip()
+            )
+            pr_allowed = bool(text) and text in single_line_orig and has_github_pr_keyword(text)
+        else:
+            pr_allowed = has_github_pr_keyword(request.grounding_user_text)
+
+        split_events: list[tuple[str, dict[str, Any]]] = []
+        if split_context is not None:
+            split_events.append(
+                (
+                    "also_new_split",
+                    {
+                        "split_reason": split_context.split_reason,
+                        "original_user_text": split_context.original_user_text,
+                        "permission_choice": split_context.permission_choice,
+                    },
+                )
+            )
         commission, created = await self._ledger.create(
-            unless=lambda active: find_duplicate(text, user_text, active),
+            unless=lambda active: find_duplicate(
+                text, user_text, active,
+            ),
             lanlan_name=lanlan_name,
             title=truncate_to_tokens(text, COMMISSION_TITLE_MAX_TOKENS),
             dispatch_text=text,
@@ -1100,6 +1238,8 @@ class TaskBrain:
             source_message_ref=source_message_ref,
             conversation_id=conversation_id,
             lang=lang,
+            pr_auto_allowed=int(pr_allowed),
+            events=split_events,
         )
         if not created:
             return Receipt(kind="duplicate", commissions=[commission], model_calls=calls, unread=triage.unread)
@@ -1112,6 +1252,10 @@ class TaskBrain:
                 mark_voice = getattr(self._task_agents, "note_voice_dispatch", None)
                 if callable(mark_voice):
                     mark_voice(commission.id)
+            if split_context is not None:
+                note_split = getattr(self._task_agents, "note_also_new_context", None)
+                if callable(note_split):
+                    note_split(commission.id, split_context)
         request.active = [item for item in request.active if item.id != commission.id]
         self._spawn(self._second_round(commission, request, triage, follows=follows or {}), commission_id=commission.id)
         return Receipt(kind="accepted", commissions=[commission], model_calls=calls, unread=triage.unread)
@@ -1191,163 +1335,6 @@ class TaskBrain:
             return Receipt(kind="nothing_active", model_calls=calls)
         return Receipt(kind="stopped", commissions=stopped, left_running=left_running, model_calls=calls)
 
-    async def _dispatch_new_directly(
-        self,
-        also_text: str,
-        *,
-        lanlan_name: str,
-        conversation_id: str | None,
-        lang: str,
-        source: str,
-        generation: int,
-        source_message_ref: str | None,
-        input_mode: str,
-        base_request: DecisionRequest,
-    ) -> Receipt:
-        """Dispatch an unrelated ``also_new`` task, routing stop/control intents against all live active work."""
-        from config.nekopower_settings import DISPATCH_TEXT_MAX_TOKENS, DISPATCH_USER_TEXT_MAX_TOKENS
-        from nekopower.host.task_agents.types import extract_verbatim_also_new_text, within_grounding_budget
-        from utils.tokenize import truncate_to_tokens
-
-        anchor_text = base_request.grounding_user_text
-        if not anchor_text or not within_grounding_budget(anchor_text, DISPATCH_USER_TEXT_MAX_TOKENS * 2 + 64):
-            return Receipt(kind="nothing_active")
-        verbatim = extract_verbatim_also_new_text(anchor_text, str(also_text))
-        if not verbatim or not within_grounding_budget(verbatim, DISPATCH_USER_TEXT_MAX_TOKENS):
-            return Receipt(kind="nothing_active")
-        also_user_text = verbatim
-        if not self._is_enabled():
-            return Receipt(kind="no_capability", reason="disabled")
-        if generation != self._dispatch_generation:
-            return Receipt(kind="no_capability", reason="stopped")
-        # Preserve internal repeated spaces (e.g. ``/tmp/Q1  report.csv`` or
-        # ``printf 'a  b'``) while keeping ``dispatch_text`` / ``title`` on one line,
-        # and carry full verbatim formatting (including multiline indentation) in
-        # ``user_text`` for selection and task-agent opening prompts.
-        single_line = " ".join(line.strip() for line in verbatim.splitlines() if line.strip())
-        also_dispatch_text = truncate_to_tokens(single_line, DISPATCH_TEXT_MAX_TOKENS)
-        under_way = await self._ledger.select(lanlan_name=lanlan_name, statuses=ACTIVE_STATUSES)
-        live_active = [item for item in under_way if item.parent_id is None]
-        also_request = replace(
-            base_request,
-            dispatch_text=also_dispatch_text,
-            user_text=also_user_text,
-            raw_user_text=verbatim,
-            active=live_active,
-            preferences="",
-        )
-        if live_active:
-            live_active_ids = {item.id for item in live_active}
-            also_triage_request = replace(
-                also_request,
-                active=live_active,
-                answerable=[],
-                recent=[],
-                children=[child for child in under_way if child.parent_id in live_active_ids],
-                skip_probe_on_unread=True,
-            )
-            also_triage = await self._decision.triage(also_triage_request)
-            live_by_id = {item.id: item for item in live_active}
-            if also_triage.kind == "stop":
-                stop_targets = [live_by_id[tid] for tid in also_triage.targets if tid in live_by_id]
-                if stop_targets:
-                    return await self._execute_stop_triage(
-                        triage=also_triage,
-                        targets=stop_targets,
-                        by_id=live_by_id,
-                        lanlan_name=lanlan_name,
-                        calls=also_triage.model_calls,
-                    )
-                return Receipt(kind="nothing_active", model_calls=also_triage.model_calls)
-            if also_triage.kind == "duplicate":
-                dup_ids = [tid for tid in also_triage.targets if tid in live_by_id]
-                if not dup_ids:
-                    return Receipt(kind="nothing_active", model_calls=also_triage.model_calls)
-                live_dup_targets: list[Commission] = []
-                for tid in dup_ids:
-                    fresh = await self._ledger.get(tid)
-                    if fresh is not None and fresh.status in ACTIVE_STATUSES and can_be_repeated(fresh):
-                        live_dup_targets.append(fresh)
-                if live_dup_targets:
-                    return Receipt(
-                        kind="duplicate",
-                        commissions=live_dup_targets,
-                        model_calls=also_triage.model_calls,
-                        unread=also_triage.unread,
-                    )
-                if also_triage.unread:
-                    return Receipt(kind="nothing_active", model_calls=also_triage.model_calls)
-                # Every duplicate target finished while triage waited; refresh the
-                # live active snapshot and continue filing as a fresh request.
-                under_way = await self._ledger.select(lanlan_name=lanlan_name, statuses=ACTIVE_STATUSES)
-                live_active = [item for item in under_way if item.parent_id is None]
-                also_request = replace(also_request, active=live_active)
-                duplicate = find_duplicate(also_dispatch_text, also_user_text, live_active)
-                if duplicate is not None:
-                    return Receipt(
-                        kind="duplicate",
-                        commissions=[duplicate],
-                        model_calls=also_triage.model_calls,
-                        unread=also_triage.unread,
-                    )
-                probed = await self._decision.probe(also_request)
-                probed.model_calls += also_triage.model_calls
-                probed.unread = also_triage.unread or probed.unread
-                if probed.kind == "none":
-                    return Receipt(
-                        kind="no_capability",
-                        reason=await self._no_capability_reason(),
-                        model_calls=probed.model_calls,
-                    )
-            elif also_triage.unread:
-                return Receipt(kind="nothing_active", model_calls=also_triage.model_calls)
-            elif also_triage.kind == "none":
-                return Receipt(
-                    kind="no_capability",
-                    reason=await self._no_capability_reason(),
-                    model_calls=also_triage.model_calls,
-                )
-            elif also_triage.kind != "new":
-                return Receipt(kind="nothing_active", model_calls=also_triage.model_calls)
-            else:
-                duplicate = find_duplicate(also_dispatch_text, also_user_text, live_active)
-                if duplicate is not None:
-                    return Receipt(
-                        kind="duplicate",
-                        commissions=[duplicate],
-                        model_calls=also_triage.model_calls,
-                        unread=also_triage.unread,
-                    )
-                probed = also_triage
-        else:
-            duplicate = find_duplicate(also_dispatch_text, also_user_text, live_active)
-            if duplicate is not None:
-                return Receipt(kind="duplicate", commissions=[duplicate])
-            probed = await self._decision.probe(also_request)
-            if probed.kind == "none":
-                return Receipt(
-                    kind="no_capability",
-                    reason=await self._no_capability_reason(),
-                    model_calls=probed.model_calls,
-                )
-        if not self._is_enabled():
-            return Receipt(kind="no_capability", reason="disabled", model_calls=probed.model_calls)
-        if generation != self._dispatch_generation:
-            return Receipt(kind="no_capability", reason="stopped", model_calls=probed.model_calls)
-        return await self._file_new_commission(
-            also_dispatch_text,
-            also_user_text,
-            lanlan_name=lanlan_name,
-            conversation_id=conversation_id,
-            lang=lang,
-            source=source,
-            source_message_ref=source_message_ref,
-            input_mode=input_mode,
-            request=also_request,
-            triage=probed,
-            calls=probed.model_calls,
-        )
-
     async def _second_round(
         self,
         commission: Commission,
@@ -1368,8 +1355,25 @@ class TaskBrain:
         # Whether a task agent has it: what was kept for one goes otherwise.
         handed_over = False
         try:
+            if (commission.pr_delivery_requested or commission.pr_auto_allowed) and follows:
+                prior_id = follows.get("continues")
+                request = replace(
+                    request,
+                    active=[item for item in request.active if item.id != prior_id or item.status not in ENDED_STATUSES],
+                )
             request.preferences = await self._preferences.render(request.match_text)
             selection = await self._decision.select(request, triage)
+            if commission.pr_delivery_requested and selection.route != "duplicate":
+                # Keep the assessors' preferences and plugin candidates, while ensuring
+                # that PR work runs in a task agent rather than through a direct entry.
+                available = await self._task_agent_available()
+                if not available or selection.route == "plugin":
+                    selection = replace(
+                        selection,
+                        route="task_agent" if available else "none",
+                        reason="pr_delivery_requested" if available else "pr_delivery_needs_task_agent",
+                        plugin_id=None, entry_id=None, plugin_args=None,
+                    )
             repeats = selection.route == "duplicate" and bool(selection.duplicate_of)
             if not self._switched_on() and not repeats:
                 # NekoPower was switched off while it was chosen who does
@@ -1391,6 +1395,9 @@ class TaskBrain:
             if goes_on:
                 values = dict(follows or {})
                 project = values.pop("project", None)
+                if commission.pr_delivery_requested:
+                    # The preceding task may have used a seat that edits project files directly.
+                    values.pop("session_id", None)
                 if project:
                     # Under the project of the one it goes on with, noted as
                     # such: it was filed with none (``Ledger.file_under_project``).
@@ -1410,10 +1417,15 @@ class TaskBrain:
                     **({"continues": commission.continues} if goes_on else {}),
                 },
             )
-            if selection.preference:
+            if selection.preference and (
+                request.split_context is None or selection.route in ("plugin", "task_agent")
+            ):
                 # Something she stated for good: it applies from now on. Its
                 # kind is read from its words; reporting and ask-first rules
                 # then reach every task, not only ones sharing words with it.
+                # For a split ``also_new`` task, persist preferences only after
+                # round-2 verification accepts the split (never on route="none"
+                # or duplicate rejections).
                 await self._preferences.state(
                     selection.preference,
                     kind=preference_kind(selection.preference),
@@ -1435,7 +1447,8 @@ class TaskBrain:
                 # place: NekoPower may have been switched off meanwhile.
                 still_on, turned_away = self._asks_whether_on()
                 await self._task_agents.submit(
-                    commission, candidate_plugin_ids=selection.shown_plugin_ids, still_wanted=still_on
+                    commission, candidate_plugin_ids=selection.shown_plugin_ids, still_wanted=still_on,
+                    room_to_work=self._room_to_work,
                 )
                 # The task agents have it from here on (started, queued, or
                 # failed by them, with what was kept for it gone). Before
@@ -1449,7 +1462,8 @@ class TaskBrain:
             elif repeats:
                 await self._overturn_duplicate(commission, selection.duplicate_of)
             else:
-                await self._overturn_no_capability(commission, selection.reason)
+                reason = "pr_delivery_needs_task_agent" if selection.reason == "pr_delivery_needs_task_agent" else None
+                await self._overturn_no_capability(commission, selection.reason, reason=reason)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - the commission fails with the reason
@@ -1483,15 +1497,20 @@ class TaskBrain:
 
         return still_on, turned_away
 
-    def _no_capability_text(self, commission: Commission, reason: str) -> str:
-        return Receipt(kind="no_capability", commissions=[commission], reason=reason).text(commission.lang or "en")
+    def _no_capability_text(self, commission: Commission, reason: str, words: dict[str, str] | None = None) -> str:
+        return Receipt(
+            kind="no_capability", commissions=[commission], reason=reason, reason_words=words or {}
+        ).text(commission.lang or "en")
 
-    async def _overturn_no_capability(self, commission: Commission, why: str, *, reason: str | None = None) -> None:
+    async def _overturn_no_capability(
+        self, commission: Commission, why: str, *, reason: str | None = None, words: dict[str, str] | None = None
+    ) -> None:
         """Accepted, yet nothing can do it: fail the commission and tell her.
 
         ``reason`` is what she is told when that is known already
         (``disabled``: NekoPower was switched off before anything had
-        the commission); else it is looked up.
+        the commission); else it is looked up. ``words`` is what the words
+        of that reason are filled with.
         """
         reason = reason or await self._no_capability_reason()
         moved = await self._ledger.transition(
@@ -1499,7 +1518,8 @@ class TaskBrain:
         )
         if moved.applied:
             await self._reporter.correction(
-                commission, reason="no_capability", detail=reason, text=self._no_capability_text(commission, reason)
+                commission, reason="no_capability", detail=reason,
+                text=self._no_capability_text(commission, reason, words),
             )
 
     async def _overturn_switched_off(self, commission: Commission) -> None:
@@ -1960,8 +1980,10 @@ class TaskBrain:
         choice: str | None = None,
         question_id: str | None = None,
         selected: dict[str, list[str]] | None = None,
-        also_new: str = "",
+        has_note: bool = False,
         user_text: str | None = None,
+        split_reason: str = "",
+        also_new: str = "",
     ) -> bool:
         """Give the user's answer to a commission that waits for one.
 
@@ -1972,10 +1994,14 @@ class TaskBrain:
         if self._task_agents is None:
             return False
         kwargs: dict[str, Any] = {"question_id": question_id, "selected": selected}
-        if also_new:
-            kwargs["also_new"] = also_new
+        if has_note:
+            kwargs["has_note"] = True
         if user_text is not None:
             kwargs["user_text"] = user_text
+        if split_reason:
+            kwargs["split_reason"] = split_reason
+        if also_new:
+            kwargs["also_new"] = also_new
         return await self._task_agents.answer(commission_id, text, choice, **kwargs)
 
     # -- query ------------------------------------------------------------
@@ -1998,7 +2024,9 @@ class TaskBrain:
         task agent can be started) the answer is left open: ``can_do`` is None.
         """
         from config.nekopower_settings import (
+            MILESTONE_MAX_TOKENS,
             QUERY_LEDGER_ROWS,
+            QUERY_PROGRESS_MAX_TOKENS,
             QUERY_RESULT_MAX_TOKENS,
             QUERY_ROW_MAX_TOKENS,
         )
@@ -2017,8 +2045,13 @@ class TaskBrain:
             return await self._query_by_id(target_id, lanlan_name=lanlan_name, lang=lang, words=words, now=now)
 
         if text and is_capability_question(text):
+            reason_words: dict[str, str] = {}
             if not self._is_enabled():
                 reason = "disabled"
+                can_do, calls, names = False, 0, []
+            elif (short := await self._disk_shortage()) is not None:
+                # As a dispatch would be answered now.
+                reason, reason_words = short.reason, short.words()
                 can_do, calls, names = False, 0, []
             else:
                 request = await self._request(text, "", lanlan_name, lang)
@@ -2036,7 +2069,8 @@ class TaskBrain:
             if can_do is None:
                 answer = words["unsure"]
             elif not can_do:
-                answer = words["cannot"].format(reason=_texts(NO_CAPABILITY_REASONS, lang).get(reason) or reason)
+                why = _texts(NO_CAPABILITY_REASONS, lang).get(reason) or reason
+                answer = words["cannot"].format(reason=why.format(**reason_words) if reason_words else why)
             elif names:
                 answer = words["can_plugin"].format(names=", ".join(names[:5]))
             else:
@@ -2068,6 +2102,16 @@ class TaskBrain:
         ended = [seen for seen, _said in looked if seen.status not in ACTIVE_STATUSES]
         active = [seen for seen, _said in looked if seen.status in ACTIVE_STATUSES]
         waiting = {seen.id: said for seen, said in looked if seen.status in ACTIVE_STATUSES}
+        # Where the work on each is at, as the HUD card shows it. Not read for one whose
+        # line is what it asks the user (``waiting_row``): the question, and the answers on
+        # offer at its end, take that line; the detail view by its id tells both.
+        def asks(commission: Commission) -> bool:
+            if commission.status != "waiting_user":
+                return False
+            question = commission.question() or {}
+            return question.get("kind") == "permission" or bool(pending_question_text(commission, lang))
+
+        at = {item.id: await self._where_it_is_at(item) for item in active if not asks(item)}
         recent = [*ended, *recent]
         listed = [*active, *recent]
         list_truncated = total_available > len(listed)
@@ -2105,12 +2149,19 @@ class TaskBrain:
                         if full_question and not chosen.endswith(f" {words['asked'].format(question=full_question)}"):
                             any_row_truncated = True
                         return chosen
+                doing, milestone = at.get(commission.id, ("", ""))
+                if doing:
+                    parts.append(words["doing"].format(doing=doing))
+                if milestone:
+                    parts.append(words["milestone"].format(summary=truncate_to_tokens(milestone, MILESTONE_MAX_TOKENS)))
                 if commission.result_summary:
                     parts.append(words["result"].format(summary=commission.result_summary))
                 elif commission.status_reason and commission.status in ("failed", "blocked"):
                     parts.append(words["result"].format(summary=commission.status_reason))
                 raw_line = " ".join(parts)
-                capped = truncate_to_tokens(raw_line, QUERY_ROW_MAX_TOKENS)
+                capped = truncate_to_tokens(
+                    raw_line, QUERY_ROW_MAX_TOKENS + (QUERY_PROGRESS_MAX_TOKENS if doing or milestone else 0)
+                )
                 if capped != raw_line:
                     any_row_truncated = True
                 return capped
@@ -2154,6 +2205,35 @@ class TaskBrain:
             text=truncate_to_tokens("\n".join(fitted), QUERY_RESULT_MAX_TOKENS),
             commissions=listed,
         )
+
+    async def _where_it_is_at(self, commission: Commission) -> tuple[str, str]:
+        """Return what a commission's task agent is doing right now and the latest milestone it reported; empty for none.
+
+        As the HUD card shows them, read from the ledger: no model is
+        asked. What it is doing only while it is worked on (not while it
+        rests, waits for its turn or for the user); the milestone while the
+        commission is under way, as the card shows it: not while it is stuck,
+        when what it is stuck on is told instead. A plugin called directly
+        has neither.
+        """
+        if commission.route != "task_agent" or commission.status not in UNDER_WAY_STATUSES:
+            return "", ""
+        from nekopower.host.commission_archive import extract_doing_step
+
+        doing = ""
+        try:
+            if commission.status == "working" and not commission.resting:
+                # Told to her model: the last call without what may carry a secret.
+                doing = extract_doing_step(
+                    commission, await self._ledger.latest_tool_calls(commission.id), for_a_model=True
+                )
+            milestone = await self._ledger.latest_milestone(commission.id)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - the answer goes on without it
+            logger.debug("reading where commission %s is at failed", commission.id, exc_info=True)
+            return "", ""
+        return doing, milestone
 
     async def _visible_query_commissions(
         self,
@@ -2201,6 +2281,7 @@ class TaskBrain:
         """Inspect one visible non-child commission by exact ID or >=6-char unambiguous prefix."""
         from config.nekopower_settings import (
             QUERY_DETAIL_MAX_TOKENS,
+            QUERY_DETAIL_MILESTONE_MAX_TOKENS,
             QUERY_DETAIL_REQUEST_MAX_TOKENS,
             QUERY_DETAIL_RESULT_MAX_TOKENS,
             QUERY_LEDGER_ROWS,
@@ -2270,6 +2351,13 @@ class TaskBrain:
                 words["detail_request"].format(
                     text=truncate_to_tokens(item.dispatch_text.strip(), QUERY_DETAIL_REQUEST_MAX_TOKENS)
                 )
+            )
+        doing, milestone = await self._where_it_is_at(item)
+        if doing:
+            detail_lines.append(words["doing"].format(doing=doing))
+        if milestone:
+            detail_lines.append(
+                words["milestone"].format(summary=truncate_to_tokens(milestone, QUERY_DETAIL_MILESTONE_MAX_TOKENS))
             )
         if item.status == "waiting_user":
             asked = pending_question_text(item, lang)
@@ -2381,85 +2469,75 @@ class TaskBrain:
 
     # -- turn check -------------------------------------------------------
 
-    async def check_turn(
+    async def _run_external_turn_check_action(
         self,
         *,
-        lanlan_name: str,
+        verdict_kind: str,
+        task: str,
         user_text: str,
-        reply_text: str,
-        conversation_id: str | None = None,
-        source_message_ref: str | None = None,
-        lang: str = "en",
-        external_intent: float | None = None,
+        lanlan_name: str,
+        lang: str,
+        request: DecisionRequest,
+        conversation_id: str | None,
+        source_message_ref: str | None,
+        generation: int,
+        looked_up_status: bool,
+        result: TurnCheck,
+        created_at: float | None = None,
     ) -> TurnCheck:
-        """Check a finished turn in which she called no task tool.
-
-        ``external_intent`` is the score the input-time model gave the user's
-        sentence, or None when there is none. See the module docstring.
-        """
-        from config.nekopower_settings import (
-            TURN_CHECK_ENABLED,
-            TURN_CHECK_REPLY_MAX_TOKENS,
-            TURN_CHECK_USER_TEXT_MAX_TOKENS,
-        )
+        """Execute the external-task branch for ``unable``, ``claimed_done``, or ``promised``."""
+        from config.nekopower_settings import SELF_SETTINGS_TURN_CHECK_TTL_SECONDS, TURN_CHECK_ENABLED
         from config.prompts.prompts_nekopower_brain import TURN_CHECK_TEXTS
-        from utils.tokenize import truncate_to_tokens
 
-        lang = prompt_language(lang)
-        # Only this turn's check may lean on an answer given in it.
-        answered_at = self._status_answered_at.pop(lanlan_name, None)
-        if not TURN_CHECK_ENABLED or not self._is_enabled():
-            return TurnCheck("skipped", skipped="disabled")
-        # As of the turn that is being checked; see the "promised" verdict below.
-        generation = self._dispatch_generation
-        user_text = truncate_to_tokens(" ".join(str(user_text or "").split()), TURN_CHECK_USER_TEXT_MAX_TOKENS)
-        reply_text = truncate_to_tokens(" ".join(str(reply_text or "").split()), TURN_CHECK_REPLY_MAX_TOKENS)
-        if not user_text or not reply_text:
-            return TurnCheck("skipped", skipped="empty")
-        request = await self._request(user_text, "", lanlan_name, lang)
-        if not request.plugins and not request.task_agent_available:
-            # Nothing could take a task whatever she said.
-            return TurnCheck("skipped", skipped="no_capability")
-        if not looks_like_a_task(external_intent, user_text, request.plugins):
-            return TurnCheck("skipped", skipped="gate")
-
-        verdict = await self._decision.judge_turn(user_text, reply_text, lang)
-        task = verdict.task or user_text
-        result = TurnCheck(verdict.kind, task=task, model_calls=verdict.model_calls)
         words = _texts(TURN_CHECK_TEXTS, lang)
-        if verdict.kind == "unable":
+        if verdict_kind == "unable":
             request.dispatch_text, request.user_text = task, user_text
             # Local matching only, as a query does: no second model call.
-            if (await self._decision.probe(request, ask_model=False)).kind == "new":
+            probe_res = await self._decision.probe(request, ask_model=False)
+            no_room = probe_res.kind == "new" and await self._disk_shortage() is not None
+            # After everything waited for: what is said now must hold now.
+            if not TURN_CHECK_ENABLED or not self._is_enabled():
+                result.skipped = "disabled"
+                return result
+            if generation != self._dispatch_generation:
+                result.skipped = "stopped"
+                return result
+            if (
+                created_at is not None
+                and self._ledger._clock() - float(created_at) > SELF_SETTINGS_TURN_CHECK_TTL_SECONDS
+            ):
+                result.skipped = "expired"
+                return result
+            if no_room:
+                # She said it cannot be done, and it cannot: a dispatch would be refused.
+                result.skipped = "low_disk"
+            elif probe_res.kind == "new":
                 await self._reporter.turn_notice(lanlan_name, reason="can_do", text=words["can_do"].format(task=task))
                 result.action = "corrected"
-        elif verdict.kind == "claimed_done":
-            from config.nekopower_settings import TURN_CHECK_STATUS_ANSWER_SECONDS
-
+        elif verdict_kind == "claimed_done":
             record_state = await self._match_record_status(lanlan_name, f"{task} {user_text}")
+            if not TURN_CHECK_ENABLED or not self._is_enabled():
+                result.skipped = "disabled"
+                return result
+            if generation != self._dispatch_generation:
+                result.skipped = "stopped"
+                return result
+            if (
+                created_at is not None
+                and self._ledger._clock() - float(created_at) > SELF_SETTINGS_TURN_CHECK_TTL_SECONDS
+            ):
+                result.skipped = "expired"
+                return result
             if record_state != "done":
-                # She had just looked her tasks up and was told of one that
-                # is done. A summary of several matches no single one, and
-                # "no record ... dispatch it" had her deny finished work or
-                # dispatch it again; nor can the words tell such a summary
-                # from a claim about something else. She is asked instead,
-                # with her next turn: woken for it, she only repeated that
-                # both were done; told with the user's next sentence, she
-                # answered that sentence alone, and a claim about something
-                # else was mostly put right then.
-                looked_up = (
-                    answered_at is not None
-                    and self._ledger._clock() - answered_at <= TURN_CHECK_STATUS_ANSWER_SECONDS
-                )
-                reason = "looked_up" if looked_up else (record_state or "no_record")
+                reason = "looked_up" if looked_up_status else (record_state or "no_record")
                 await self._reporter.turn_notice(
                     lanlan_name,
                     reason=reason,
                     text=words[reason].format(task=task),
-                    delivery_mode="passive" if looked_up else "proactive",
+                    delivery_mode="passive" if looked_up_status else "proactive",
                 )
-                result.action = "asked" if looked_up else "corrected"
-        elif verdict.kind == "promised":
+                result.action = "asked" if looked_up_status else "corrected"
+        elif verdict_kind == "promised":
             if generation != self._dispatch_generation:
                 # Everything was stopped while this turn was being judged. A
                 # promise from before the stop is not made into work after it.
@@ -2490,6 +2568,352 @@ class TaskBrain:
                 delivery_mode="proactive" if failed or receipt.left_running else "passive",
                 commission=receipt.first,
             )
+        return result
+
+    async def check_turn(
+        self,
+        *,
+        lanlan_name: str,
+        user_text: str,
+        reply_text: str,
+        conversation_id: str | None = None,
+        source_message_ref: str | None = None,
+        lang: str = "en",
+        external_intent: float | None = None,
+        event_id: str | None = None,
+        settings_write_generation: int | None = None,
+        user_turn_serial: int | None = None,
+        builtin_toolkit: bool = True,
+    ) -> TurnCheck:
+        """Check a finished turn in which she called no task tool.
+
+        ``external_intent`` is the score the input-time model gave the user's
+        sentence, or None when there is none. See the module docstring.
+        """
+        from config.nekopower_settings import (
+            SELF_SETTINGS_TURN_CHECK_TTL_SECONDS,
+            TURN_CHECK_ENABLED,
+            TURN_CHECK_REPLY_MAX_TOKENS,
+            TURN_CHECK_STATUS_ANSWER_SECONDS,
+            TURN_CHECK_USER_TEXT_MAX_TOKENS,
+        )
+        from utils.tokenize import truncate_to_tokens
+        from utils.turn_check import (
+            looks_like_builtin_request,
+            looks_like_settings_request,
+            looks_like_strict_neko_setting,
+        )
+
+        lang = prompt_language(lang)
+        # Anchor TTL at check_turn() entry BEFORE awaiting _request() or judge_turn().
+        check_started_at = self._ledger._clock()
+        # Only this turn's check may lean on an answer given in it.
+        answered_at = self._status_answered_at.pop(lanlan_name, None)
+        if not TURN_CHECK_ENABLED or not self._is_enabled():
+            return TurnCheck("skipped", skipped="disabled")
+        # As of the turn that is being checked; see the "promised" verdict below.
+        generation = self._dispatch_generation
+        user_text = truncate_to_tokens(" ".join(str(user_text or "").split()), TURN_CHECK_USER_TEXT_MAX_TOKENS)
+        reply_text = truncate_to_tokens(" ".join(str(reply_text or "").split()), TURN_CHECK_REPLY_MAX_TOKENS)
+        if not user_text or not reply_text:
+            return TurnCheck("skipped", skipped="empty")
+        request = await self._request(user_text, "", lanlan_name, lang)
+        has_external_cap = bool(request.plugins or request.task_agent_available)
+        external_gate_passed = has_external_cap and looks_like_a_task(
+            external_intent, user_text, request.plugins
+        )
+        settings_candidate = looks_like_settings_request(user_text, reply_text)
+        # Something she can do herself through her toolkit (play a song...).
+        # main_server sends the user turn's serial only when she called no
+        # toolkit in it, the same condition as its NekoPower-off gate.
+        builtin_candidate = (
+            builtin_toolkit
+            and isinstance(user_turn_serial, int)
+            and not isinstance(user_turn_serial, bool)
+            and looks_like_builtin_request(user_text, reply_text)
+        )
+        if not has_external_cap and not settings_candidate and not builtin_candidate:
+            # Nothing could take a task or setting change whatever she said.
+            return TurnCheck("skipped", skipped="no_capability")
+        if has_external_cap and not external_gate_passed and not settings_candidate and not builtin_candidate:
+            return TurnCheck("skipped", skipped="gate")
+
+        verdict = await self._decision.judge_turn(user_text, reply_text, lang)
+        if verdict.kind == "none":
+            return TurnCheck("none", task="", model_calls=verdict.model_calls, scope="", raw_scope="")
+
+        task = verdict.task or user_text
+        raw_scope = verdict.raw_scope
+        effective_scope = verdict.scope or "external"
+        # Without the built-in toolkit (disabled, or a plugin holds its name)
+        # nothing of hers runs a "builtin" request: an agent may.
+        if effective_scope == "builtin" and not builtin_toolkit:
+            effective_scope = "external"
+        promoted_by_guard = False
+        if effective_scope == "external" and looks_like_strict_neko_setting(user_text, task):
+            effective_scope = "settings"
+            promoted_by_guard = True
+
+        result = TurnCheck(
+            verdict.kind,
+            task=task,
+            model_calls=verdict.model_calls,
+            scope=effective_scope,
+            raw_scope=raw_scope,
+            promoted_by_guard=promoted_by_guard,
+        )
+        looked_up_status = (
+            answered_at is not None
+            and self._ledger._clock() - answered_at <= TURN_CHECK_STATUS_ANSWER_SECONDS
+        )
+        resolved_event_id = str(event_id or "").strip() or uuid.uuid4().hex
+        gate_label = (
+            "settings_only"
+            if not has_external_cap
+            else ("settings_cue" if (settings_candidate and not external_gate_passed) else "external")
+        )
+
+        if effective_scope == "builtin":
+            # Something she can do herself through her toolkit: never filed
+            # for an agent. What follows is main_server's to do, which knows
+            # the toolkit calls of the turn (main_logic.toolkit.turn_check).
+            from config.nekopower_settings import TOOLKIT_TURN_CHECK_TTL_SECONDS
+
+            if self._ledger._clock() - check_started_at > TOOLKIT_TURN_CHECK_TTL_SECONDS:
+                result.skipped = "expired"
+            elif not isinstance(user_turn_serial, int) or isinstance(user_turn_serial, bool):
+                # She called the toolkit in this turn (its result told her
+                # what happened), or main_server could not name the turn.
+                result.skipped = "builtin"
+            else:
+                await self._reporter.builtin_turn_check(
+                    lanlan_name,
+                    event_id=resolved_event_id,
+                    verdict=verdict.kind,
+                    lang=lang,
+                    user_turn_serial=user_turn_serial,
+                    created_at=check_started_at,
+                )
+                result.action = "handoff_builtin"
+        elif (
+            effective_scope in ("settings", "both")
+            and not settings_candidate
+            and not external_gate_passed
+        ):
+            # Only the builtin gate let this turn in: a settings verdict is
+            # skipped as it was before that gate existed.
+            result.skipped = "no_capability" if not has_external_cap else "gate"
+        elif effective_scope == "external":
+            if not has_external_cap:
+                result.skipped = "no_capability"
+            elif not external_gate_passed:
+                result.skipped = "gate"
+            else:
+                await self._run_external_turn_check_action(
+                    verdict_kind=verdict.kind,
+                    task=task,
+                    user_text=user_text,
+                    lanlan_name=lanlan_name,
+                    lang=lang,
+                    request=request,
+                    conversation_id=conversation_id,
+                    source_message_ref=source_message_ref,
+                    generation=generation,
+                    looked_up_status=looked_up_status,
+                    result=result,
+                )
+        elif effective_scope == "settings":
+            if verdict.kind == "promised" and generation != self._dispatch_generation:
+                result.skipped = "stopped"
+            elif self._ledger._clock() - check_started_at > SELF_SETTINGS_TURN_CHECK_TTL_SECONDS:
+                result.skipped = "expired"
+            else:
+                await self._reporter.self_settings_turn_check(
+                    lanlan_name,
+                    event_id=resolved_event_id,
+                    verdict=verdict.kind,
+                    task=task,
+                    user_text=user_text,
+                    reply_text=reply_text,
+                    conversation_id=conversation_id,
+                    source_message_ref=source_message_ref,
+                    lang=lang,
+                    dispatch_generation=generation,
+                    looked_up_status=looked_up_status,
+                    allow_external_fallback=external_gate_passed,
+                    raw_scope=raw_scope,
+                    effective_scope=effective_scope,
+                    promoted_by_guard=promoted_by_guard,
+                    created_at=check_started_at,
+                    settings_write_generation=settings_write_generation,
+                )
+                result.action = "handoff_settings"
+        else:
+            # effective_scope == "both": run external side (when external gate passed) AND
+            # hand off the settings side with allow_external_fallback=False so
+            # external work is never dispatched twice.
+            if verdict.kind == "promised" and generation != self._dispatch_generation:
+                result.skipped = "stopped"
+            else:
+                if external_gate_passed:
+                    try:
+                        await self._run_external_turn_check_action(
+                            verdict_kind=verdict.kind,
+                            task=task,
+                            user_text=user_text,
+                            lanlan_name=lanlan_name,
+                            lang=lang,
+                            request=request,
+                            conversation_id=conversation_id,
+                            source_message_ref=source_message_ref,
+                            generation=generation,
+                            looked_up_status=looked_up_status,
+                            result=result,
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "[TurnCheckRoute] external action failed in scope=both "
+                            "(lanlan=%s verdict=%s exc_type=%s); continuing settings handoff",
+                            lanlan_name,
+                            verdict.kind,
+                            type(exc).__name__,
+                        )
+                if (
+                    result.skipped != "stopped"
+                    and not (verdict.kind == "promised" and generation != self._dispatch_generation)
+                ):
+                    if self._ledger._clock() - check_started_at > SELF_SETTINGS_TURN_CHECK_TTL_SECONDS:
+                        if not result.action:
+                            result.skipped = "expired"
+                    else:
+                        await self._reporter.self_settings_turn_check(
+                            lanlan_name,
+                            event_id=resolved_event_id,
+                            verdict=verdict.kind,
+                            task=task,
+                            user_text=user_text,
+                            reply_text=reply_text,
+                            conversation_id=conversation_id,
+                            source_message_ref=source_message_ref,
+                            lang=lang,
+                            dispatch_generation=generation,
+                            looked_up_status=looked_up_status,
+                            allow_external_fallback=False,
+                            raw_scope=raw_scope,
+                            effective_scope=effective_scope,
+                            promoted_by_guard=promoted_by_guard,
+                            created_at=check_started_at,
+                            settings_write_generation=settings_write_generation,
+                        )
+                        if not result.action:
+                            result.action = "handoff_settings"
+                elif (
+                    result.skipped != "stopped"
+                    and verdict.kind == "promised"
+                    and generation != self._dispatch_generation
+                    and not result.action
+                ):
+                    result.skipped = "stopped"
+
+        logger.info(
+            "[TurnCheckRoute] path=nekopower_on lanlan=%s gate=%s verdict=%s "
+            "raw_scope=%s effective_scope=%s promoted_by_guard=%s "
+            "allow_fallback=%s skipped=%s action=%s model_calls=%d",
+            lanlan_name,
+            gate_label,
+            result.verdict,
+            raw_scope or "-",
+            effective_scope or "-",
+            promoted_by_guard,
+            bool(effective_scope == "settings" and external_gate_passed),
+            result.skipped or "-",
+            result.action or "-",
+            result.model_calls,
+        )
+        return result
+
+    async def complete_external_turn_check(
+        self,
+        *,
+        lanlan_name: str,
+        verdict: str,
+        task: str,
+        user_text: str,
+        reply_text: str = "",
+        conversation_id: str | None = None,
+        source_message_ref: str | None = None,
+        lang: str = "en",
+        dispatch_generation: int | None = None,
+        looked_up_status: bool = False,
+        created_at: float | None = None,
+    ) -> TurnCheck:
+        """Complete a one-way external fallback bounced back from ``main_server``.
+
+        Enforces the 60s wall-clock TTL and ``_dispatch_generation`` stop fence,
+        preserves ``looked_up_status``, and NEVER re-calls ``judge_turn`` or
+        bounces back to ``main_server``.
+        """
+        from config.nekopower_settings import (
+            SELF_SETTINGS_TURN_CHECK_TTL_SECONDS,
+            TURN_CHECK_ENABLED,
+            TURN_CHECK_TASK_MAX_TOKENS,
+            TURN_CHECK_USER_TEXT_MAX_TOKENS,
+        )
+        from utils.tokenize import truncate_to_tokens
+
+        del reply_text
+        lang = prompt_language(lang)
+        if not TURN_CHECK_ENABLED or not self._is_enabled():
+            return TurnCheck("skipped", skipped="disabled", scope="external")
+        if verdict not in ("unable", "promised", "claimed_done"):
+            return TurnCheck("skipped", skipped="invalid_verdict", scope="external")
+        if created_at is not None:
+            if self._ledger._clock() - float(created_at) > SELF_SETTINGS_TURN_CHECK_TTL_SECONDS:
+                return TurnCheck(verdict, skipped="expired", task=task, scope="external")
+        if dispatch_generation is not None and int(dispatch_generation) != self._dispatch_generation:
+            return TurnCheck(verdict, skipped="stopped", task=task, scope="external")
+
+        bounded_user = truncate_to_tokens(" ".join(str(user_text or "").split()), TURN_CHECK_USER_TEXT_MAX_TOKENS)
+        bounded_task = truncate_to_tokens(" ".join(str(task or "").split()), TURN_CHECK_TASK_MAX_TOKENS) or bounded_user
+        if not bounded_user and not bounded_task:
+            return TurnCheck("skipped", skipped="empty", scope="external")
+
+        request = await self._request(bounded_user or bounded_task, "", lanlan_name, lang)
+        if not TURN_CHECK_ENABLED or not self._is_enabled():
+            return TurnCheck(verdict, skipped="disabled", task=bounded_task, scope="external")
+        if created_at is not None:
+            if self._ledger._clock() - float(created_at) > SELF_SETTINGS_TURN_CHECK_TTL_SECONDS:
+                return TurnCheck(verdict, skipped="expired", task=bounded_task, scope="external")
+        if dispatch_generation is not None and int(dispatch_generation) != self._dispatch_generation:
+            return TurnCheck(verdict, skipped="stopped", task=bounded_task, scope="external")
+        if not request.plugins and not request.task_agent_available:
+            return TurnCheck(verdict, skipped="no_capability", task=bounded_task, scope="external")
+
+        effective_gen = int(dispatch_generation) if dispatch_generation is not None else self._dispatch_generation
+        result = TurnCheck(verdict, task=bounded_task, model_calls=0, scope="external")
+        await self._run_external_turn_check_action(
+            verdict_kind=verdict,
+            task=bounded_task,
+            user_text=bounded_user,
+            lanlan_name=lanlan_name,
+            lang=lang,
+            request=request,
+            conversation_id=conversation_id,
+            source_message_ref=source_message_ref,
+            generation=effective_gen,
+            looked_up_status=bool(looked_up_status),
+            result=result,
+            created_at=created_at,
+        )
+        logger.info(
+            "[TurnCheckRoute] path=external_fallback lanlan=%s verdict=%s "
+            "skipped=%s action=%s model_calls=%d",
+            lanlan_name,
+            result.verdict,
+            result.skipped or "-",
+            result.action or "-",
+            result.model_calls,
+        )
         return result
 
     async def _match_record_status(self, lanlan_name: str, text: str) -> str:

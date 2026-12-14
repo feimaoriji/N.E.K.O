@@ -28,9 +28,26 @@ from utils.language_utils import detect_prompt_language_with_ascii_fallback
 
 from memory import facts as _facts_facade
 from ._shared import (
+    awaiting_arbitration,
     FactExtractionFailed,
     safe_importance,
 )
+
+
+def _prompt_clock(messages: list, conversation_at: datetime | None) -> datetime | None:
+    """The clock the pinned section resolves ``event_when`` offsets against.
+
+    The extraction prompt states the latest timed message as "now"
+    (``conversation_present``), so the pinned section uses that same time.
+    The caller's ``conversation_at`` is often a later row the prompt never
+    shows (the window's last row is usually the character's reply), and on
+    either side of midnight a day apart; it is only the fallback for messages
+    with no known time.
+    """
+    from memory.long_term_sync import conversation_present
+
+    return conversation_present(messages) or conversation_at
+
 
 class SignalsMixin:
     async def _aload_signal_targets(
@@ -68,6 +85,33 @@ class SignalsMixin:
         Returns list of {id, text, entity, evidence_score} — id is already
         in the `{target_type}.{entity}.{suffix}` shape the prompt expects.
         """
+        from memory.evidence import recorded_fact_votes, fact_vote_covered, legacy_single_chat_votes, vote_message_ids
+        from memory.scopes import is_legacy_private_entry
+
+        legacy = None
+
+        async def covered_facts(target):
+            nonlocal legacy
+            if not new_facts:
+                return []
+            votes = recorded_fact_votes(target)
+            meta = target.get('_sync_metadata') or {}
+            missing = set(meta.get('signalFactIds', ())).difference(fid for _, fid in votes[0])
+            if missing and 'signalVotes' not in meta:
+                # An upgraded installation may judge before its next snapshot import. Read the
+                # original imported metadata, never the fact's subsequently extended native chats.
+                if legacy is None:
+                    originals = await self.aload_facts_full(lanlan_name, include_cold_stubs=True)
+                    legacy = legacy_single_chat_votes(
+                        (f['id'], f.get('entity'), f.get('_sync_metadata') or {}) for f in originals
+                        if isinstance(f, dict) and f.get('id') and is_legacy_private_entry(f))
+                for fid in missing.intersection(legacy):
+                    vote = legacy[fid]
+                    votes[0].add((vote['subject'], fid))
+                    votes[1].update(vote_message_ids(vote['sourceMessageIds']))
+            return [f['id'] for f in new_facts if f.get('id') and
+                    fact_vote_covered(votes, f.get('entity'), f['id'], f.get('source_message_ids'))]
+
         now = datetime.now()
         pool: list[dict] = []
 
@@ -93,6 +137,7 @@ class SignalsMixin:
                 pool.append({
                     'id': f"reflection.{r.get('id', '')}",
                     'raw_id': r.get('id', ''),
+                    'covered_fact_ids': await covered_facts(r),
                     'target_type': 'reflection',
                     'text': r.get('text', ''),
                     'entity': r.get('entity', 'relationship'),
@@ -133,6 +178,7 @@ class SignalsMixin:
                     pool.append({
                         'id': f"persona.{entity_key}.{entry.get('id', '')}",
                         'raw_id': entry.get('id', ''),
+                        'covered_fact_ids': await covered_facts(entry),
                         'target_type': 'persona',
                         'entity_key': entity_key,
                         'text': entry.get('text', ''),
@@ -186,6 +232,10 @@ class SignalsMixin:
         # path didn't apply `_hard_filter` (CodeRabbit PR-956 Major).
         # Behaviour now stays stable across the warmup window.
         if new_facts:
+            fresh = [row for row in pool if len(row['covered_fact_ids']) < len(new_facts)]
+            if not fresh:
+                return pool  # Distinguish fully covered targets from a cold start.
+            pool = fresh
             try:
                 from memory.recall import MemoryRecallReranker
                 reranker = MemoryRecallReranker()
@@ -276,10 +326,16 @@ class SignalsMixin:
             locale_text,
             ui_language=_facts_facade.get_global_language_full(),
         )
-        prompt = _facts_facade.get_signal_detection_prompt(prompt_lang) \
-            .replace('{NEW_FACTS}', new_facts_text) \
-            .replace('{EXISTING_OBSERVATIONS}', obs_text) \
-            .replace('{LANLAN_NAME}', lanlan_name)
+        from utils.prompt_fence import fence_safe, render_prompt_template
+
+        prompt = render_prompt_template(
+            _facts_facade.get_signal_detection_prompt(prompt_lang),
+            {
+                'NEW_FACTS': fence_safe(new_facts_text),
+                'EXISTING_OBSERVATIONS': fence_safe(obs_text),
+                'LANLAN_NAME': lanlan_name,
+            },
+        )
 
         # Phase D: enable thinking for Stage-2 signal detection:
         # judge new_fact × existing_observation relations and select target_id.
@@ -371,6 +427,8 @@ class SignalsMixin:
                 continue
             seen_signals.add(dedup_key)
             obs = id_to_obs[candidate_full]
+            if sid in obs.get('covered_fact_ids', ()):
+                continue
             if obs['target_type'] != ttype:
                 # LLM target_type differs from actual → correct to actual.
                 # Do not log inside loop; summarize after completion.
@@ -463,7 +521,10 @@ class SignalsMixin:
         - dispatch failure (caller side) → the caller doesn't call amark;
           retried next round
         """
-        extracted = await self._allm_extract_facts(lanlan_name, messages)
+        conversation_at = _prompt_clock(messages, conversation_at)
+        extracted = await self._allm_extract_facts(
+            lanlan_name, messages, treat_malformed_as_failure=True,
+        )
         if extracted is None:
             # Stage-1 terminal failure — caller MUST NOT advance cursor
             # (§3.4.3: Stage-1 failure → abort whole operation; retry next idle trigger.)
@@ -521,7 +582,7 @@ class SignalsMixin:
         unprocessed = [
             f for f in all_facts
             if not f.get('signal_processed', True)
-            and not f.get('_near_dup_pending')
+            and not awaiting_arbitration(f)
             and f.get('source', self._SOURCE_DEFAULT) != 'ai_disclosure'
         ]
 
@@ -592,12 +653,22 @@ class SignalsMixin:
             # Leave unmarked and retry next round (same semantics as before scope).
             return [], []
 
+        # Snapshot the sources shown to the judge; extraction can corroborate a fact while the model answers.
+        sources = {row['id']: (row.get('entity'), list(row.get('source_message_ids') or []))
+                   for row in batch if row.get('id')}
+        fresh = [f for f in batch if any(f.get('id') not in o.get('covered_fact_ids', ()) for o in existing_observations)]
+        if not fresh:
+            return [], list(sources)
         signals = await self._allm_detect_signals(
-            lanlan_name, batch, existing_observations,
+            lanlan_name, fresh, existing_observations,
         )
         if signals is None:
             # Stage-2 LLM failure: return no IDs; caller leaves unmarked and retries same batch next round.
             return [], []
+
+        for signal in signals:
+            if signal.get('source_fact_id') in sources:
+                signal['source_fact_subject'], signal['source_message_ids'] = sources[signal['source_fact_id']]
 
         # Caller still marks only after every returned signal dispatch succeeds.
         return signals, [
@@ -653,6 +724,7 @@ class SignalsMixin:
         ``conversation_at``: when the turn took place, for the pinned-fact
         section (a turn replayed after a restart is older than now).
         """  # noqa: DOCSTRING_CJK
+        conversation_at = _prompt_clock(messages, conversation_at)
         memory_subject = coerce_subject(subject)
         expected_subject_generation = (
             self._subject_forget_generation(lanlan_name, memory_subject)

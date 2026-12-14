@@ -1071,6 +1071,21 @@ start_services() {
     # AUTOSTART_CSRF_TOKEN，导致 plugin server 的 console_proxy 与知识/剧场桥接
     # 转发给主服务的写请求全部因 CSRF 不匹配被 403/502 拒绝 (#4019 P4/R04)。
     ensure_shared_instance_id "$VENV_PYTHON" || return 1
+
+    # Finish or undo a character rename / delete the previous run died in the
+    # middle of, as the desktop launcher does before it starts the servers.
+    # It runs in the foreground and must be done before the memory server
+    # starts: once that server opens a character's database, the character's
+    # directories cannot be moved back. Same user and environment as the
+    # servers, so it resolves the same data root. It never stops the start.
+    # No time limit: normally a few directory renames, but on a slow volume
+    # a `docker stop` meanwhile kills it after the grace period, and each run
+    # cut short counts as one of a journal's three recovery attempts. It logs
+    # how long it took, here and in the main server's log file.
+    echo "   Recovering interrupted character renames / deletes..."
+    runuser -u neko -- "$VENV_PYTHON" -m launcher_core.character_operation_recovery \
+        || echo "⚠️ Character operation recovery did not finish; starting the services anyway"
+
     prepare_tool_registration_token_files "$VENV_PYTHON" || return 1
     
     # PR #1265: 4 个 server 入口搬进 app/ 子包；这里跟着改成 app/<name>.py
@@ -1252,18 +1267,20 @@ detect_legacy_layout() {
 }
 
 # ── 插件数据持久化边界检测 ────────────────────────────────────
-# 插件数据默认全部落在持久化根内的四个位置：
+# 插件数据默认全部落在持久化根内的以下位置：
 #   <root>/plugins                      插件状态（配置 / 数据）
+#   <root>/plugin_host_state.json       插件控制面状态（权限 / 启停 / 安装记录）
+#   <root>/plugins.lock.json            插件安装锁（plugin_host_state.json 默认落在其同目录）
 #   <root>/.neko-plugin-installations   用户安装的插件代码（含 vendor/ 依赖）
 #   <root>/.neko-plugin-packages        安装包落地（.neko-plugin / .neko-bundle）
 #   <root>/.neko-package-profiles       包 profile
 #
-# 三个旧变量可以把它们挪走。一旦指向挂载之外，插件数据就不会随容器保存 ——
+# 以下环境变量可以把它们挪走。一旦指向挂载之外，插件数据就不会随容器保存 ——
 # 容器重建即丢，而且**没有任何报错**，直到用户发现插件配置和依赖都没了。
 # 这里只检测、不改写，也不阻止启动。
 warn_plugin_roots_outside_mount() {
     local var value
-    for var in PLUGIN_CONFIG_ROOT PLUGIN_PACKAGES_ROOT PACKAGE_PROFILES_ROOT; do
+    for var in PLUGIN_CONFIG_ROOT PLUGIN_PACKAGES_ROOT PACKAGE_PROFILES_ROOT NEKO_PLUGIN_HOST_STATE_PATH NEKO_PLUGIN_INSTALL_LOCK_PATH; do
         value="${!var:-}"
         [ -n "$value" ] || continue
         case "$value" in

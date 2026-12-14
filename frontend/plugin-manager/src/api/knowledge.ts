@@ -84,6 +84,7 @@ export const KNOWLEDGE_FAILURE_REASONS = [
   'package_capacity_exceeded',
   'package_unsupported_format',
   'package_embedding_identity_mismatch',
+  'package_unsupported_embedding_spec',
   'market_auth_required',
   'market_not_connected',
   'market_publication_not_confirmed',
@@ -640,7 +641,7 @@ export const knowledgeApi = {
     post<KnowledgeEnvelope & { job_id: string }>('packs/jobs/cancel', data),
   // The server reuses frozen task input; clients never reconstruct its source set.
   retryPackJob: (data: { job_id: string }) =>
-    post<KnowledgeImportResponse>('packs/jobs/retry', data),
+    post<KnowledgeImportResponse & Pick<KnowledgePackJob, 'result'>>('packs/jobs/retry', data),
   discardPackJob: (data: { job_id: string }) =>
     post<KnowledgeEnvelope & { job_id: string }>('packs/jobs/discard', data),
   setPackAutoContext: (data: { pack_id: string; enabled: boolean }) =>

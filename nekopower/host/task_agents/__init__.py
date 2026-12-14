@@ -67,6 +67,7 @@ Package layout (split from the former single-file ``nekopower/host/task_agents.p
 the import path ``nekopower.host.task_agents`` is unchanged):
 
 - ``types``: module-level constants, package logger, dataclasses, types, and pure helpers.
+- ``lifecycle``: Commission-in-Manager lifecycle table, symmetric fence helpers (``ActiveSetFence``, ``RefCountFence``), and declarative commission cleanup scopes.
 - ``idle_compact``: idle-session compaction and service-session teardown (``IdleCompactMixin``).
 - ``billing_usage``: model tier selection, free-quota metering, usage accounting, and budget limits (``BillingUsageMixin``).
 - ``callbacks``: permission gating, user questions, reports, lessons, and web search (``CallbacksMixin``).
@@ -150,6 +151,7 @@ from nekopower import TASK_CONTROL_TOOLS  # noqa: F401
 from .types import (  # noqa: F401
     logger,
     LEAD_NAME,
+    _PERMISSION_NOTE_PREFIX,
     WEB_SEARCH_PLUGIN_ID,
     WEB_SEARCH_ENTRY_ID,
     _WEB_SEARCH_PARALLEL,
@@ -177,6 +179,7 @@ from .types import (  # noqa: F401
     _PRESET_ON_RECORD_WITHIN,
     _CLOSING_RETRY_SECONDS,
     _ADDRESSED_KINDS,
+    _NOTE_TARGET_KINDS,
     _LAST_REQUESTS_KEPT,
     _USAGE_REASON,
     _SESSION_ENDED_REASON,
@@ -234,11 +237,9 @@ from .types import (  # noqa: F401
     default_runtime_factory,
     answer_words,
     build_answers,
-    extract_permission_note,
-    extract_verbatim_also_new_text,
-    is_also_new_grounded,
-    strip_also_new_clause,
-    strip_also_new_clause_with_match,
+    format_permission_note,
+    normalize_permission_note,
+    within_grounding_budget,
     _LINE_ENDS,
     _said_in_one_line,
     _UsageCut,

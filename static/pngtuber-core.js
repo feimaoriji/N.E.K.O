@@ -507,6 +507,8 @@
                 (container.classList && container.classList.contains('hidden'))) {
                 return;
             }
+            // Static PNGs have no frame loop to flush motion cleared while paused.
+            this.applyTransform();
             this.flushReviewedSlotSync();
             this.flushReviewedEmotionClear();
             if (this.pendingEmotion?.metadata && !this.isSpeaking) this.flushPendingEmotion();
@@ -2722,12 +2724,20 @@
         currentLayeredBreathingTransform(timestamp = performance.now()) {
             if (!this.layeredBreathingEnabled()) return { y: 0, scaleX: 1, scaleY: 1 };
             if (!this.layeredBreathingStart) return { y: 0, scaleX: 1, scaleY: 1 };
-            const elapsedSeconds = Math.max(0, (timestamp - this.layeredBreathingStart) / 1000);
-            const wave = (Math.sin(elapsedSeconds * Math.PI * 2 * 0.32) + 1) / 2;
+            // A short inhale, longer exhale and a quiet rest. Vary the rate
+            // continuously so a looping metronome isn't visible at rest.
+            const t = Math.max(0, (timestamp - this.layeredBreathingStart) / 1000);
+            const phase = (t / 5.6 + 0.06 * Math.sin(t * 0.31) + 0.025 * Math.sin(t * 0.79)) % 1;
+            const breath = p => {
+                if (p <= 0 || p >= 0.9) return 0;
+                const lift = p < 0.36 ? p / 0.36 : (0.9 - p) / 0.54;
+                return lift * lift * (3 - 2 * lift);
+            };
+            const depth = 0.82 + 0.18 * Math.cos(t * 0.43);
             return {
-                y: -2.6 * wave,
-                scaleX: 1 + 0.004 * wave,
-                scaleY: 1 + 0.009 * wave
+                y: 0,
+                scaleX: 1 + 0.0016 * depth * breath(phase),
+                scaleY: 1 + 0.0028 * depth * breath(phase - 0.035)
             };
         }
 
@@ -2801,6 +2811,12 @@
         stateHasModelMotion(stateName = this.state || 'idle') {
             const settings = this.currentRemixStateSettings();
             const animation = String(stateName === 'talking' ? settings.current_mo_anim : (settings.current_mc_anim || '')).toLowerCase();
+            // An idle pack must not keep the canvas loop running just for
+            // repeating hops. Allow any displacement from speech to settle.
+            if (stateName === 'idle' && animation.includes('bouncy')) {
+                const motion = this.remixModelMotionState;
+                return !!motion && (Math.abs(motion.x) > 0.01 || Math.abs(motion.y) > 0.01);
+            }
             if (animation.includes('bouncy') || animation.includes('bounce') || animation.includes('wobble') || animation.includes('float') || animation.includes('squish')) return true;
             const params = this.remixStateMotionParams(stateName);
             return (Math.abs(Number(params.xAmp) || 0) > 0.0001 && Math.abs(Number(params.xFrq) || 0) > 0.0001)
@@ -2835,7 +2851,7 @@
                 state.x += (0 - state.x) * 0.05;
                 state.y += (targetY - state.y) * 0.08;
                 state.yVel = 0;
-            } else if (animation.includes('bouncy')) {
+            } else if (animation.includes('bouncy') && stateName !== 'idle') {
                 if (state.y > -1) state.yVel = -energy;
                 state.yVel = Math.max(-90000000, Math.min(90000000, state.yVel + gravity * dt));
                 state.y = Math.min(0, state.y + state.yVel * dt);
@@ -3879,6 +3895,13 @@
             this.setState(this.state || 'idle');
         }
 
+        setAmbientMotion(x, y) {
+            if (this._ambientX === x && this._ambientY === y) return;
+            this._ambientX = x;
+            this._ambientY = y;
+            if (!this._renderingPaused) this.applyTransform();
+        }
+
         applyTransform(timestamp = performance.now()) {
             if (!this.image) return;
             const bounce = this.currentSpeakingBounceTransform();
@@ -3886,7 +3909,8 @@
             const talkingHop = this.currentTalkingHopTransform(timestamp);
             // 记录本帧动画位移/缩放，供 getStableAnchorRect() 还原静止锚点，
             // 让悬浮按钮等 UI 不跟随模型自主上下运动漂移。
-            this._appliedAnimOffsetY = bounce.y + breathing.y + talkingHop.y;
+            this._appliedAnimOffsetX = this._ambientX || 0;
+            this._appliedAnimOffsetY = bounce.y + breathing.y + talkingHop.y + (this._ambientY || 0);
             this._appliedAnimScaleX = bounce.scaleX * breathing.scaleX * talkingHop.scaleX;
             this._appliedAnimScaleY = bounce.scaleY * breathing.scaleY * talkingHop.scaleY;
             const placement = this.getActivePlacement();
@@ -3900,6 +3924,12 @@
                 this.container.style.pointerEvents = modelManagerPage ? 'auto' : 'none';
             }
             const centerAnchored = modelManagerPage || this.config.position_anchor === 'center';
+            // Scaling around the center would move the feet down on inhale.
+            // Compensate for breathing alone, keeping speech and impacts intact.
+            if (centerAnchored && breathing.scaleY !== 1) {
+                const height = (this.image.clientHeight || 0) * renderPlacement.scale;
+                this._appliedAnimOffsetY -= height * (breathing.scaleY - 1) * bounce.scaleY * talkingHop.scaleY / 2;
+            }
             this._appliedAnimCenterAnchored = centerAnchored;
             // 镜像时 finalScaleX 为负:right bottom 原点固定的是可见矩形的左边界,
             // getStableAnchorRect 需要据此选择保持不动的水平边
@@ -3932,7 +3962,7 @@
             const anchorTranslate = centerAnchored
                 ? 'translate(-50%, -50%)'
                 : 'translate(-100%, -100%)';
-            this.image.style.transform = `${anchorTranslate} translate(${renderPlacement.offsetX}px, ${renderPlacement.offsetY + bounce.y + breathing.y + talkingHop.y}px) scale(${finalScaleX}, ${finalScaleY})`;
+            this.image.style.transform = `${anchorTranslate} translate(${renderPlacement.offsetX + this._appliedAnimOffsetX}px, ${renderPlacement.offsetY + this._appliedAnimOffsetY}px) scale(${finalScaleX}, ${finalScaleY})`;
         }
 
         getActiveLayoutFields() {
@@ -5146,7 +5176,7 @@
             if (isModelManagerPage()) return;
             const cfgType = (window.lanlan_config && window.lanlan_config.model_type || '').toLowerCase();
             if (cfgType !== 'pngtuber') return;
-            if (!document.getElementById('chat-container') || window.isViewerMode) {
+            if ((!document.getElementById('react-chat-window-root') && !document.getElementById('chat-container')) || window.isViewerMode) {
                 this.isLocked = false;
                 if (this.image) this.image.style.pointerEvents = 'auto';
                 return;
@@ -5230,6 +5260,7 @@
             if (!rect || rect.width <= 0 || rect.height <= 0) return null;
             const rectRight = Number.isFinite(rect.right) ? rect.right : rect.left + rect.width;
             const rectBottom = Number.isFinite(rect.bottom) ? rect.bottom : rect.top + rect.height;
+            const animX = Number(this._appliedAnimOffsetX) || 0;
             const animY = Number(this._appliedAnimOffsetY) || 0;
             const animScaleX = Number(this._appliedAnimScaleX) || 1;
             const animScaleY = Number(this._appliedAnimScaleY) || 1;
@@ -5240,7 +5271,7 @@
                 // 水平方向:非镜像(finalScaleX>0)时右边界固定;镜像时 scale 为负,
                 // 变换后矩形从原点向右展开,固定的是左边界 rect.left。
                 const bottom = rectBottom - animY;
-                const left = this._appliedAnimMirrored ? rect.left : rectRight - stableWidth;
+                const left = (this._appliedAnimMirrored ? rect.left : rectRight - stableWidth) - animX;
                 return {
                     left,
                     top: bottom - stableHeight,
@@ -5251,7 +5282,7 @@
                 };
             }
             // transform-origin: center center —— 缩放围绕中心不动，中心点剥离 Y 向平移
-            const centerX = rect.left + rect.width / 2;
+            const centerX = rect.left + rect.width / 2 - animX;
             const centerY = rect.top + rect.height / 2 - animY;
             return {
                 left: centerX - stableWidth / 2,
@@ -5300,8 +5331,13 @@
             }
             const lockGap = 28;
             const lockVerticalGap = 80;
-            const targetX = rect.right * 0.7 + rect.left * 0.3 + lockGap;
-            const targetY = rect.top * 0.3 + rect.bottom * 0.7 + lockVerticalGap;
+            // 锁挂在圆钮栏正下方（公共函数给位置）；栏的位置还没定时用原来的位置兜底
+            const lockAnchorUi = window.AvatarPopupUI;
+            const lockAnchor = lockAnchorUi && typeof lockAnchorUi.resolveLockIconPosition === 'function'
+                ? lockAnchorUi.resolveLockIconPosition('pngtuber', 32)
+                : null;
+            const targetX = lockAnchor ? lockAnchor.left : rect.right * 0.7 + rect.left * 0.3 + lockGap;
+            const targetY = lockAnchor ? lockAnchor.top : rect.top * 0.3 + rect.bottom * 0.7 + lockVerticalGap;
             const defaultMaxTop = window.innerHeight - 40;
             const maxTop = typeof window.getNekoYuiGuideLockIconMaxTop === 'function'
                 ? window.getNekoYuiGuideLockIconMaxTop(defaultMaxTop, 40)
@@ -5457,6 +5493,7 @@
         // await 列表与重新预览）退回默认摆放与占位图。
         cancelInFlightLoad() {
             this._loadGeneration = (Number(this._loadGeneration) || 0) + 1;
+            window.appMutedLipSync?.stopForPNGTuber(this);
             this._latestLifecycleLoadToken = Math.max(
                 Number(this._latestLifecycleLoadToken) || 0,
                 pngtuberLoadSequence
@@ -5474,6 +5511,7 @@
             if (loadToken && loadToken < this._latestLifecycleLoadToken) return false;
             if (loadToken) this._latestLifecycleLoadToken = loadToken;
             const loadGeneration = ++this._loadGeneration;
+            window.appMutedLipSync?.stopForPNGTuber(this);
             this._inFlightLoadGeneration = loadGeneration;
             const isCurrentLoad = () => (
                 loadGeneration === this._loadGeneration
@@ -6619,6 +6657,9 @@
         }
     }
 
+    let pngtuberSettingsPopupShowSync = null;
+    let pngtuberSettingsPopupSyncWarned = false;
+
     function applyPNGTuberAvatarUiMixins() {
         if (PNGTuberManager.prototype._pngtuberAvatarUiApplied) return;
         if (typeof AvatarPopupMixin !== 'undefined') {
@@ -6643,6 +6684,24 @@
                     return typeof this.isMouseTrackingEnabled === 'function'
                         ? this.isMouseTrackingEnabled()
                         : window.mouseTrackingEnabled !== false;
+                },
+                // Same show-time refresh as Live2D / VRM / MMD, so a switch
+                // changed elsewhere (another window, or "Don't remind me" in a
+                // dialog) is not shown stale. Created on first show because
+                // avatar-ui-popup-config.js can load after this file.
+                overrides: {
+                    _onPopupShow: function(popup, buttonId) {
+                        if (!pngtuberSettingsPopupShowSync
+                            && typeof createSettingsPopupShowSync === 'function') {
+                            pngtuberSettingsPopupShowSync = createSettingsPopupShowSync('pngtuber');
+                        }
+                        if (pngtuberSettingsPopupShowSync) {
+                            pngtuberSettingsPopupShowSync.call(this, popup, buttonId);
+                        } else if (buttonId === 'settings' && !pngtuberSettingsPopupSyncWarned) {
+                            pngtuberSettingsPopupSyncWarned = true;
+                            console.warn('[PNGTuber] avatar-ui-popup-config.js is not loaded; settings switches will not refresh when the popup opens.');
+                        }
+                    }
                 }
             });
         }
@@ -6752,14 +6811,25 @@
                     visibleButtons.length * baseButtonSize + Math.max(0, visibleButtons.length - 1) * baseGap
                 );
                 const targetToolbarHeight = rect.height / 2;
-                const scale = Math.max(0.5, Math.min(1, targetToolbarHeight / baseToolbarHeight));
+                // 圆钮固定大小、站在她外侧（四种形象共用 AvatarPopupUI 里的站位函数）
+                const toolbarUi = window.AvatarPopupUI;
+                const scale = toolbarUi && typeof toolbarUi.getToolbarScale === 'function'
+                    ? toolbarUi.getToolbarScale(rect.height, baseToolbarHeight)
+                    : Math.max(0.5, Math.min(1, targetToolbarHeight / baseToolbarHeight));
                 const actualToolbarHeight = baseToolbarHeight * scale;
                 const actualToolbarWidth = baseButtonWidth * scale;
-                const targetX = rect.right * 0.8 + rect.left * 0.2;
+                const targetX = toolbarUi && typeof toolbarUi.resolveToolbarLeft === 'function'
+                    ? toolbarUi.resolveToolbarLeft(buttonsContainer, rect, window.innerWidth, scale)
+                    : rect.right * 0.8 + rect.left * 0.2;
                 const maxX = Math.max(12, window.innerWidth - actualToolbarWidth - 12);
                 const left = Math.max(12, Math.min(targetX, maxX));
-                const maxTop = Math.max(12, window.innerHeight - actualToolbarHeight - 12);
-                let top = rect.top + (rect.height - actualToolbarHeight) / 2;
+                // 下边界要给挂在栏下面的锁留位置
+                const lockReserve = toolbarUi && typeof toolbarUi.getToolbarLockReserve === 'function'
+                    ? toolbarUi.getToolbarLockReserve(scale)
+                    : 0;
+                const maxTop = Math.max(12, window.innerHeight - actualToolbarHeight - 12 - lockReserve);
+                // 居中时按「圆钮加锁」整列的高度算，整列的中线对在她的中线上
+                let top = rect.top + (rect.height - actualToolbarHeight - lockReserve) / 2;
                 top = Math.max(12, Math.min(maxTop, top));
                 buttonsContainer.style.flexDirection = 'column';
                 buttonsContainer.style.transformOrigin = 'left top';
@@ -6986,9 +7056,15 @@
                     triggerBtn.className = 'pngtuber-trigger-btn';
                     triggerBtn.setAttribute('aria-label', 'Open popup');
                     const iconVersion = window.APP_VERSION ? `?v=${window.APP_VERSION}` : '?v=1.0.0';
-                    triggerImg = document.createElement('img');
-                    triggerImg.src = '/static/icons/play_trigger_icon.png' + iconVersion;
-                    triggerImg.alt = '';
+                    // 展开小钮的图标：线性箭头（没有图标库时退回原来的图片）
+                    const useLineTriggerIcon = !!(window.NekoIcons && window.NekoIcons.has('chev-right'));
+                    triggerImg = document.createElement(useLineTriggerIcon ? 'span' : 'img');
+                    if (useLineTriggerIcon) {
+                        triggerImg.appendChild(window.NekoIcons.create('chev-right'));
+                    } else {
+                        triggerImg.src = '/static/icons/play_trigger_icon.png' + iconVersion;
+                        triggerImg.alt = '';
+                    }
                     triggerImg.className = `pngtuber-trigger-icon-${config.id}`;
                     Object.assign(triggerImg.style, {
                         width: '22px', height: '22px', objectFit: 'contain', pointerEvents: 'none',

@@ -213,6 +213,7 @@ async def test_voice_dispatch_adds_asr_tolerance_note_only_for_voice_commissions
         parent_id=None,
         dispatch_text="open pie test",
         user_text="open pie test",
+        pr_delivery_requested=0,
         continues=None,
         session_id="s-1",
         lang="zh",
@@ -223,6 +224,7 @@ async def test_voice_dispatch_adds_asr_tolerance_note_only_for_voice_commissions
         parent_id=None,
         dispatch_text="run pytest",
         user_text="run pytest",
+        pr_delivery_requested=0,
         continues=None,
         session_id="s-1",
         lang="zh",
@@ -484,11 +486,13 @@ async def test_http_client_pool_reset_detaches_and_drains_old_client():
     await aclose_external_http_client()
     ext1 = get_external_http_client()
     # Deferred grace reset detaches ext1 immediately without aborting in-flight requests.
-    await areset_external_http_client(grace_seconds=0.05)
+    await areset_external_http_client(grace_seconds=0.15)
     assert not ext1.is_closed
     ext2 = get_external_http_client()
     assert ext2 is not ext1
-    await asyncio.sleep(0.08)
+    async with asyncio.timeout(2.0):
+        while not ext1.is_closed:
+            await asyncio.sleep(0.01)
     assert ext1.is_closed
     assert not ext2.is_closed
     await aclose_external_http_client()
@@ -1097,7 +1101,14 @@ def test_voice_dispatched_survives_discard_until_terminal_commission_end():
     mgr._side_said = {}
     mgr._notes = {}
     mgr._tainted_commissions = set()
+    mgr._ask_dialogue_fork_max_requests = {}
     mgr._held_by = {}
+    mgr._queue = []
+    mgr._taking_up = set()
+    mgr._requeueing = set()
+    mgr._winding_up = {}
+    mgr._refused_more = set()
+    mgr._usage_asks = {}
     mgr._tree_commission_changed = lambda _c, _p: None
 
     # Transient discard (e.g. start failure before opening) keeps voice origin mark.
@@ -1106,7 +1117,7 @@ def test_voice_dispatched_survives_discard_until_terminal_commission_end():
 
     # Terminal transition (done / cancelled) clears the voice origin mark.
     mgr._on_commission_change(
-        SimpleNamespace(id="c-voice", status="done", route="task_agent", session_id=None),
+        SimpleNamespace(id="c-voice", status="done", route="task_agent", session_id=None, parent_id=None),
         "working",
     )
     assert "c-voice" not in mgr._voice_dispatched
