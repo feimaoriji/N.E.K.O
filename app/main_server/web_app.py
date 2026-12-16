@@ -391,6 +391,7 @@ from main_routers.agent_router import (  # noqa
 )
 from main_routers.avatar_drop_router import router as avatar_drop_router  # noqa
 from main_routers.avatar_tool_router import router as avatar_tool_router  # noqa
+from main_routers.sticker_router import router as sticker_router  # noqa
 from main_routers.card_assist_router import router as card_assist_router  # noqa
 from main_routers.capture_router import router as capture_router  # noqa
 from main_routers.characters_router import router as characters_router  # noqa
@@ -1025,10 +1026,11 @@ async def proxy_user_plugin_market_bridge(request: Request, path: str = ""):
     from utils.http.knowledge_proxy import BodyTooLarge, is_body_too_large
 
     try:
-        # Publication owns a 240-second download/validation/upload deadline.
-        # This exact hop must wait for that result; other Market calls retain
-        # their existing short request budget.
-        market_timeout = 245.0 if request.method == "POST" and path == "knowledge/publish" else 30.0
+        # Publishing can take 240s. Target lookup may also validate a legacy archive.
+        publication = (request.method, path) in {
+            ("POST", "knowledge/publish"), ("GET", "knowledge/publication-targets"),
+        }
+        market_timeout = 245.0 if publication else 30.0
         async with httpx.AsyncClient(
             timeout=httpx.Timeout(market_timeout, connect=3.0), proxy=None, trust_env=False
         ) as client:
@@ -1101,6 +1103,7 @@ app.include_router(agent_router)
 app.include_router(agent_internal_router)
 app.include_router(avatar_drop_router)
 app.include_router(avatar_tool_router)
+app.include_router(sticker_router)
 app.include_router(system_router)
 app.include_router(theme_packages_router)
 app.include_router(tool_router)

@@ -584,11 +584,12 @@ def test_chat_host_initial_surface_mode_prefers_template_override_before_storage
         "function initAfterStorageBarrier()",
         1,
     )[0]
-    initial_assignment = "state.chatSurfaceMode = readInitialChatSurfaceMode();"
+    initial_assignment = "var initialSurfaceMode = readInitialChatSurfaceMode();"
     storage_read = "readChatSurfaceModePreference()"
 
     assert initial_assignment in init_block
-    assert init_block.index(initial_assignment) < init_block.index("lastRestorableChatSurfaceMode = state.chatSurfaceMode;")
+    assert "shellStateMachine.applyInitialSurfaceMode(initialSurfaceMode);" in init_block
+    assert init_block.index(initial_assignment) < init_block.index("shellStateMachine.applyInitialSurfaceMode(initialSurfaceMode);")
     assert storage_read not in init_block.split(initial_assignment, 1)[0]
 
 
@@ -599,16 +600,16 @@ def test_close_from_minimized_preserves_compact_surface_mode():
         "window.addEventListener('neko:main-ui-hidden-by-model-manager-changed'",
         1,
     )[0]
-    minimized_block = close_block.split("if (minimized)", 1)[1].split("overlay.hidden = true;", 1)[0]
+    minimized_block = close_block.split("if (isSurfaceMinimized() || shellMinimizedApplied)", 1)[1].split("overlay.hidden = true;", 1)[0]
 
     assert "state.chatSurfaceMode = 'full'" not in minimized_block
-    assert "minimized = false;" in minimized_block
+    assert "shellMinimizedApplied = false;" in minimized_block
     # closeWindow clears the minimized shell without routing through
     # setChatSurfaceMode, so it must restore the logical surface to the last
-    # restorable mode. Otherwise the next openWindow() rebuilds the React props
-    # with chatSurfaceMode:'minimized' and renders a blank body.
+    # restorable mode via the unified state machine. Otherwise the next
+    # openWindow() rebuilds the React props with chatSurfaceMode:'minimized'.
     assert (
-        "state.chatSurfaceMode = coerceChatSurfaceModeForHost(lastRestorableChatSurfaceMode);"
+        "commitSurfaceMode(coerceChatSurfaceModeForHost(lastRestorableChatSurfaceMode),"
         in minimized_block
     )
     assert "syncChatSurfaceModeUI();" in minimized_block
@@ -619,18 +620,17 @@ def test_close_from_minimized_preserves_compact_surface_mode():
 def test_open_from_minimized_restores_surface_mode_before_mounting():
     source = APP_REACT_CHAT_WINDOW_PATH.read_text(encoding="utf-8")
 
-    open_block = source.split("function openWindow()", 1)[1].split(
-        "function closeWindow()",
+    open_block = source.split("function applyOpenWithIntent(", 1)[1].split(
+        "function openWindow(options)",
         1,
     )[0]
+    restore_branch = open_block.split("if (wasMinimized) {", 1)[1]
     # The minimized restore branch must reset the logical surface BEFORE
     # mountWindow() so React rebuilds the compact body instead of the blank
     # minimized surface — symmetric with closeWindow's reset.
-    restore_assignment = (
-        "state.chatSurfaceMode = coerceChatSurfaceModeForHost(lastRestorableChatSurfaceMode);"
-    )
-    assert restore_assignment in open_block
-    assert open_block.index(restore_assignment) < open_block.index("if (!mountWindow())")
+    restore_assignment = "machine.commitLocalSurfaceMode(restoredMode,"
+    assert restore_assignment in restore_branch
+    assert restore_branch.index(restore_assignment) < restore_branch.index("!mountWindow()")
 
 
 def test_minimized_restore_uses_previous_real_surface_mode():
@@ -665,9 +665,11 @@ def test_minimized_restore_uses_previous_real_surface_mode():
     assert "return coerceChatSurfaceModeForHost(lastRestorableChatSurfaceMode);" in next_mode_block
     assert "lastRestorableChatSurfaceMode = normalized;" in set_mode_block
     assert "lastRestorableChatSurfaceMode = previousMode;" in set_mode_block
+    assert "shellStateMachine.applyViewPropsSurfaceMode(" in set_view_props_block
     assert "lastRestorableChatSurfaceMode = normalizedChatSurfaceMode;" in set_view_props_block
     assert "lastRestorableChatSurfaceMode = previousChatSurfaceMode;" in set_view_props_block
-    assert "lastRestorableChatSurfaceMode = state.chatSurfaceMode;" in init_block
+    assert "shellStateMachine.applyInitialSurfaceMode(initialSurfaceMode);" in init_block
+    assert "lastRestorableChatSurfaceMode = initialSurfaceMode;" in init_block
 
 
 def test_home_tutorial_input_lock_blocks_compact_capsule_input_state():
@@ -1877,12 +1879,14 @@ def test_externalized_tutorial_chat_ready_replays_input_lock():
     interpage = read_js_parts(Path(__file__).resolve().parents[2] / "static" / "app" / "app-interpage")
 
     assert "yui_guide_set_chat_input_locked: true" in bridge_bus
-    bridge_replay_block = interpage.split("function handleYuiGuideChatBridgeData(data)", 1)[1].split(
-        "function drainPendingYuiGuideChatBridgeQueue",
+    relay_handler_block = interpage.split("function handleYuiGuideRelayedMessage(message)", 1)[1].split(
+        "function handleYuiGuideRelayedCustomEvent",
         1,
     )[0]
-    assert "case 'yui_guide_set_chat_input_locked':" in bridge_replay_block
-    assert "applyYuiGuideChatInputLocked(data.locked === true, data.reason || '')" in bridge_replay_block
+    assert "case 'yui_guide_set_chat_input_locked':" in relay_handler_block
+    assert "applyYuiGuideChatInputLocked(message.locked === true, message.reason || '')" in relay_handler_block
+    assert "case 'yui_guide_set_chat_input_locked':" in interpage
+    assert "applyYuiGuideChatInputLocked(event.data.locked === true, event.data.reason || '')" in interpage
     ready_block = takeover.split("onExternalChatReady()", 1)[1].split(
         "destroy()",
         1,
@@ -1891,21 +1895,30 @@ def test_externalized_tutorial_chat_ready_replays_input_lock():
 
 
 def test_new_user_icebreaker_choice_listener_posts_context():
-    script = (Path(__file__).resolve().parents[2] / "static" / "icebreaker/new-user-icebreaker.js").read_text(encoding="utf-8")
-    choice_block = script.split("function completeFromChoice(detail)", 1)[1].split(
-        "function handleTutorialEnded",
+    script = (Path(__file__).resolve().parents[2] / "static" / "tutorial/icebreaker/new-user-icebreaker.js").read_text(encoding="utf-8")
+    choice_block = script.split("function handleChoice(detail)", 1)[1].split(
+        "function applyFreeTextInterpretation",
+        1,
+    )[0]
+    append_block = script.split("function appendChatMessage(role, text, meta)", 1)[1].split(
+        "function speakViaProjectTts",
+        1,
+    )[0]
+    context_block = script.split("function postContextWithHeaders(headers, allowRetry)", 1)[1].split(
+        "function recordChoiceToPool",
         1,
     )[0]
 
-    assert "const option = detail && detail.option" in choice_block
-    assert "const choice = String((detail && detail.choice) || option.choice || '')" in choice_block
-    assert "const label = String((detail && detail.label) || option.label || '')" in choice_block
-    assert "const contextSynced = await postContext('user', label || choice, session.id);" in choice_block
-    assert "completed: contextSynced" in choice_block
-    assert "contextSyncPending: !contextSynced" in choice_block
-    assert "activeSession = null;" in choice_block
-    assert "fetch('/api/icebreaker/context'" in script
-    assert "return !!(body && body.ok === true);" in script
+    assert "window.addEventListener('neko:icebreaker-choice-selected'" in script
+    assert "handleChoice(event && event.detail);" in script
+    assert "var choice = String(detail.choice || '');" in choice_block
+    assert "var label = (detail.option && detail.option.label) || getText(session.localeData, option.labelKey);" in choice_block
+    assert "appendChatMessage('user', label, {" in choice_block
+    assert "return advanceWithChoice(session, option, choice, label, choiceNodeId);" in choice_block
+    assert "return appendLlmContext(role, messageText, meta || {}).then(" in append_block
+    assert "var ICEBREAKER_API_BASE = '/api/icebreaker';" in script
+    assert "fetch(ICEBREAKER_API_BASE + '/context'" in context_block
+    assert "return !!(data && data.ok);" in script
 
 
 def test_interpage_bundle_uses_static_asset_version_on_home_and_chat():
@@ -2181,7 +2194,7 @@ def test_compact_minimize_targets_inline_yarn_ball_button_center():
         "rememberCompactMinimizeBallTargetAnchor();"
     )
     assert set_mode_block.index("rememberCompactMinimizeBallTargetAnchor();") < set_mode_block.index(
-        "state.chatSurfaceMode = normalized;"
+        "commitSurfaceMode(normalized,"
     )
 
     target_block = script.split("function getMinimizedTarget(rect)", 1)[1].split(
@@ -2226,10 +2239,11 @@ def test_compact_minimize_does_not_replay_full_shell_collapse_animation():
         "function cycleChatSurfaceMode()",
         1,
     )[0]
-    assert "if (transitionOptions.skipShellCollapseAnimation === true" in set_mode_block
+    assert "(transitionOptions.skipShellCollapseAnimation === true || isSameWindowHost())" in set_mode_block
     assert "&& previousMode === 'compact'" in set_mode_block
-    assert "&& !isElectronChatWindow()" in set_mode_block
-    assert "&& !window.__LANLAN_IS_ELECTRON_PET__" in set_mode_block
+    # 小球由本页画的只有网页和同窗的桌面聊天页；桌面 Pet 页不画
+    assert "var pageMinimizedBall = usesPageBall() && !window.__LANLAN_IS_ELECTRON_PET__;" in set_mode_block
+    assert "&& pageMinimizedBall" in set_mode_block
     assert "setMinimized(nextMinimized, { skipShellCollapseAnimation: true });" in set_mode_block
     assert "setMinimized(nextMinimized);" in set_mode_block
 

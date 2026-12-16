@@ -94,6 +94,7 @@ from utils.character_memory import (
     symlink_chain_reaches_path,
     two_step_samefile_rename,
 )
+from main_logic.role_runtime.settings import enabled as role_runtime_enabled
 from utils.config_manager import (
     ensure_catgirl_character_id,
     assign_new_character_uid,
@@ -114,7 +115,7 @@ from utils.external_route_registry import (
     end_character_mutation,
     is_character_lifecycle_locked,
 )
-from utils.recent_file import capture_recent_generation, write_recent_payload
+from utils.recent_file import RecentBackupCleanupError, capture_recent_generation, write_recent_payload
 from utils.language_utils import normalize_language_code
 from utils.new_character_greeting_state import (
     mark_pending as mark_new_character_greeting_pending,
@@ -351,6 +352,7 @@ async def _clear_character_recent_history(
     character_name: str,
     *,
     expected_generation: tuple[str, int] | None = None,
+    retire_context: str | None = None,
 ) -> None:
     recent_path = Path(config_manager.memory_dir) / character_name / "recent.json"
     if expected_generation is None:
@@ -368,6 +370,7 @@ async def _clear_character_recent_history(
         recent_path,
         [],
         expected_generation=expected_generation,
+        retire_context=retire_context,
     )
 
 
@@ -421,6 +424,15 @@ async def _refresh_catgirl_context_after_profile_change(
     try:
         await _clear_character_recent_history(config_manager, name)
         result["recent_history_cleared"] = True
+    except RecentBackupCleanupError as exc:
+        # The active history and pending queue were already cleared. Keep the
+        # saved profile live even if removing its recovery copies needs a retry.
+        logger.warning("角色近期上下文已清空，但恢复副本清理未完成: errno=%s", exc.errno)
+        result.update({
+            "recent_history_cleared": True,
+            "partial_success": True,
+            "recovery_backup_cleanup_failed": True,
+        })
     except MaintenanceModeError:
         raise
     except Exception as exc:
@@ -1750,22 +1762,27 @@ async def _rename_catgirl_transaction(
         return _numeric_v2_preflight_failure_response(
             exc, numeric_theater_root, "重命名角色预检失败",
         )
-    memory_targets = list_character_memory_paths(_config_manager, old_name)
-    memory_targets.extend(list_character_memory_paths(_config_manager, new_name))
-    memory_targets.append(Path(_config_manager.memory_dir) / new_name)
-    memory_targets.extend(numeric_session_targets)
-    memory_targets.extend(numeric_public_archive_targets)
-    memory_targets.extend(numeric_receipt_targets)
-    memory_targets.append(numeric_session_index_path)
     # Include cover files in the snapshot so failed migration can roll back.
     old_face = _config_manager.card_faces_dir / f"{old_name}.png"
     new_face = _config_manager.card_faces_dir / f"{new_name}.png"
     old_meta = _config_manager.card_face_meta_path(old_name)
     new_meta = _config_manager.card_face_meta_path(new_name)
-    memory_targets.append(old_face)
-    memory_targets.append(new_face)
-    memory_targets.append(old_meta)
-    memory_targets.append(new_meta)
+
+    def _snapshot_rename_paths_sync(backup_root: Path):
+        # Release can flush the first accepted batch and create the source
+        # directory or a legacy recent file. Enumerate under the recent locks.
+        targets = [
+            *list_character_memory_paths(_config_manager, old_name),
+            *list_character_memory_paths(_config_manager, new_name),
+            Path(_config_manager.memory_dir) / new_name,
+            *numeric_session_targets,
+            *numeric_public_archive_targets,
+            *numeric_receipt_targets,
+            numeric_session_index_path,
+            old_face, new_face, old_meta, new_meta,
+        ]
+        return _snapshot_existing_paths(targets, backup_root)
+
     memory_server_reloaded = False
     memory_rename_result = None
     recent_transaction = None
@@ -1792,6 +1809,7 @@ async def _rename_catgirl_transaction(
                         reason=f"角色重命名前释放 SQLite 句柄: {old_name} -> {new_name}",
                         hold_derived_task_admission=True,
                         derived_task_claim_token=release_claim_token,
+                        flush_recent_pending=True,
                     )
                 )
             )
@@ -1838,7 +1856,7 @@ async def _rename_catgirl_transaction(
                 raise asyncio.CancelledError
 
             memory_snapshot_records, snapshot_cancelled = await _await_thread_call_to_completion(
-                _snapshot_existing_paths, memory_targets, Path(temp_dir),
+                _snapshot_rename_paths_sync, Path(temp_dir),
             )
             if snapshot_cancelled:
                 raise asyncio.CancelledError
@@ -2127,6 +2145,15 @@ async def _rename_catgirl_transaction(
         "memory_renamed": True,
         "memory_server_reloaded": memory_server_reloaded,
     }
+    if role_runtime_enabled():
+        # A non-default role has no global switch revision, but its pinned window
+        # still needs the committed rename of this exact character.
+        uid = get_character_uid(characters['猫娘'][new_name])
+        if uid:
+            result["renamed_role"] = {
+                "old_catgirl": old_name, "new_catgirl": new_name,
+                "character_uid": uid, "switch_revision": switch_revision,
+            }
     if not pending_rename_ok:
         result["partial_success"] = True
         result["pending_rename_ok"] = False

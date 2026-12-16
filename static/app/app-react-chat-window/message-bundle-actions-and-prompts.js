@@ -42,6 +42,7 @@
                         if (window.NekoChatWindow && (typeof window.NekoChatWindow.mount === 'function' || typeof window.NekoChatWindow.mountChatWindow === 'function')) {
                             resolve(window.NekoChatWindow);
                         } else {
+                            existing.dataset.error = 'true';
                             reject(new Error('React chat bundle loaded but API is missing'));
                         }
                     }, { once: true });
@@ -60,8 +61,10 @@
 
             script.onload = function () {
                 if (window.NekoChatWindow && (typeof window.NekoChatWindow.mount === 'function' || typeof window.NekoChatWindow.mountChatWindow === 'function')) {
+                    script.dataset.loaded = 'true';
                     resolve(window.NekoChatWindow);
                 } else {
+                    script.dataset.error = 'true';
                     reject(new Error('React chat bundle loaded but API is missing'));
                 }
             };
@@ -172,7 +175,10 @@
 
     I.ensureChatSurfaceVisible = function ensureChatSurfaceVisible() {
         var mode = I.getCurrentChatSurfaceMode();
-        if (mode === 'compact' && !I.minimized) {
+        var isMinimized = typeof I.isSurfaceMinimized === 'function'
+            ? I.isSurfaceMinimized()
+            : (mode === 'minimized' || !!I.minimized);
+        if (mode === 'compact' && !isMinimized) {
             var currentCompactRect = I.getCurrentCompactSurfaceRect();
             var compactTarget = I.getCompactSurfaceTarget();
             if (!currentCompactRect || !compactTarget) return false;
@@ -193,7 +199,7 @@
             );
         }
 
-        if (mode !== 'full' || I.minimized) return false;
+        if (mode !== 'full' || isMinimized) return false;
         var shell = I.getShell();
         if (!shell) return false;
 
@@ -604,6 +610,9 @@
     I.handleAudioMessageActiveChange = function handleAudioMessageActiveChange(active, phase) {
         I.state.audioMessageActive = active === true;
         I.state.audioMessagePhase = typeof phase === 'string' ? phase : (active === true ? 'active' : 'idle');
+        if (I.shellStateMachine && typeof I.shellStateMachine.syncAudioMessageLease === 'function') {
+            I.shellStateMachine.syncAudioMessageLease(I.state.audioMessageActive, I.state.audioMessagePhase);
+        }
         if (!I.state.audioMessageActive && typeof I.state.deferredAudioMessageTarget === 'string') {
             // 草稿刚结束：被推迟的收起马上生效，不留可以再点麦克风的空档
             I.state.audioMessageTarget = I.state.deferredAudioMessageTarget;
@@ -839,6 +848,42 @@
         if (!pathname) return;
         openToolbarActivityWindow(pathname, null, 'game:' + gameType);
     }
+
+    I.handleStickerOptimisticUpdate = function handleStickerOptimisticUpdate(detail) {
+        if (!detail || !detail.messageId || !Array.isArray(detail.items) || detail.items.length === 0) return;
+        if (detail.visitMode && typeof I.upsertVisitStickerBubble === 'function') {
+            I.upsertVisitStickerBubble(detail);
+            return;
+        }
+        if (window.appChat && typeof window.appChat.upsertReactUserStickerMessage === 'function') {
+            window.appChat.upsertReactUserStickerMessage(detail);
+        }
+    };
+
+    I.handleStickerOptimisticDiscard = function handleStickerOptimisticDiscard(messageId) {
+        if (!messageId) return;
+        if (typeof I.discardVisitStickerBubble === 'function') {
+            I.discardVisitStickerBubble(String(messageId));
+            return;
+        }
+        if (window.reactChatWindowHost && typeof window.reactChatWindowHost.removeMessage === 'function') {
+            window.reactChatWindowHost.removeMessage(String(messageId));
+        }
+    };
+
+    I.handleStickerBatchSubmit = function handleStickerBatchSubmit(detail) {
+        if (!detail || !Array.isArray(detail.items) || detail.items.length === 0) return false;
+        if (detail.visitMode && typeof I.submitVisitStickers === 'function') {
+            return I.submitVisitStickers(detail);
+        }
+        if (window.appButtons && typeof window.appButtons.sendStickerBatchPayload === 'function') {
+            return window.appButtons.sendStickerBatchPayload(detail);
+        }
+        if (detail.messageId) {
+            I.handleStickerOptimisticDiscard(String(detail.messageId));
+        }
+        return false;
+    };
 
     I.handleWatchTogetherLaunch = function handleWatchTogetherLaunch(request) {
         var payload = request && typeof request === 'object' ? request : { mode: 'open' };
@@ -2025,20 +2070,63 @@
     I.setViewProps = function setViewProps(nextViewProps) {
         var nextProps = nextViewProps || {};
         var surfaceModeChanged = false;
+        var restorableModeToPersist = null;
         if (Object.prototype.hasOwnProperty.call(nextProps, 'chatSurfaceMode')) {
-            var normalizedChatSurfaceMode = I.coerceChatSurfaceModeForHost(nextProps.chatSurfaceMode);
-            var previousChatSurfaceMode = I.getCurrentChatSurfaceMode();
-            surfaceModeChanged = normalizedChatSurfaceMode !== previousChatSurfaceMode;
-            if (surfaceModeChanged
-                && !Object.prototype.hasOwnProperty.call(nextProps, 'compactChatState')) {
-                I.resetCompactChatState();
+            var normalizedChatSurfaceMode;
+            var coercedRequestedMode = I.coerceChatSurfaceModeForHost(nextProps.chatSurfaceMode);
+            if (
+                coercedRequestedMode === 'minimized'
+                && typeof I.setChatSurfaceMode === 'function'
+            ) {
+                // Route minimize transitions through setChatSurfaceMode so lease checks
+                // (e.g. audio-message) and shell collapse run before minimized state commits.
+                var modeBeforeMinimize = I.getCurrentChatSurfaceMode();
+                I.setChatSurfaceMode('minimized', { source: 'set-view-props' });
+                normalizedChatSurfaceMode = I.getCurrentChatSurfaceMode();
+                surfaceModeChanged = normalizedChatSurfaceMode !== modeBeforeMinimize;
+            } else if (I.shellStateMachine && typeof I.shellStateMachine.applyViewPropsSurfaceMode === 'function') {
+                var sameWindowHost = typeof I.isSameWindowChatHost === 'function' && I.isSameWindowChatHost();
+                var pageBallMinimized = typeof I.usesPageMinimizedBall === 'function'
+                    && I.usesPageMinimizedBall()
+                    && typeof I.isShellMinimized === 'function'
+                    && I.isShellMinimized();
+                var viewModeResult = I.shellStateMachine.applyViewPropsSurfaceMode(nextProps.chatSurfaceMode, {
+                    isSameWindowHost: sameWindowHost,
+                    preserveMinimizedShell: sameWindowHost || pageBallMinimized
+                });
+                normalizedChatSurfaceMode = viewModeResult.mode;
+                surfaceModeChanged = viewModeResult.surfaceModeChanged === true;
+                if (viewModeResult.restorableModeChanged === true && viewModeResult.restorableMode) {
+                    restorableModeToPersist = viewModeResult.restorableMode;
+                }
+                if (surfaceModeChanged
+                    && !Object.prototype.hasOwnProperty.call(nextProps, 'compactChatState')) {
+                    I.resetCompactChatState();
+                }
+            } else {
+                normalizedChatSurfaceMode = I.coerceChatSurfaceModeForHost(nextProps.chatSurfaceMode);
+                var previousChatSurfaceMode = I.getCurrentChatSurfaceMode();
+                surfaceModeChanged = normalizedChatSurfaceMode !== previousChatSurfaceMode;
+                if (surfaceModeChanged
+                    && !Object.prototype.hasOwnProperty.call(nextProps, 'compactChatState')) {
+                    I.resetCompactChatState();
+                }
+                if (normalizedChatSurfaceMode !== 'minimized') {
+                    I.lastRestorableChatSurfaceMode = normalizedChatSurfaceMode;
+                } else if (previousChatSurfaceMode !== 'minimized') {
+                    I.lastRestorableChatSurfaceMode = previousChatSurfaceMode;
+                }
+                I.state.chatSurfaceMode = normalizedChatSurfaceMode;
             }
-            if (normalizedChatSurfaceMode !== 'minimized') {
-                I.lastRestorableChatSurfaceMode = normalizedChatSurfaceMode;
-            } else if (previousChatSurfaceMode !== 'minimized') {
-                I.lastRestorableChatSurfaceMode = previousChatSurfaceMode;
+            if (
+                coercedRequestedMode !== 'minimized'
+                && normalizedChatSurfaceMode !== 'minimized'
+                && I.isMinimizeTransitioning
+                && !(I.shellStateMachine && typeof I.shellStateMachine.isAuthoritativeSnapshotDriven === 'function' && I.shellStateMachine.isAuthoritativeSnapshotDriven())
+                && typeof I.applyMinimizedShellState === 'function'
+            ) {
+                I.applyMinimizedShellState(false);
             }
-            I.state.chatSurfaceMode = normalizedChatSurfaceMode;
             if (surfaceModeChanged) {
                 // 同 setChatSurfaceMode：mode 经此公开入口变更时取消挂起的延时折叠，防 full→compact
                 // hop 内陈旧折叠回调误折叠刚恢复的表面（Codex P2）。timer 已=0 时为 no-op。
@@ -2056,6 +2144,11 @@
                 if (!isTheaterPresentationActive(Object.assign({}, I.state.viewProps, nextProps))) {
                     I.persistChatSurfaceModePreference(normalizedChatSurfaceMode);
                 }
+            } else if (
+                restorableModeToPersist
+                && !isTheaterPresentationActive(Object.assign({}, I.state.viewProps, nextProps))
+            ) {
+                I.persistChatSurfaceModePreference(restorableModeToPersist);
             }
         }
         if (Object.prototype.hasOwnProperty.call(nextProps, 'compactChatState')) {
@@ -2814,10 +2907,13 @@
     }
 
     I.getStateSnapshot = function getStateSnapshot() {
+        var currentSurfaceMode = I.getCurrentChatSurfaceMode();
         return {
             mounted: I.mounted,
-            minimized: I.minimized,
-            chatSurfaceMode: I.getCurrentChatSurfaceMode(),
+            minimized: typeof I.isSurfaceMinimized === 'function'
+                ? I.isSurfaceMinimized()
+                : currentSurfaceMode === 'minimized',
+            chatSurfaceMode: currentSurfaceMode,
             compactChatState: I.getCurrentCompactChatState(),
             viewProps: Object.assign({}, I.ensureViewProps()),
             messages: I.state.messages.map(I.cloneMessage),

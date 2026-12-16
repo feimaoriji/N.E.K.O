@@ -114,10 +114,8 @@
         return true;
     }
 
-    function restoreChatComposerUnlessModelManagerHidden(chatContainer, textInputArea) {
+    function restoreChatComposerUnlessModelManagerHidden() {
         if (isMainUIHiddenByModelManager()) return;
-        if (chatContainer) chatContainer.classList.remove('minimized');
-        if (textInputArea) textInputArea.classList.remove('hidden');
         if (typeof window.syncVoiceChatComposerHidden === 'function') {
             window.syncVoiceChatComposerHidden(false);
         }
@@ -566,6 +564,10 @@
     // handleCatgirlSwitch — main character switching logic
     // ======================================================================
 
+    // The avatar temporarily clears its identity while loading. Keep only the
+    // verified target of this attempt; successors use the existing switch queue.
+    let activeRename = null;
+
     /**
      * Handle character (猫娘) switching triggered via WebSocket push.
      * Supports VRM and Live2D dual-model hot-switching.
@@ -575,6 +577,12 @@
      * @returns {Promise<boolean>} Whether this target was applied (not merely queued).
      */
     async function handleCatgirlSwitch(newCatgirl, oldCatgirl, options = {}) {
+        // Filter another window's target before recording its revision or replacing the chat.
+        const role = window.nekoWindowRole;
+        const predecessor = S._pendingCatgirlSwitch?.rename || activeRename;
+        const rename = options.rename ? { name: newCatgirl, uid: options.rename.character_uid } : null;
+        const applyRename = rename && role?.prepareRename?.(oldCatgirl, newCatgirl, rename.uid, predecessor);
+        if (rename ? !applyRename : predecessor || (role && !role.accepts(newCatgirl))) return false;
         const forceReload = !!options.forceReload;
         const recoveryRetry = !!options.recoveryRetry;
         const retryId = typeof options.retryId === 'string' ? options.retryId.trim() : '';
@@ -676,8 +684,19 @@
         }
 
         if (S.isSwitchingCatgirl) {
+            const queuedSwitch = S._pendingCatgirlSwitch;
+            if (rename) {
+                // A verified rename follows its predecessor even after the role
+                // stops being the default and no longer has a global revision.
+                S._pendingCatgirlSwitch = {
+                    newCatgirl,
+                    oldCatgirl: queuedSwitch?.rename ? queuedSwitch.oldCatgirl : oldCatgirl,
+                    switchRevision,
+                    rename,
+                };
+                return false;
+            }
             if (newCatgirl) {
-                const queuedSwitch = S._pendingCatgirlSwitch;
                 if (!switchRevision && queuedSwitch?.switchRevision > 0) {
                     console.log('[猫娘切换] 保留已排队的带版本目标，忽略无版本回执:', newCatgirl);
                     return false;
@@ -759,6 +778,7 @@
         // The backend's old and new names can match even if our last attempt rolled back.
         // 确认切换到不同角色后，清空上一任的搜歌任务
         window.invalidatePendingMusicSearch();
+        activeRename = rename;
         S.isSwitchingCatgirl = true;
         _switchOldSocket = S.socket;
         _switchOldHeartbeat = S.heartbeatInterval;
@@ -830,6 +850,7 @@
         console.log('[猫娘切换] 设置 isSwitchingCatgirl = true');
 
         const drainPendingCatgirlSwitch = (pending, didCommit, queuedReason) => {
+            activeRename = null;
             if (!pending?.newCatgirl) return;
             const sameCommittedTarget = didCommit && pending.newCatgirl === newCatgirl
                 && (!isChatFollower || (window.lanlan_config?.lanlan_name === newCatgirl && !pending.forceReload));
@@ -850,6 +871,7 @@
                     forceReload: !isChatFollower || !sameCommittedTarget,
                     queuedReason,
                     switchRevision: pending.switchRevision || 0,
+                    ...(pending.rename ? { rename: { character_uid: pending.rename.uid } } : {}),
                     recoveryRetry: !!pending.recoveryRetry,
                     retryId: pending.retryId || '',
                     // The first lookup may already have resolved a different model path.
@@ -885,7 +907,6 @@
         );
         let targetCharacterUid = '';
         let chatUiClearedForSwitch = false;
-        let previousChatContainerNodes = null;
         let previousReactMessages = null;
         let previousReactSwitchSnapshot = null;
         let previousDocumentTitle = document.title;
@@ -898,19 +919,6 @@
             try {
                 if (typeof previousDocumentTitle === 'string') {
                     document.title = previousDocumentTitle;
-                }
-                const chatContainer = document.getElementById('chatContainer');
-                if (chatContainer && Array.isArray(previousChatContainerNodes)) {
-                    const postClearNodes = Array.from(chatContainer.childNodes);
-                    chatContainer.innerHTML = '';
-                    previousChatContainerNodes.forEach(node => {
-                        try { chatContainer.appendChild(node); } catch (_e) { /* ignore */ }
-                    });
-                    postClearNodes.forEach(node => {
-                        if (!previousChatContainerNodes.includes(node)) {
-                            try { chatContainer.appendChild(node); } catch (_e) { /* ignore */ }
-                        }
-                    });
                 }
                 if (previousReactSwitchSnapshot
                         && window.reactChatWindowHost
@@ -1120,10 +1128,12 @@
             throwIfStale();
             const catgirlConfig = charactersData['猫娘']?.[newCatgirl];
 
-            if (!catgirlConfig) {
+            // A later replacement can already own the renamed slot. Keep the old
+            // binding unless the fetched target is still the role that was renamed.
+            targetCharacterUid = catgirlConfig?._reserved?.character_uid || '';
+            if (!catgirlConfig || (rename && targetCharacterUid !== rename.uid)) {
                 throw new Error(`未找到角色 ${newCatgirl} 的配置`);
             }
-            targetCharacterUid = catgirlConfig._reserved?.character_uid || '';
 
             const modelType = catgirlConfig.model_type || (catgirlConfig.vrm ? 'vrm' : 'live2d');
 
@@ -1432,8 +1442,6 @@
             }
 
             // 先保存旧角色聊天 UI 与全局 turn 状态快照，以便未 commit 前失败回滚时恢复
-            const chatContainer = document.getElementById('chatContainer');
-            previousChatContainerNodes = chatContainer ? Array.from(chatContainer.childNodes) : null;
             previousReactSwitchSnapshot = (window.reactChatWindowHost && typeof window.reactChatWindowHost.captureSwitchSnapshot === 'function')
                 ? window.reactChatWindowHost.captureSwitchSnapshot()
                 : null;
@@ -1457,9 +1465,6 @@
             chatUiClearedForSwitch = true;
 
             // 清空聊天记录和相关全局状态
-            if (chatContainer) {
-                chatContainer.innerHTML = '';
-            }
             if (window.reactChatWindowHost && typeof window.reactChatWindowHost.clearMessages === 'function') {
                 window.reactChatWindowHost.clearMessages();
             }
@@ -1563,9 +1568,7 @@
                     window.pngtuberManager._goodbyeClicked = false;
                 }
                 resetAvatarLockForCharacterSwitch('pngtuber');
-                const chatContainerPngtuber = document.getElementById('chat-container');
-                const textInputAreaPngtuber = document.getElementById('text-input-area');
-                restoreChatComposerUnlessModelManagerHidden(chatContainerPngtuber, textInputAreaPngtuber);
+                restoreChatComposerUnlessModelManagerHidden();
             } else if (effectiveModelType === 'vrm') {
                 // 加载 VRM 模型（currentSwitchId 在 try 顶部已无条件刷过，VRM 分支直接复用）
                 console.log('[猫娘切换] 进入VRM加载分支');
@@ -1966,11 +1969,7 @@
                     console.warn('[猫娘切换] VRM渲染器不存在或未初始化');
                 }
 
-                const chatContainerVrm = document.getElementById('chat-container');
-                const textInputArea = document.getElementById('text-input-area');
-                console.log('[猫娘切换] VRM - 恢复对话框 - chatContainer存在:', !!chatContainerVrm, '当前类:', chatContainerVrm ? chatContainerVrm.className : 'N/A');
-                restoreChatComposerUnlessModelManagerHidden(chatContainerVrm, textInputArea);
-                console.log('[猫娘切换] VRM - 对话框已恢复，当前类:', chatContainerVrm ? chatContainerVrm.className : 'N/A');
+                restoreChatComposerUnlessModelManagerHidden();
 
                 // 确保 VRM 按钮和锁图标可见
                 setTimeout(() => {
@@ -2202,9 +2201,7 @@
                     window.LanLan1.currentModel = null;
                 }
 
-                const chatContainerMmd = document.getElementById('chat-container');
-                const textInputAreaMmd = document.getElementById('text-input-area');
-                restoreChatComposerUnlessModelManagerHidden(chatContainerMmd, textInputAreaMmd);
+                restoreChatComposerUnlessModelManagerHidden();
 
                 // 延时显示 MMD 浮动按钮和锁图标
                 setTimeout(() => {
@@ -2407,9 +2404,7 @@
                     clearMMDCanvasLoadingSession(mmdCanvasL2d);
                 }
 
-                const chatContainerL2d = document.getElementById('chat-container');
-                const textInputAreaL2d = document.getElementById('text-input-area');
-                restoreChatComposerUnlessModelManagerHidden(chatContainerL2d, textInputAreaL2d);
+                restoreChatComposerUnlessModelManagerHidden();
 
                 // 延时重启 Ticker 和显示按钮（双重保险）
                 setTimeout(() => {
@@ -2487,6 +2482,8 @@
             // newCatgirl，剩下的只是 unlockAchievement 等无关副作用 await。从这里开始 watchdog
             // 触发应识别为"已完成"跳过回滚（避免破坏成功状态）。
             switchHasCommitted = true;
+            // A rollback before this point must keep the old pin and reopen URL.
+            if (applyRename) applyRename();
             // IPC can publish the receipt high-water before this handler starts.
             // Reflect the actual committed revision without lowering a newer receipt.
             if (window.lanlan_config && switchRevision > (window.lanlan_config.switch_revision || 0)) {
@@ -2796,6 +2793,8 @@
                     window.lanlan_config.switch_revision = switchRevision;
                 }
             }
+            // The new role is retained even if the avatar still needs recovery.
+            if (applyRename) applyRename();
             try {
                 document.title = `${newCatgirl} Terminal - Project N.E.K.O.`;
             } catch (_e) { /* ignore */ }
@@ -2865,9 +2864,7 @@
                 console.warn('[猫娘切换] 前滚提交头像范围失败:', avatarErr);
             }
             clearGoodbyeStateForCharacterSwitch();
-            const chatContainerRollForward = document.getElementById('chat-container');
-            const textInputAreaRollForward = document.getElementById('text-input-area');
-            restoreChatComposerUnlessModelManagerHidden(chatContainerRollForward, textInputAreaRollForward);
+            restoreChatComposerUnlessModelManagerHidden();
             if (typeof window.resetAgentUiForCharacterSwitch === 'function') {
                 Promise.resolve(window.resetAgentUiForCharacterSwitch(newCatgirl))
                     .catch(err => console.warn('[猫娘切换] 前滚刷新喵能力状态失败:', err));
@@ -2908,10 +2905,6 @@
     window.addEventListener('neko-cloudsave-character-reloaded', function (event) {
         var character_name = (event.detail || {}).character_name || '';
 
-        var chatContainer = document.getElementById('chatContainer');
-        if (chatContainer) {
-            chatContainer.innerHTML = '';
-        }
         if (window.reactChatWindowHost && typeof window.reactChatWindowHost.clearMessages === 'function') {
             window.reactChatWindowHost.clearMessages();
         }

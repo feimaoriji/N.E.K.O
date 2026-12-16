@@ -17,13 +17,15 @@
 
 import asyncio
 import json
-from contextlib import aclosing, suppress
+from contextlib import aclosing, nullcontext, suppress
 import logging
 import re
 from dataclasses import dataclass
 from functools import lru_cache, partial
 from itertools import zip_longest
 from typing import Any, Awaitable, Callable
+
+from main_logic.proactive_chat.attention import DispatchSkipped, ProactiveDispatch
 
 from config import (
     ANTI_REPEAT_DROP_THRESHOLD,
@@ -498,6 +500,7 @@ async def _make_proactive_llm(
 
 async def _llm_call_with_retry(
     *,
+    dispatch: ProactiveDispatch | None = None,
     model_config: ProactiveModelConfig,
     proactive_lang: str,
     lanlan_name: str,
@@ -535,10 +538,11 @@ async def _llm_call_with_retry(
     from utils.token_tracker import set_call_type
 
     set_call_type("proactive")
+    make_llm = dispatch.wrap(_make_proactive_llm) if dispatch is not None else _make_proactive_llm
     retry_delays = [1, 2]
     for attempt in range(3):
         try:
-            async with await _make_proactive_llm(
+            async with await make_llm(
                 model_config,
                 max_completion_tokens=max_completion_tokens,
                 use_vision=use_vision,
@@ -613,6 +617,7 @@ class Phase2GuardedOutput:
 
 async def _run_unified_phase1(
     *,
+    dispatch: ProactiveDispatch | None = None,
     model_config: ProactiveModelConfig,
     proactive_lang: str,
     lanlan_name: str,
@@ -654,6 +659,7 @@ async def _run_unified_phase1(
             master_name=master_name,
         )
         result_text = await _llm_call_with_retry(
+            dispatch=dispatch,
             model_config=model_config,
             proactive_lang=proactive_lang,
             lanlan_name=lanlan_name,
@@ -672,6 +678,8 @@ async def _run_unified_phase1(
             f"meme_kw={parsed.get('meme_keyword', 'N/A')}"
         )
         return parsed
+    except DispatchSkipped:
+        raise
     except Exception as exc:
         active_logger.warning(
             f"[{lanlan_name}] Phase 1 合并 LLM 调用异常: "
@@ -800,8 +808,23 @@ async def _default_privacy_mode_check() -> bool:
         return True
 
 
+def _dispatch_pass(skipped: DispatchSkipped) -> ProactiveChatResult:
+    # No output was handed off. Let the owning lifecycle finish this round.
+    return ProactiveChatResult(body=_proactive_pass_body(skipped.reason))
+
+
+async def _release_draft(
+    mgr: Any, proactive_sid: Any, current: Callable[[], bool] | None,
+) -> bool:
+    """A stale local opportunity is not a user turn."""
+    if current is not None and not current() and not mgr.state.is_proactive_preempted(proactive_sid):
+        return False
+    return await _release_proactive_turn(mgr, proactive_sid)
+
+
 async def _finalize_messenger_phase2_output(
     *,
+    current: Callable[[], bool] | None = None,
     mgr: Any,
     proactive_sid: Any,
     lanlan_name: str,
@@ -816,7 +839,7 @@ async def _finalize_messenger_phase2_output(
         or "[PASS]" in cleaned.upper()
         or _text_is_pass_sentinel(cleaned)
     ):
-        await _release_proactive_turn(mgr, proactive_sid)
+        await _release_draft(mgr, proactive_sid, current)
         return Phase2Generation(
             result=ProactiveChatResult(
                 body=_proactive_pass_body(
@@ -834,7 +857,7 @@ async def _finalize_messenger_phase2_output(
         or "[PASS]" in cleaned.upper()
         or _text_is_pass_sentinel(cleaned)
     ):
-        await _release_proactive_turn(mgr, proactive_sid)
+        await _release_draft(mgr, proactive_sid, current)
         return Phase2Generation(
             result=ProactiveChatResult(
                 body=_proactive_pass_body(
@@ -846,7 +869,7 @@ async def _finalize_messenger_phase2_output(
 
     response_text = _clean_proactive_reply(cleaned)
     if "[PASS]" in response_text.upper() or _text_is_pass_sentinel(response_text):
-        await _release_proactive_turn(mgr, proactive_sid)
+        await _release_draft(mgr, proactive_sid, current)
         return Phase2Generation(
             result=ProactiveChatResult(
                 body=_proactive_pass_body(
@@ -869,7 +892,7 @@ async def _finalize_messenger_phase2_output(
             lanlan_name,
             pipe_count,
         )
-        await _release_proactive_turn(mgr, proactive_sid)
+        await _release_draft(mgr, proactive_sid, current)
         return Phase2Generation(
             result=ProactiveChatResult(
                 body=_proactive_pass_body(
@@ -887,7 +910,7 @@ async def _finalize_messenger_phase2_output(
             token_count,
             PROACTIVE_PHASE2_OUTPUT_MAX_TOKENS,
         )
-        await _release_proactive_turn(mgr, proactive_sid)
+        await _release_draft(mgr, proactive_sid, current)
         return Phase2Generation(
             result=ProactiveChatResult(
                 body=_proactive_pass_body(
@@ -910,6 +933,7 @@ async def _finalize_messenger_phase2_output(
 
 async def _run_phase2_generation(
     *,
+    dispatch: ProactiveDispatch | None = None,
     mgr: Any,
     proactive_sid: Any,
     model_config: ProactiveModelConfig,
@@ -954,6 +978,7 @@ async def _run_phase2_generation(
     """
     active_logger = log or logger
     use_vision = bool(screenshot_b64 and model_config.has_vision_model)
+    current = dispatch.current if dispatch is not None else None
     disable_thinking = use_vision or not focus_thinking
     begin_text = _loc(BEGIN_GENERATE, proactive_lang)
     # The reminder sits last in the user turn: models followed it there while
@@ -1005,11 +1030,17 @@ async def _run_phase2_generation(
         vision_consent_epoch = getattr(mgr, "_proactive_vision_revocation_epoch", 0)
     live_consent_check = _proactive_vision_consent_checker(mgr, vision_consent_epoch)
 
+    def _dispatch_build_current() -> bool:
+        # Preserve preemption through both the initial build and a rewrite.
+        if round_is_current is not None and not round_is_current():
+            raise DispatchSkipped(PROACTIVE_REASON_DELIVERY_PREEMPTED)
+        return True
+
     base_make_llm = partial(
         _make_proactive_llm,
         model_config,
         live_consent_check=live_consent_check,
-        round_is_current=round_is_current,
+        round_is_current=_dispatch_build_current if dispatch is not None else round_is_current,
         vision_consent_required=vision_consent_required,
         cache_static_prefix=True,
     )
@@ -1038,6 +1069,9 @@ async def _run_phase2_generation(
                     await llm.aclose()
                 raise
         return llm
+
+    if dispatch is not None:
+        make_llm = dispatch.wrap(make_llm)
     silence_since_before_generation = _proactive_silence_since(mgr)
     generated: Phase2Generation | None = None
     messenger_used_output = False
@@ -1053,7 +1087,7 @@ async def _run_phase2_generation(
             )
 
         if _messenger_preempted():
-            await _release_proactive_turn(mgr, proactive_sid)
+            await _release_draft(mgr, proactive_sid, current)
             return Phase2GuardedOutput(
                 result=ProactiveChatResult(
                     body=_proactive_pass_body(
@@ -1145,7 +1179,7 @@ async def _run_phase2_generation(
                 "[%s] vision consent revoked before proactive messenger turn",
                 lanlan_name,
             )
-            await _release_proactive_turn(mgr, proactive_sid)
+            await _release_draft(mgr, proactive_sid, current)
             return Phase2GuardedOutput(
                 result=ProactiveChatResult(
                     body=_proactive_pass_body(
@@ -1156,7 +1190,7 @@ async def _run_phase2_generation(
             )
 
         if _messenger_preempted():
-            await _release_proactive_turn(mgr, proactive_sid)
+            await _release_draft(mgr, proactive_sid, current)
             return Phase2GuardedOutput(
                 result=ProactiveChatResult(
                     body=_proactive_pass_body(
@@ -1187,11 +1221,16 @@ async def _run_phase2_generation(
             for_owner_block=clean_for_owner,
             log=active_logger,
         )
-        messenger_outcome = await request_messenger_proactive_turn(
-            messenger_payload,
-            lanlan_name=lanlan_name,
-            log=active_logger,
-        )
+        # Return the shared slot before any fallback starts its own call.
+        try:
+            with dispatch.attempt() if dispatch is not None else nullcontext():
+                messenger_outcome = await request_messenger_proactive_turn(
+                    messenger_payload,
+                    lanlan_name=lanlan_name,
+                    log=active_logger,
+                )
+        except DispatchSkipped as skipped:
+            return Phase2GuardedOutput(result=_dispatch_pass(skipped))
         if messenger_outcome.succeeded and on_model_reply is not None:
             on_model_reply()
             on_model_reply = None
@@ -1208,7 +1247,7 @@ async def _run_phase2_generation(
                 "[%s] proactive messenger abandoned after user takeover during turn",
                 lanlan_name,
             )
-            await _release_proactive_turn(mgr, proactive_sid)
+            await _release_draft(mgr, proactive_sid, current)
             return Phase2GuardedOutput(
                 result=ProactiveChatResult(
                     body=_proactive_pass_body(
@@ -1230,7 +1269,7 @@ async def _run_phase2_generation(
                         "[%s] privacy mode enabled during proactive messenger turn; suppressing reply",
                         lanlan_name,
                     )
-                    await _release_proactive_turn(mgr, proactive_sid)
+                    await _release_draft(mgr, proactive_sid, current)
                     return Phase2GuardedOutput(
                         result=ProactiveChatResult(
                             body=_proactive_pass_body(
@@ -1242,6 +1281,7 @@ async def _run_phase2_generation(
             messenger_used_output = True
             messenger_used_image = bool(messenger_payload.get("images"))
             generated = await _finalize_messenger_phase2_output(
+                current=current,
                 mgr=mgr,
                 proactive_sid=proactive_sid,
                 lanlan_name=lanlan_name,
@@ -1252,7 +1292,22 @@ async def _run_phase2_generation(
     if generated is None:
         messenger_used_output = False
         messenger_used_image = False
+
+        async def before_cache_retry() -> bool:
+            # The client is about to resend the original payload, without
+            # rebuilding the messages or passing through make_llm again.
+            try:
+                await _check_proactive_vision_consent(live_consent_check)
+            except Exception:
+                return False
+            return round_is_current is None or round_is_current()
+
+        async def before_text_retry() -> bool:
+            # A retry can precede the first chunk and its normal turn check.
+            return dispatch is not None and dispatch.current()
+
         generated = await _generate_phase2_stream(
+            current=current,
             mgr=mgr,
             proactive_sid=proactive_sid,
             lanlan_name=lanlan_name,
@@ -1269,6 +1324,10 @@ async def _run_phase2_generation(
             log=active_logger,
             on_model_reply=on_model_reply,
             on_image_refused=_chat_image_refusal_hook(model_config),
+            before_cache_retry=(
+                before_cache_retry if use_vision or vision_consent_required
+                else before_text_retry if dispatch is not None else None
+            ),
         )
     if generated.result is not None:
         return Phase2GuardedOutput(result=generated.result)
@@ -1282,7 +1341,7 @@ async def _run_phase2_generation(
             "[%s] proactive Phase 2 abandoned after user interaction during generation",
             lanlan_name,
         )
-        await _release_proactive_turn(mgr, proactive_sid)
+        await _release_draft(mgr, proactive_sid, current)
         return Phase2GuardedOutput(
             result=ProactiveChatResult(
                 body=_proactive_pass_body(
@@ -1293,6 +1352,7 @@ async def _run_phase2_generation(
         )
 
     return await _guard_phase2_output(
+        current=current,
         mgr=mgr,
         proactive_sid=proactive_sid,
         lanlan_name=lanlan_name,
@@ -1377,6 +1437,7 @@ def _decide_phase1_channels(
 
 async def _generate_phase2_stream(
     *,
+    current: Callable[[], bool] | None = None,
     mgr: Any,
     proactive_sid: Any,
     lanlan_name: str,
@@ -1393,6 +1454,7 @@ async def _generate_phase2_stream(
     log: logging.Logger | None = None,
     on_model_reply: Callable[[], None] | None = None,
     on_image_refused: Callable[[], None] | None = None,
+    before_cache_retry: Callable[[], Awaitable[bool]] | None = None,
 ) -> Phase2Generation:
     """Run the guarded Phase 2 stream and preserve its legacy abort semantics.
 
@@ -1464,7 +1526,8 @@ async def _generate_phase2_stream(
                 use_vision=phase2_use_vision,
                 disable_thinking=phase2_disable_thinking,
             ) as llm:
-                async with aclosing(llm.astream(messages)) as stream:
+                retry_guard = {"before_cache_retry": before_cache_retry} if before_cache_retry else {}
+                async with aclosing(llm.astream(messages, **retry_guard)) as stream:
                     async for chunk in stream:
                         # LLMStreamChunk carries the stop reason on the chunk
                         # itself; response_metadata only holds token usage.
@@ -1475,7 +1538,7 @@ async def _generate_phase2_stream(
                         if on_model_reply is not None:
                             on_model_reply()
                             on_model_reply = None
-                        if mgr.state.is_proactive_preempted(proactive_sid):
+                        if mgr.state.is_proactive_preempted(proactive_sid) or (current is not None and not current()):
                             print(
                                 f"[{lanlan_name}] Phase 2 astream chunk 前检测到抢占，abort"
                             )
@@ -1558,6 +1621,8 @@ async def _generate_phase2_stream(
                         )
                         if safe_text and await _emit_safe(safe_text):
                             break
+    except DispatchSkipped as skipped:
+        return Phase2Generation(result=_dispatch_pass(skipped))
     except (asyncio.TimeoutError, Exception) as exc:
         active_logger.warning(
             "[%s] Phase 2 流式调用异常: %s: %s",
@@ -1571,6 +1636,10 @@ async def _generate_phase2_stream(
                 # Phase 2 never retries; later rounds talk without the screenshot.
                 on_image_refused()
         _abort(PROACTIVE_REASON_PASS_GENERATION_EMPTY)
+
+    # EOF or client cleanup can yield after the final chunk's turn check.
+    if not aborted and current is not None and not current():
+        _abort(PROACTIVE_REASON_DELIVERY_PREEMPTED)
 
     if pass_probe and not aborted:
         if "[PASS]" in pass_probe.upper():
@@ -1643,6 +1712,8 @@ async def _generate_phase2_stream(
                         ) or ""
                         fix_metadata = getattr(fix_response, "response_metadata", None) or {}
                         fix_truncated = fix_metadata.get("finish_reason") in {"length", "max_tokens"}
+            except DispatchSkipped as skipped:
+                return Phase2Generation(result=_dispatch_pass(skipped))
             except Exception as exc:
                 active_logger.warning(
                     "[%s] Phase 2 格式自救 regen 失败: %s",
@@ -1652,7 +1723,10 @@ async def _generate_phase2_stream(
                 fix_text = ""
             fixed = (fix_text or "").strip()
             fixed, fix_tag = _parse_proactive_phase2_prefix(fixed, final=True)
-            if (
+            # The repair and its cleanup may outlive the original opening.
+            if not aborted and current is not None and not current():
+                _abort(PROACTIVE_REASON_DELIVERY_PREEMPTED)
+            elif (
                 (fix_tag or not expects_source_tag)
                 and not fix_truncated
                 and fix_tag != "PASS"
@@ -1683,7 +1757,7 @@ async def _generate_phase2_stream(
     )
     if aborted or not full_text.strip():
         final_reason = abort_reason_code or PROACTIVE_REASON_PASS_GENERATION_EMPTY
-        if await _release_proactive_turn(mgr, proactive_sid):
+        if await _release_draft(mgr, proactive_sid, current):
             active_logger.debug(
                 "[%s] Phase 2 abort，已中断 TTS + 前端音频", lanlan_name
             )
@@ -1710,7 +1784,7 @@ async def _generate_phase2_stream(
         # An envelope such as ``{"text":"PASS"}`` or an escaped ``[PASS]``
         # only reveals the sentinel after unwrapping, so the in-stream PASS
         # probes never saw it.
-        await _release_proactive_turn(mgr, proactive_sid)
+        await _release_draft(mgr, proactive_sid, current)
         return Phase2Generation(
             result=ProactiveChatResult(
                 body=_proactive_pass_body(
@@ -1729,7 +1803,7 @@ async def _generate_phase2_stream(
         print(f"[{lanlan_name}] Phase 2 清理后正文未通过竖线/长度检查，drop")
         response_text = ""
     if not response_text:
-        if not await _release_proactive_turn(mgr, proactive_sid):
+        if not await _release_draft(mgr, proactive_sid, current):
             active_logger.info(
                 "[%s] cleaned proactive output is empty; sid not rotated "
                 "(taken over or no longer owned)",
@@ -1763,6 +1837,7 @@ async def _generate_phase2_stream(
 
 async def _guard_phase2_output(
     *,
+    current: Callable[[], bool] | None = None,
     mgr: Any,
     proactive_sid: Any,
     lanlan_name: str,
@@ -1811,6 +1886,18 @@ async def _guard_phase2_output(
             is_music_used=is_music_used,
             used_vision_image=used_vision_image,
         )
+
+    def expired_draft() -> Phase2GuardedOutput | None:
+        # Until delivery, the round owner can discard a stale candidate without
+        # recording a repeat decision or announcing a user turn.
+        if current is None or current():
+            return None
+        return Phase2GuardedOutput(
+            result=ProactiveChatResult(body=_proactive_pass_body(PROACTIVE_REASON_DELIVERY_PREEMPTED))
+        )
+
+    if (expired := expired_draft()) is not None:
+        return expired
 
     music_only_pending = (
         "music" in active_channels
@@ -1893,7 +1980,7 @@ async def _guard_phase2_output(
             f"[{lanlan_name}] 主动搭话命中用户明确要求回避的话题，已拦截 "
             f"({len(directive_hits)} 项)"
         )
-        await _release_proactive_turn(mgr, proactive_sid)
+        await _release_draft(mgr, proactive_sid, current)
         return _output(
             result=ProactiveChatResult(
                 body=_proactive_pass_body(
@@ -1954,7 +2041,7 @@ async def _guard_phase2_output(
             f"(similarity={similarity_score:.3f}, "
             f"threshold={_PROACTIVE_SIMILARITY_THRESHOLD:.2f})"
         )
-        if not await _release_proactive_turn(mgr, proactive_sid):
+        if not await _release_draft(mgr, proactive_sid, current):
             active_logger.info(
                 "[%s] repeat guard hit; sid not rotated (taken over or no longer owned)",
                 lanlan_name,
@@ -1981,6 +2068,9 @@ async def _guard_phase2_output(
     except Exception as exc:  # pragma: no cover - defensive
         active_logger.debug("[AntiRepeat] corpus unavailable: %s", exc)
         anti_repeat_corpus = None
+
+    if (expired := expired_draft()) is not None:
+        return expired
 
     if anti_repeat_corpus is not None and not exempt_text_dedup:
         try:
@@ -2169,6 +2259,8 @@ async def _guard_phase2_output(
                         if hasattr(regen_response, "content")
                         else ""
                     ) or ""
+        except DispatchSkipped as skipped:
+            return _output(result=_dispatch_pass(skipped))
         except Exception as exc:
             active_logger.warning(
                 "[%s] proactive BM25 regen LLM call failed: %s",
@@ -2187,7 +2279,7 @@ async def _guard_phase2_output(
                 "[%s] proactive regen abandoned after user interaction",
                 lanlan_name,
             )
-            await _release_proactive_turn(mgr, proactive_sid)
+            await _release_draft(mgr, proactive_sid, current)
             return _output(
                 result=ProactiveChatResult(
                     body=_proactive_pass_body(
@@ -2196,6 +2288,9 @@ async def _guard_phase2_output(
                     )
                 )
             )
+
+        if (expired := expired_draft()) is not None:
+            return expired
 
         cleaned = (regen_text or "").strip()
         # Unwrapping drops envelope fields such as ``"source":"[PASS]"``, so
@@ -2223,7 +2318,7 @@ async def _guard_phase2_output(
                 "[%s] proactive BM25 regen returned empty/PASS/untagged, drop",
                 lanlan_name,
             )
-            await _release_proactive_turn(mgr, proactive_sid)
+            await _release_draft(mgr, proactive_sid, current)
             return _output(
                 result=ProactiveChatResult(
                     body=_proactive_pass_body(
@@ -2280,7 +2375,7 @@ async def _guard_phase2_output(
                 lanlan_name,
                 len(regen_directive_hits),
             )
-            await _release_proactive_turn(mgr, proactive_sid)
+            await _release_draft(mgr, proactive_sid, current)
             return _output(
                 result=ProactiveChatResult(
                     body=_proactive_pass_body(
@@ -2320,7 +2415,7 @@ async def _guard_phase2_output(
                 lanlan_name,
                 regen_total,
             )
-            await _release_proactive_turn(mgr, proactive_sid)
+            await _release_draft(mgr, proactive_sid, current)
             return _output(
                 result=ProactiveChatResult(
                     body=_proactive_pass_body(
@@ -2370,7 +2465,7 @@ async def _guard_phase2_output(
                 regen_unanswered_repeat_signal.considered_count,
                 regen_unanswered_repeat_signal.best_similarity,
             )
-            await _release_proactive_turn(mgr, proactive_sid)
+            await _release_draft(mgr, proactive_sid, current)
             return _output(
                 result=ProactiveChatResult(
                     body=_proactive_pass_body(
@@ -2412,7 +2507,7 @@ async def _guard_phase2_output(
                 lanlan_name,
                 regen_similarity,
             )
-            await _release_proactive_turn(mgr, proactive_sid)
+            await _release_draft(mgr, proactive_sid, current)
             return _output(
                 result=ProactiveChatResult(
                     body=_proactive_pass_body(
@@ -2452,7 +2547,7 @@ async def _guard_phase2_output(
         is_music_used = False
         music_content = None
         source_tag = "PASS"
-        if not await _release_proactive_turn(mgr, proactive_sid):
+        if not await _release_draft(mgr, proactive_sid, current):
             active_logger.info(
                 "[%s] 降级拦截 abort，sid 未轮换（已被接管或不再归属）",
                 lanlan_name,

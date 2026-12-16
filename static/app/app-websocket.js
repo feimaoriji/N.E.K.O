@@ -549,16 +549,16 @@
 
     // ---- DOM element shortcuts (resolved lazily / once) ----
     function $id(id) { return document.getElementById(id); }
-    function micButton()          { return $id('micButton'); }
-    function muteButton()         { return $id('muteButton'); }
-    function screenButton()       { return $id('screenButton'); }
-    function stopButton()         { return $id('stopButton'); }
-    function resetSessionButton() { return $id('resetSessionButton'); }
-    function returnSessionButton(){ return $id('returnSessionButton'); }
+
+    function patchSessionControls(updates, reason) {
+        var sessionControl = window.nekoSessionControl;
+        if (sessionControl && typeof sessionControl.patch === 'function') {
+            sessionControl.patch(updates, reason);
+        }
+    }
     function textInputBox()       { return $id('textInputBox'); }
     function textSendButton()     { return $id('textSendButton'); }
     function screenshotButton()   { return $id('screenshotButton'); }
-    function chatContainer()      { return $id('chatContainer'); }
 
     function resolveDesktopCaptureProvider() {
         return typeof window.getDesktopCaptureProvider === 'function'
@@ -759,21 +759,14 @@
         S.lastVoiceUserMessage = null;
         S.lastVoiceUserMessageTime = 0;
 
-        var mb = micButton();
-        if (mb) {
-            mb.classList.remove('active');
-            mb.classList.remove('recording');
-            mb.disabled = false;
-        }
-        var sb = screenButton();
-        if (sb) {
-            sb.classList.remove('active');
-            sb.disabled = true;
-        }
-        var mu = muteButton(); if (mu) mu.disabled = true;
-        var st = stopButton(); if (st) st.disabled = true;
-        var rs = resetSessionButton(); if (rs) rs.disabled = false;
-        var rt = returnSessionButton(); if (rt) rt.disabled = true;
+        patchSessionControls({
+            mic: { active: false, recording: false, disabled: false },
+            screen: { active: false, disabled: true },
+            mute: { disabled: true },
+            stop: { disabled: true },
+            reset: { disabled: false },
+            returnSession: { disabled: true }
+        }, 'auto-close-mic');
         var ts = textSendButton(); if (ts) ts.disabled = false;
         var ti = textInputBox(); if (ti) ti.disabled = false;
         var ss = screenshotButton(); if (ss) ss.disabled = false;
@@ -1662,15 +1655,7 @@
             return true;
         }
 
-        var messageDiv = document.createElement('div');
-        messageDiv.classList.add('message', 'gemini');
-        messageDiv.textContent = '[' + timeStr + '] \u{1F380} ' + cleanText;
-        var cc = chatContainer();
-        if (!cc) return false;
-        cc.appendChild(messageDiv);
-        window.currentTurnGeminiBubbles = [messageDiv];
-        cc.scrollTop = cc.scrollHeight;
-        return true;
+        return false;
     }
 
     // preview.asrTurnId 记录“屏幕上这个预览气泡属于哪一轮独立 ASR”。后端的
@@ -1937,6 +1922,7 @@
         // response_discarded / socket_close / user_activity_cancel 路径调用，
         // 等于把 marker 接进了完整的 turn 生命周期收尾。
         S.pendingTextTurnSubmitAt = 0;
+        notifyStickerTurnState();
     }
 
     function clearPendingRollbackForRequest(requestId) {
@@ -2350,12 +2336,33 @@
         }
     }
 
+    function notifyStickerTurnState() {
+        try {
+            window.dispatchEvent(new CustomEvent('neko-sticker-turn-state'));
+        } catch (_) { /* noop */ }
+    }
+
+    function handleStickerDeferred(reason, requestId) {
+        if (requestId && window.appButtons && typeof window.appButtons.markTextSubmissionRefused === 'function') {
+            window.appButtons.markTextSubmissionRefused(requestId);
+        }
+        notifyStickerTurnState();
+        if (reason === 'voice_session_active' && typeof window.showStatusToast === 'function') {
+            window.showStatusToast(
+                window.t ? window.t('chat.stickerDisabledInVoice') : 'Stickers are paused during voice calls',
+                3000
+            );
+        }
+    }
+
     function applyUserActivityCancel(interruptedSpeechId, source) {
         clearPendingUserActivityCancel();
         emitAssistantSpeechCancel(source || 'user_activity');
         S.assistantTurnId = null;
+        S.activeAudioSpeechGenerationId = null;
         window._nekoAssistantTurnId = null;
         clearPendingAssistantTurnStart();
+        notifyStickerTurnState();
         S.interruptedSpeechId = interruptedSpeechId || null;
         S.pendingDecoderReset = true;
         S.skipNextAudioBlob = false;
@@ -2444,6 +2451,7 @@
         S.assistantTurnCompletionSource = null;
         clearPendingAssistantTurnStart();
         S.currentPlayingSpeechId = null;
+        S.activeAudioSpeechGenerationId = null;
         S.currentPlayingSpeechCorrelationId = '';
         S.interruptedSpeechId = null;
         S.pendingDecoderReset = false;
@@ -2454,6 +2462,7 @@
         logAssistantLifecycle('clearAssistantLifecycleOnDisconnect', {
             source: source || 'socket_close'
         });
+        notifyStickerTurnState();
     }
 
     function stopAssistantTextOutputOnSessionEnd(source) {
@@ -4083,29 +4092,6 @@
                     }
                     window.realisticGeminiCurrentTurnId = null;
 
-                    // Fallback: clear trailing gemini bubbles not tracked
-                    var cc = chatContainer();
-                    if (!hadTrackedBubbles &&
-                        cc && cc.children && cc.children.length > 0) {
-                        var _fallbackHost = window.reactChatWindowHost;
-                        var toRemove = [];
-                        for (var i = cc.children.length - 1; i >= 0; i--) {
-                            var el = cc.children[i];
-                            if (el.classList && el.classList.contains('message') && el.classList.contains('gemini')) {
-                                toRemove.push(el);
-                            } else {
-                                break;
-                            }
-                        }
-                        toRemove.forEach(function (el) {
-                            if (_fallbackHost && typeof _fallbackHost.removeMessage === 'function' &&
-                                el && el.dataset && el.dataset.reactChatMessageId) {
-                                _fallbackHost.removeMessage(el.dataset.reactChatMessageId);
-                            }
-                            if (el && el.parentNode) el.parentNode.removeChild(el);
-                        });
-                    }
-
                     window._geminiTurnFullText = '';
                     window._geminiTurnSpokenText = '';
                     window._geminiTurnSpokenSplit = false;
@@ -4200,9 +4186,6 @@
 
                         if (!response.will_retry && response.message) {
                             appendAssistantStatusMessage(translatedDiscardMsg);
-                        } else {
-                            var cc3 = chatContainer();
-                            if (cc3) cc3.scrollTop = cc3.scrollHeight;
                         }
                     }
 
@@ -4287,16 +4270,6 @@
                         if (typeof window.appendMessage === 'function') {
                             window.appendMessage(response.text, 'user', true);
                         }
-                        if (S.isRecording) {
-                            var cc4 = chatContainer();
-                            if (cc4) {
-                                var userMessages = cc4.querySelectorAll('.message.user');
-                                if (userMessages.length > 0) {
-                                    S.lastVoiceUserMessage = userMessages[userMessages.length - 1];
-                                    S.lastVoiceUserMessageTime = now;
-                                }
-                            }
-                        }
                     }
 
                 // -------- user_activity --------
@@ -4363,14 +4336,20 @@
                             S.pendingDecoderReset = false;
                         }
                         S.currentPlayingSpeechId = speechId;
+                        S.activeAudioSpeechGenerationId = speechId;
                         S.currentPlayingSpeechCorrelationId = String(
                             response.sdk_speech_correlation_id || ''
                         );
                         S.interruptedSpeechId = null;
+                        notifyStickerTurnState();
                     } else if (!shouldSkip && speechId && response.sdk_speech_correlation_id) {
                         S.currentPlayingSpeechCorrelationId = String(
                             response.sdk_speech_correlation_id
                         );
+                        if (!S.activeAudioSpeechGenerationId) {
+                            S.activeAudioSpeechGenerationId = speechId;
+                            notifyStickerTurnState();
+                        }
                     }
 
                     S.pendingAudioChunkMetaQueue.push({
@@ -4412,6 +4391,10 @@
                     logAssistantLifecycle('ws:audio_done', {
                         speechId: response.speech_id || null
                     });
+                    if (!response.speech_id || S.activeAudioSpeechGenerationId === response.speech_id) {
+                        S.activeAudioSpeechGenerationId = null;
+                    }
+                    notifyStickerTurnState();
                     // 按 speech_id 的附加派发（串门 pacer 据此判一行的结束标记，
                     // docs/design/visit-infrastructure.md §4.5 visit_speech_progress）；播放器逻辑不变
                     try {
@@ -4475,11 +4458,13 @@
                     }
 
                     if (S.isRecording) {
-                        var mb = micButton(); if (mb) mb.disabled = true;
-                        var mu = muteButton(); if (mu) mu.disabled = false;
-                        var sb = screenButton(); if (sb) sb.disabled = false;
-                        var st = stopButton(); if (st) st.disabled = true;
-                        var rs = resetSessionButton(); if (rs) rs.disabled = false;
+                        patchSessionControls({
+                            mic: { disabled: true },
+                            mute: { disabled: false },
+                            screen: { disabled: false },
+                            stop: { disabled: true },
+                            reset: { disabled: false }
+                        }, 'screen-share-error');
                     } else if (S.isTextSessionActive) {
                         var ss = screenshotButton(); if (ss) ss.disabled = false;
                     }
@@ -4547,6 +4532,13 @@
                         }
                     }
 
+                // -------- sticker_queued / sticker_deferred --------
+                } else if (response.type === 'sticker_queued') {
+                    // 后端已在当前发言结束后排队合并本批贴纸，无需弹窗打扰
+
+                } else if (response.type === 'sticker_deferred') {
+                    handleStickerDeferred(response.reason, response.request_id);
+
                 // -------- status --------
                 } else if (response.type === 'status') {
                     var statusCode = null;
@@ -4562,6 +4554,17 @@
 
                     if (statusCode && Object.prototype.hasOwnProperty.call(VISIT_STATUS_TOAST_KEYS, statusCode)) {
                         _showVisitStatus(statusCode, statusDetails || {}, _thisSocket);
+                        return;
+                    }
+
+                    if (statusCode === 'sticker_queued') {
+                        return;
+                    }
+                    if (statusCode === 'sticker_deferred') {
+                        handleStickerDeferred(
+                            statusDetails && statusDetails.reason,
+                            (statusDetails && statusDetails.request_id) || response.request_id
+                        );
                         return;
                     }
 
@@ -5117,13 +5120,19 @@
                     var isStickyInfo = statusCode && stickyInfoCodes.indexOf(statusCode) !== -1;
                     var highPriorityInfoCodes = ['FREE_API_AUTO_CLOSE_VOICE'];
                     var isHighPriorityInfo = statusCode && highPriorityInfoCodes.indexOf(statusCode) !== -1;
+                    var summaryAlertCodes = [
+                        'MEMORY_SUMMARY_CONFIG_ERROR',
+                        'MEMORY_SUMMARY_FAILED_REPEATEDLY',
+                        'MEMORY_SUMMARY_HARD_CAP_TRIMMED'
+                    ];
+                    var isSummaryAlert = statusCode && summaryAlertCodes.indexOf(statusCode) !== -1;
                     if (isHighPriorityInfo) {
                         S._lastAutoCloseMicToastAt = Date.now();
                     }
 
                     if (typeof window.showStatusToast === 'function') window.showStatusToast(
                         translatedMessage,
-                        (isPolicyViolation || isStickyInfo) ? 8000 : (isHighPriorityInfo ? 7000 : 4000),
+                        (isPolicyViolation || isStickyInfo || isSummaryAlert) ? 8000 : (isHighPriorityInfo ? 7000 : 4000),
                         { important: isCriticalError, priority: isStickyInfo ? 50 : (isHighPriorityInfo ? 80 : undefined) }
                     );
 
@@ -5158,12 +5167,14 @@
                             }
                             if (typeof window.hideLive2d === 'function') window.hideLive2d();
 
-                            var _mb = micButton(); if (_mb) _mb.disabled = true;
-                            var _mu = muteButton(); if (_mu) _mu.disabled = true;
-                            var _sb = screenButton(); if (_sb) _sb.disabled = true;
-                            var _st = stopButton(); if (_st) _st.disabled = true;
-                            var _rs = resetSessionButton(); if (_rs) _rs.disabled = true;
-                            var _rt = returnSessionButton(); if (_rt) _rt.disabled = true;
+                            patchSessionControls({
+                                mic: { disabled: true },
+                                mute: { disabled: true },
+                                screen: { disabled: true },
+                                stop: { disabled: true },
+                                reset: { disabled: true },
+                                returnSession: { disabled: true }
+                            }, 'disconnect-restart-pending');
 
                             // Snapshot the voice-start intent this restart is acting on --
                             // HERE, where the restart is decided, not inside the callback
@@ -5380,11 +5391,13 @@
                                         if (typeof window.abortVoiceStartForBlockedRoute === 'function') {
                                             window.abortVoiceStartForBlockedRoute();
                                         }
-                                        var _muB = muteButton(); if (_muB) _muB.disabled = true;
-                                        var _sbB = screenButton(); if (_sbB) _sbB.disabled = true;
-                                        var _stB = stopButton(); if (_stB) _stB.disabled = true;
-                                        var _rsB = resetSessionButton(); if (_rsB) _rsB.disabled = false;
-                                        var _rtB = returnSessionButton(); if (_rtB) _rtB.disabled = false;
+                                        patchSessionControls({
+                                            mute: { disabled: true },
+                                            screen: { disabled: true },
+                                            stop: { disabled: true },
+                                            reset: { disabled: false },
+                                            returnSession: { disabled: false }
+                                        }, 'disconnect-restart-blocked-route');
                                         if (typeof window.syncFloatingMicButtonState === 'function') {
                                             window.syncFloatingMicButtonState(false);
                                         }
@@ -5467,10 +5480,10 @@
                                         window.showStatusToast(window.t ? window.t('app.restartFailed', { error: error.message }) : ('重启失败: ' + error.message), 5000);
                                     }
 
-                                    var mb2 = micButton();
-                                    if (mb2) { mb2.classList.remove('recording'); mb2.classList.remove('active'); }
-                                    var sb2 = screenButton();
-                                    if (sb2) sb2.classList.remove('active');
+                                    patchSessionControls({
+                                        mic: { recording: false, active: false },
+                                        screen: { active: false }
+                                    }, 'disconnect-restart-failed-clear');
 
                                     S.isRecording = false;
                                     S.voiceChatActive = false;
@@ -5484,15 +5497,16 @@
                                     if (typeof window.syncFloatingMicButtonState === 'function') window.syncFloatingMicButtonState(false);
                                     if (typeof window.syncFloatingScreenButtonState === 'function') window.syncFloatingScreenButtonState(false);
 
-                                    var mb3 = micButton(); if (mb3) mb3.disabled = false;
+                                    patchSessionControls({
+                                        mic: { disabled: false },
+                                        reset: { disabled: false },
+                                        mute: { disabled: true },
+                                        screen: { disabled: true },
+                                        stop: { disabled: true }
+                                    }, 'disconnect-restart-failed-controls');
                                     var ts2 = textSendButton(); if (ts2) ts2.disabled = false;
                                     var ti2 = textInputBox(); if (ti2) ti2.disabled = false;
                                     var ss2 = screenshotButton(); if (ss2) ss2.disabled = false;
-                                    var rs2 = resetSessionButton(); if (rs2) rs2.disabled = false;
-
-                                    var mu2 = muteButton(); if (mu2) mu2.disabled = true;
-                                    var sb3 = screenButton(); if (sb3) sb3.disabled = true;
-                                    var st2 = stopButton(); if (st2) st2.disabled = true;
 
                                     var tia = document.getElementById('text-input-area');
                                     if (tia) tia.classList.remove('hidden');
@@ -6285,6 +6299,7 @@
                     }
                     clearPendingAssistantTurnStart();
                     S.assistantTurnRequestId = null;
+                    notifyStickerTurnState();
 
                     // 主动消息 / 热切换回调也产生了 AI 文本（来自 send_lanlan_response），
                     // 与正常 'turn end' 走同一套收尾（emotion + 字幕）。不在此调
@@ -6334,6 +6349,7 @@
                     }
                     clearPendingAssistantTurnStart();
                     S.assistantTurnRequestId = null;
+                    notifyStickerTurnState();
 
                     // Emotion analysis & subtitle on turn completion —— 与
                     // agent_callback 路径共用 finalizeAssistantTurn；正常轮启用 music。
@@ -6700,12 +6716,15 @@
                         S.sessionStartedRejecter(new Error(response.message || (window.t ? window.t('app.sessionFailed') : 'Session启动失败')));
                     } else {
                         // Fallback: reset UI when Promise already consumed
-                        var _mb2 = micButton();
-                        if (_mb2) { _mb2.classList.remove('active'); _mb2.classList.remove('recording'); _mb2.disabled = false; }
-                        var _mu2 = muteButton(); if (_mu2) _mu2.disabled = true;
-                        var _sb2 = screenButton(); if (_sb2) _sb2.disabled = true;
-                        var _st2 = stopButton(); if (_st2) _st2.disabled = true;
-                        var _rs2 = resetSessionButton(); if (_rs2) _rs2.disabled = false;
+                        if (window.nekoSessionControl && typeof window.nekoSessionControl.patch === 'function') {
+                            window.nekoSessionControl.patch({
+                                mic: { active: false, recording: false, disabled: false },
+                                mute: { disabled: true },
+                                screen: { disabled: true },
+                                stop: { disabled: true },
+                                reset: { disabled: false }
+                            }, 'session-failed-fallback');
+                        }
                         if (typeof window.syncFloatingMicButtonState === 'function') window.syncFloatingMicButtonState(false);
                         if (typeof window.syncFloatingScreenButtonState === 'function') window.syncFloatingScreenButtonState(false);
                         window.isMicStarting = false;
@@ -6768,17 +6787,17 @@
                     clearLocalAsrPreparingNotice({ force: true });
 
                     // Restore UI to idle state
-                    var _mb3 = micButton();
-                    if (_mb3) { _mb3.classList.remove('active'); _mb3.classList.remove('recording'); _mb3.disabled = false; }
-                    var _sb3 = screenButton(); if (_sb3) _sb3.classList.remove('active');
+                    patchSessionControls({
+                        mic: { active: false, recording: false, disabled: false },
+                        screen: { active: false, disabled: true },
+                        mute: { disabled: true },
+                        stop: { disabled: true },
+                        reset: { disabled: true },
+                        returnSession: { disabled: true }
+                    }, 'session-ended-by-server');
                     var _ts = textSendButton(); if (_ts) _ts.disabled = false;
                     var _ti = textInputBox(); if (_ti) _ti.disabled = false;
                     var _ss = screenshotButton(); if (_ss) _ss.disabled = false;
-                    var _mu3 = muteButton(); if (_mu3) _mu3.disabled = true;
-                    var _sb4 = screenButton(); if (_sb4) _sb4.disabled = true;
-                    var _st3 = stopButton(); if (_st3) _st3.disabled = true;
-                    var _rs3 = resetSessionButton(); if (_rs3) _rs3.disabled = true;
-                    var _rt2 = returnSessionButton(); if (_rt2) _rt2.disabled = true;
 
                     var _tia2 = document.getElementById('text-input-area');
                     if (_tia2) _tia2.classList.remove('hidden');
@@ -7080,18 +7099,17 @@
             clearLocalAsrPreparingNotice({ force: true });
 
             // Reset button states
-            var _mb5 = micButton();
-            if (_mb5) { _mb5.classList.remove('active'); _mb5.classList.remove('recording'); _mb5.disabled = false; }
-            var _sb5 = screenButton(); if (_sb5) _sb5.classList.remove('active');
+            patchSessionControls({
+                mic: { active: false, recording: false, disabled: false },
+                screen: { active: false, disabled: true },
+                mute: { disabled: true },
+                stop: { disabled: true },
+                reset: { disabled: true },
+                returnSession: { disabled: true }
+            }, 'socket-onclose');
             var _ts2 = textSendButton(); if (_ts2) _ts2.disabled = false;
             var _ti2 = textInputBox(); if (_ti2) _ti2.disabled = false;
             var _ss2 = screenshotButton(); if (_ss2) _ss2.disabled = false;
-
-            var _mu5 = muteButton(); if (_mu5) _mu5.disabled = true;
-            var _sb6 = screenButton(); if (_sb6) _sb6.disabled = true;
-            var _st4 = stopButton(); if (_st4) _st4.disabled = true;
-            var _rs4 = resetSessionButton(); if (_rs4) _rs4.disabled = true;
-            var _rt3 = returnSessionButton(); if (_rt3) _rt3.disabled = true;
 
             var _tia3 = document.getElementById('text-input-area');
             if (_tia3) _tia3.classList.remove('hidden');

@@ -896,6 +896,12 @@
         I.compactSurfacePendingModelOpen = false;
         overlay.hidden = false;
         document.body.classList.add('react-chat-window-open');
+        if (I.shellStateMachine && typeof I.shellStateMachine.setVisible === 'function') {
+            I.shellStateMachine.setVisible(true);
+        }
+        if (I.launchCoordinator && typeof I.launchCoordinator.notifyDeferredModelReveal === 'function') {
+            I.launchCoordinator.notifyDeferredModelReveal();
+        }
         I.syncCompactSurfaceAnchor();
         I.scheduleCompactMinimizeBallTracking();
         I.scheduleMobileContentLayout();
@@ -1066,7 +1072,7 @@
         var overlay = I.getOverlay();
         var shell = I.getShell();
         var root = I.getRoot();
-        if (!overlay || overlay.hidden || !shell || !root || I.minimized || !I.isMobileWidth()) {
+        if (!overlay || overlay.hidden || !shell || !root || I.getCurrentChatSurfaceMode() === 'minimized' || !I.isMobileWidth()) {
             I.clearMobileContentCap();
             return;
         }
@@ -1152,6 +1158,7 @@
     function getConfiguredAssistantName() {
         return sanitizeDisplayName(
             window.__NEKO_TUTORIAL_ASSISTANT_NAME_OVERRIDE__
+            || window.nekoWindowRole?.pinnedName
             || (window.appState && window.appState.lanlan_name)
             || (window.lanlan_config && window.lanlan_config.lanlan_name)
             || window._currentCatgirl
@@ -1489,6 +1496,9 @@
             onJukeboxClick: I.handleJukeboxClick,
             onMiniGameLaunch: I.handleMiniGameLaunch,
             onWatchTogetherLaunch: I.handleWatchTogetherLaunch,
+            onStickerOptimisticUpdate: I.handleStickerOptimisticUpdate,
+            onStickerOptimisticDiscard: I.handleStickerOptimisticDiscard,
+            onStickerBatchSubmit: I.handleStickerBatchSubmit,
             onAvatarGeneratorClick: I.handleAvatarGeneratorClick,
             onExportConversationClick: I.handleExportConversationClick,
             onTranslateToggle: I.handleTranslateToggle,
