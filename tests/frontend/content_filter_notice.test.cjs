@@ -1,3 +1,4 @@
+const { readWebSocketSource, handlerBody } = require('../support/websocket-source.cjs');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -6,7 +7,7 @@ const vm = require('node:vm');
 
 const root = path.resolve(__dirname, '../..');
 const i18nSource = fs.readFileSync(path.join(root, 'static/i18n-i18next.js'), 'utf8');
-const wsSource = fs.readFileSync(path.join(root, 'static/app/app-websocket.js'), 'utf8');
+const wsSource = readWebSocketSource();
 const LOCALES = ['en', 'es', 'ja', 'ko', 'pt', 'ru', 'zh-CN', 'zh-TW'];
 
 function loadTranslateStatusMessage(locale) {
@@ -38,24 +39,24 @@ function buildWebsocketStatusHarness(locale) {
     const helperEnd = wsSource.indexOf('    function clearPendingUserActivityCancel()', helperStart);
     assert.ok(helperStart >= 0 && helperEnd > helperStart, 'Failed to slice partial policy defer helpers');
 
-    const statusStart = wsSource.indexOf("                    var criticalErrorCodes = ['SESSION_START_CRITICAL'");
-    const statusEnd = wsSource.indexOf("                    if (statusCode === 'CHARACTER_DISCONNECTED')", statusStart);
+    const statusStart = wsSource.indexOf("            var criticalErrorCodes = ['SESSION_START_CRITICAL'");
+    const statusEnd = wsSource.indexOf("            if (statusCode === 'CHARACTER_DISCONNECTED')", statusStart);
     assert.ok(statusStart >= 0 && statusEnd > statusStart, 'Failed to slice status handler');
 
-    const discardStart = wsSource.indexOf('                    var _isResponseTooLong = false;');
-    const discardEnd = wsSource.indexOf('                // -------- user_transcript_preview', discardStart);
-    assert.ok(discardStart >= 0 && discardEnd > discardStart, 'Failed to slice response_discarded tail');
+    const discard = handlerBody(wsSource, 'response_discarded');
+    const discardStart = discard.indexOf('var _isResponseTooLong = false;');
+    assert.ok(discardStart >= 0, 'Failed to slice response_discarded tail');
 
-    const turnAbandonedStart = wsSource.indexOf("                } else if (response.type === 'system' && response.data === 'turn abandoned') {");
-    const turnAbandonedEnd = wsSource.indexOf('                // -------- system turn end (agent_callback', turnAbandonedStart);
+    const turnAbandonedStart = wsSource.indexOf("if (response.data === 'turn abandoned') {");
+    const turnAbandonedEnd = wsSource.indexOf('// -------- system turn end (agent_callback', turnAbandonedStart);
     assert.ok(turnAbandonedStart >= 0 && turnAbandonedEnd > turnAbandonedStart, 'Failed to slice turn abandoned handler');
 
     const resolveReqStart = wsSource.indexOf('    function normalizeAssistantTurnId(turnId) {');
     const resolveReqEnd = wsSource.indexOf('    function isVisitAssistantMirrorResponse(response) {', resolveReqStart);
     assert.ok(resolveReqStart >= 0 && resolveReqEnd > resolveReqStart, 'Failed to slice assistant requestId resolvers');
 
-    const geminiReqTrackStart = wsSource.indexOf('                    var assistantResponseRequestId = resolveAssistantRequestId(');
-    const geminiReqTrackEnd = wsSource.indexOf('                    if (!S.assistantTurnId', geminiReqTrackStart);
+    const geminiReqTrackStart = wsSource.indexOf('            var assistantResponseRequestId = resolveAssistantRequestId(');
+    const geminiReqTrackEnd = wsSource.indexOf('            if (!S.assistantTurnId', geminiReqTrackStart);
     assert.ok(geminiReqTrackStart >= 0 && geminiReqTrackEnd > geminiReqTrackStart, 'Failed to slice gemini_response requestId tracking');
 
     const toasts = [];
@@ -63,6 +64,7 @@ function buildWebsocketStatusHarness(locale) {
     const outputTimeline = [];
     const clearedRollbacks = [];
     let hidePreparingCount = 0;
+    let stickerTurnStateNotifyCount = 0;
     const S = {
         pendingTextTurnSubmitAt: 123456,
         _lastAutoCloseMicToastAt: 0,
@@ -141,6 +143,30 @@ function buildWebsocketStatusHarness(locale) {
         window._isProcessingRealisticQueue = false;
         window.dispatchEvent({ type: 'neko-realistic-queue-idle' });
     };
+    window.AssistantTurnPipeline = {
+        getVersion() {
+            return Number(window._realisticGeminiVersion) || 0;
+        },
+        hasPendingOutputBacklog() {
+            return (
+                !!window._isProcessingRealisticQueue
+                || (Array.isArray(window._realisticGeminiQueue) && window._realisticGeminiQueue.length > 0)
+                || Boolean(window._realisticGeminiBuffer && window._realisticGeminiBuffer.trim())
+            );
+        },
+        flushAndSealTurnEnd(endingTurnId) {
+            if (window._realisticGeminiBuffer && window._realisticGeminiBuffer.trim()) {
+                window._realisticGeminiQueue.push({
+                    text: window._realisticGeminiBuffer.trim(),
+                    turnId: endingTurnId || null,
+                });
+                window._realisticGeminiBuffer = '';
+            }
+            if (window._realisticGeminiQueue.length > 0 && !window._isProcessingRealisticQueue) {
+                window.processRealisticQueue();
+            }
+        },
+    };
     const helperFns = vm.runInNewContext(
         `${wsSource.slice(helperStart, helperEnd)}
         window.addEventListener('neko-realistic-queue-idle', function () { flushPendingPartialPolicyStatus(false); });
@@ -148,12 +174,18 @@ function buildWebsocketStatusHarness(locale) {
         helperScope,
     );
 
+    const notifyStickerTurnState = () => {
+        stickerTurnStateNotifyCount += 1;
+        window.dispatchEvent({ type: 'neko-sticker-turn-state' });
+    };
+
     const statusRunner = vm.runInNewContext(
         `(function(response, statusCode, statusPayload, statusDetails, S, appendAssistantStatusMessage, clearPendingRollbackForRequest, chatContainer, schedulePartialPolicyStatusMessage, clearPendingPartialPolicyStatus) {
             ${wsSource.slice(statusStart, statusEnd)}
         })`,
         {
             window,
+            notifyStickerTurnState,
             console: { log() {}, warn() {}, error() {} },
             document: { getElementById() { return null; } },
         },
@@ -161,7 +193,7 @@ function buildWebsocketStatusHarness(locale) {
 
     const discardRunner = vm.runInNewContext(
         `(function(response, S, appendAssistantStatusMessage, chatContainer, clearPendingPartialPolicyStatus) {
-            ${wsSource.slice(discardStart, discardEnd)}
+            ${discard.slice(discardStart)}
         })`,
         {
             window,
@@ -172,7 +204,6 @@ function buildWebsocketStatusHarness(locale) {
 
     const turnAbandonedRunner = vm.runInNewContext(
         `(function(response, clearPendingRollbackForRequest, clearPendingPartialPolicyStatusForRequest) {
-            if (false) {
             ${wsSource.slice(turnAbandonedStart, turnAbandonedEnd)}
             }
         })`,
@@ -469,4 +500,22 @@ test('API_POLICY_VIOLATION_PARTIAL 30s timer waits while buffer holds un-flushed
         'trailing fragment without punctuation',
         h.toasts[0].message,
     ]);
+});
+
+test('the notice mark agrees with the translated text, legacy plain strings included', () => {
+    const start = i18nSource.indexOf('    function looksLikeApiKeyRejected(');
+    const end = i18nSource.indexOf('\n})();', start);
+    const ctx = { window: {}, i18next: { t: (key) => key } };
+    vm.runInNewContext(`${i18nSource.slice(start, end)}\nglobalThis.__kind = statusMessageKind;`, ctx);
+    const kind = ctx.__kind;
+    assert.equal(kind({ code: 'API_KEY_REJECTED' }), 'error');
+    assert.equal(kind(JSON.stringify({ code: 'LLM_RETRY', details: {} })), 'warn');
+    assert.equal(kind({ code: 'LIVE_PLAINTEXT_CONNECTION' }), 'warn');
+    // translateStatusMessage turns these into "key rejected" too.
+    assert.equal(kind('invalid api key'), 'error');
+    assert.equal(kind({ code: 'TEXT_GEN_ERROR', details: { error: 'Incorrect API key provided' } }), 'error');
+    // Ordinary words and ordinary codes keep the plain paw.
+    assert.equal(kind('已切换到小葵'), undefined);
+    assert.equal(kind({ code: 'RELOAD_PAGE' }), undefined);
+    assert.equal(kind(undefined), undefined);
 });

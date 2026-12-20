@@ -50,6 +50,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
 
+from config.ws_events import WsEventType
 from utils.logger_config import get_module_logger
 
 logger = get_module_logger(__name__, "Main")
@@ -81,6 +82,7 @@ ROLE_CLOSING = "closing"
 UNMIRRORED_TYPES = frozenset({
     # Already sent to every connection, read-only pages included.
     "chat_avatar_changed",
+    "user_avatar_changed",
     "conversation_settings_changed",
     # Copied by its own path (emotion.py calls mirror_emotion).
     "emotion",
@@ -91,6 +93,7 @@ UNMIRRORED_TYPES = frozenset({
     # Status codes change local state (e.g. stop recording).
     "status",
     # The controller's own input, microphone and screenshots.
+    "browser_pairing",
     "activity_context_prompt",
     "avatar_interaction_ack",
     "reviewed_input_activity",
@@ -318,7 +321,7 @@ def reset_for_tests() -> None:
 
 
 def _control_frame(event: str, **fields: Any) -> str:
-    return json.dumps({"type": CONTROL_TYPE, "event": event, **fields}, ensure_ascii=False)
+    return json.dumps(WsEventType.TERMINAL_CONTROL.frame(event=event, **fields), ensure_ascii=False)
 
 
 def _enqueue(terminal: Terminal, text: str) -> None:
@@ -557,7 +560,7 @@ def mirror_user_text(lanlan_name: str, websocket: Any, text: str) -> None:
         return
     if not roster.readers() or not isinstance(text, str) or not text.strip():
         return
-    frame = json.dumps({"type": "user_transcript", "text": text.strip()}, ensure_ascii=False)
+    frame = json.dumps(WsEventType.USER_TRANSCRIPT.frame(text=text.strip()), ensure_ascii=False)
     for reader in roster.readers():
         _enqueue(reader, frame)
 
@@ -574,7 +577,7 @@ def mirror_emotion(lanlan_name: str, emotion: Any, confidence: Any) -> None:
         if roster is None or not roster.readers():
             return
         frame = json.dumps(
-            {"type": "emotion", "emotion": emotion, "confidence": confidence},
+            WsEventType.EMOTION.frame(emotion=emotion, confidence=confidence),
             ensure_ascii=False,
         )
 
@@ -903,6 +906,18 @@ def is_readonly(terminal: Terminal | None) -> bool:
     return terminal is not None and terminal.role in (ROLE_READONLY, ROLE_CLOSING)
 
 
+def current_viewing_controller(manager: Any) -> Terminal | None:
+    """Only the live controller can invite a separate subtitle observer."""
+    roster = _rosters.get(manager.lanlan_name)
+    if roster is None or roster.manager() is not manager:
+        return None
+    holder = roster.holder
+    if (holder is not None and not holder.closing and holder.role == ROLE_CONTROLLER and not input_blocked(holder)
+            and holder.websocket is manager.websocket):
+        return holder
+    return None
+
+
 def input_blocked(terminal: Terminal | None, message: dict | None = None) -> bool:
     """True while the controller is handing over: no new turn may start.
 
@@ -1071,17 +1086,38 @@ def _restart_cycle_for_new_socket(roster: _Roster) -> None:
         _start_check(roster, "request")
 
 
+def _is_unpatched_helper(fn: Any, expected_module: str, expected_qualname: str) -> bool:
+    """Return True when ``fn`` is still the unpatched legacy helper from ``expected_module``."""
+    return (
+        callable(fn)
+        and getattr(fn, "__module__", "") == expected_module
+        and getattr(fn, "__qualname__", "") == expected_qualname
+        and not hasattr(fn, "__wrapped__")
+    )
+
+
 def _backend_busy_reason(roster: _Roster) -> str | None:
+    from utils.takeover_lease import TakeoverKind, get_takeover_lease_registry
+
     name = roster.lanlan_name
+    registry = get_takeover_lease_registry()
     try:
         from utils.theater_activity import is_theater_active
-        if is_theater_active(name):
+        if _is_unpatched_helper(is_theater_active, "utils.theater_activity", "is_theater_active"):
+            theater_busy = registry.is_theater_active(name)
+        else:
+            theater_busy = bool(is_theater_active(name))
+        if theater_busy:
             return "theater"
     except Exception:
         logger.debug("[%s] theater check failed", name, exc_info=True)
     try:
         from utils.game_route_state import is_game_route_active
-        if is_game_route_active(name):
+        if _is_unpatched_helper(is_game_route_active, "utils.game_route_state", "is_game_route_active"):
+            game_busy = registry.is_active(name, kind=TakeoverKind.GAME)
+        else:
+            game_busy = bool(is_game_route_active(name))
+        if game_busy:
             return "game"
     except Exception:
         logger.debug("[%s] game route check failed", name, exc_info=True)
@@ -1089,7 +1125,12 @@ def _backend_busy_reason(roster: _Roster) -> str | None:
         # The visit transport stays with the page that started it; control
         # moving away would split the visit's input from its sound and picture.
         from utils.visit_route_state import is_visit_route_active
-        if is_visit_route_active(name):
+        if _is_unpatched_helper(is_visit_route_active, "utils.visit_route_state", "is_visit_route_active"):
+            visit_lease = registry.get_exclusive_lease(name, kind=TakeoverKind.VISIT)
+            visit_busy = visit_lease is not None and visit_lease.is_locked
+        else:
+            visit_busy = bool(is_visit_route_active(name))
+        if visit_busy:
             return "visit"
     except Exception:
         logger.debug("[%s] visit route check failed", name, exc_info=True)

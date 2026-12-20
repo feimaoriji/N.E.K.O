@@ -1,3 +1,4 @@
+const { flatDomainScript } = require('../helpers/flat-domain-source.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -33,7 +34,7 @@ test('locking PNGTuber preserves guide controls while retaining normal hiding ru
 
 function setup() {
     const dom = new JSDOM('<button id="target">Target</button><button id="outside">Outside</button>', { url: 'http://localhost/', runScripts: 'outside-only', pretendToBeVisual: true });
-    dom.window.eval(fs.readFileSync(path.join(__dirname, '../../static/app/app-prompt-shared.js'), 'utf8'));
+    dom.window.eval(flatDomainScript('static/app/app-prompt-shared.js'));
     for (const module of ['mask', 'highlight', 'target', 'advance', 'opened-window', 'runner']) {
         dom.window.eval(fs.readFileSync(path.join(__dirname, '../../static/tutorial/click-guide', module + '.js'), 'utf8'));
     }
@@ -385,6 +386,27 @@ test('page tutorials pause for inspection and resume the interrupted step after 
     dom.window.close();
 });
 
+test('native inspection defers and resumes the page tutorial through the shared DOM', () => {
+    const { dom } = setup();
+    const root = dom.window;
+    try {
+        root.eval(fs.readFileSync(path.join(__dirname, '../../static/tutorial/core/page-tutorial-manager.js'), 'utf8'));
+        const manager = root.pageTutorialManager = new root.PageTutorialManager();
+        manager.currentPage = 'memory_browser';
+        root.document.documentElement.setAttribute('data-neko-click-guide-inspection', '');
+        manager.checkAndStartTutorial();
+        assert.equal(manager._clickGuideDeferredStart, true);
+        let checks = 0;
+        manager.checkAndStartTutorial = () => { checks++; manager._clickGuideDeferredStart = false; };
+        root.dispatchEvent(new root.CustomEvent('neko:click-guide-window-inspection'));
+        assert.equal(checks, 0);
+        root.document.documentElement.removeAttribute('data-neko-click-guide-inspection');
+        root.dispatchEvent(new root.CustomEvent('neko:click-guide-window-inspection'));
+        assert.equal(checks, 1);
+        assert.equal(root.__nekoClickGuideWindowInspection, undefined);
+    } finally { dom.window.close(); }
+});
+
 test('inspection ending before Driver loads keeps manual page tutorial intent', () => {
     const { dom } = setup();
     const root = dom.window;
@@ -663,9 +685,10 @@ test('chat guide opens an initially unmounted host before waiting for its mount'
     root.document.body.append(overlay);
     let mounted = false;
     const calls = [];
+    const openOpts = [];
     root.reactChatWindowHost = {
         getState: () => ({ mounted, chatSurfaceMode: 'full', compactChatState: 'history', composerHidden: true }),
-        openWindow: () => { calls.push('open'); root.setTimeout(() => { mounted = true; }, 0); },
+        openWindow: (opts) => { openOpts.push(opts); calls.push('open'); root.setTimeout(() => { mounted = true; }, 0); },
         closeWindow: () => calls.push('close'),
         setChatSurfaceMode: mode => calls.push('surface:' + mode),
         setCompactChatState: mode => calls.push('chat:' + mode),
@@ -681,6 +704,7 @@ test('chat guide opens an initially unmounted host before waiting for its mount'
     try {
         const restore = await api.prepareChat();
         assert.equal(mounted, true);
+        assert.deepEqual(JSON.parse(JSON.stringify(openOpts)), [{ source: 'tutorial' }]);
         assert.deepEqual(calls.slice(0, 3), ['open', 'surface:compact', 'chat:input']);
         await restore();
         assert.deepEqual(calls.slice(-3), ['surface:full', 'chat:history', 'close']);
@@ -1029,7 +1053,8 @@ test('each highlighted chat tool advances without executing its action', async (
     dom.window.reactChatWindowHost = {
         getChatSurfaceMode: () => 'compact', setCompactHistoryOpen() {},
         setAvatarToolMenuOpen() {}, deactivateAvatarTool() {},
-        setCompactToolFanOpen(open, reason) { drawerOpens.push(open); openReasons.push(reason); },
+        setCompactToolDrawerOpen(open, reason) { drawerOpens.push(open); openReasons.push(reason); },
+        setCompactToolFanOpen() { assert.fail('legacy command must not also fire'); },
         setCompactToolWheelIndex(index) { wheelIndexCalls.push(index); }, getState: () => ({ composerAttachments: [] })
     };
     const fan = doc.createElement('div');
@@ -1118,6 +1143,7 @@ test('native presentation receives geometry and actions, and releases on exit', 
     assert.equal(doc.querySelector('.click-guide-layer').style.visibility, 'hidden');
     assert.ok(doc.querySelector('.click-guide-layer').classList.contains('click-guide-native'));
     assert.equal(frame.rect.left, 94);
+    assert.deepEqual(JSON.parse(JSON.stringify(frame.cardStyle)), { section: '', count: '1 / 2', lean: 0 });
     actions.next();
     await delay(25);
     assert.equal(guide.index, 1);
@@ -1238,6 +1264,33 @@ test('native restore keeps the real ball click required while the target is pres
     await delay(70);
     assert.equal(doc.querySelector('.click-guide-next').disabled, true);
     assert.equal(doc.querySelector('.click-guide-status').textContent, '');
+    await guide.stop('skipped'); dom.window.close();
+});
+
+test('the desktop card is told how to look like the page card', async () => {
+    const { dom, api, doc } = setup();
+    const css = fs.readFileSync(path.join(__dirname, '../../static/tutorial/click-guide/click-guide.css'), 'utf8');
+    const frames = [];
+    dom.window.nekoTutorialOverlay = { clickGuideUpdate: async payload => { frames.push(payload.frame); return { ok: true }; },
+        clickGuideClose: async () => {} };
+    dom.window.eval(fs.readFileSync(path.join(__dirname, '../../static/tutorial/click-guide/native.js'), 'utf8'));
+    doc.documentElement.lang = 'ja';
+    doc.documentElement.dataset.theme = 'dark';
+    doc.documentElement.setAttribute('data-nk-palette', 'blackgold');
+    const guide = api.createRunner({ labels, greets: true, presentation: api.createNativePresentation(),
+        steps: [{ title: 'Hello' }, { title: 'Second' }] });
+    await guide.start();
+    await delay(120);
+    const first = frames.at(-1);
+    assert.equal(first.dark, true);
+    assert.equal(first.cardStyle.palette, 'blackgold');
+    assert.equal(first.cardStyle.lang, 'ja');
+    assert.equal(first.cardStyle.count, '1 / 2');
+    assert.equal(first.cardStyle.lean, Number(css.match(/\.has-lean::after \{[^}]*?\bheight: (\d+)px/)[1]),
+        'the strip the desktop window leaves must match what the stylesheet draws');
+    doc.querySelector('.click-guide-next').click();
+    await delay(120);
+    assert.equal(frames.at(-1).cardStyle.lean, 0);
     await guide.stop('skipped'); dom.window.close();
 });
 
@@ -1594,7 +1647,7 @@ test('real preview Escape is consumed during its transparent entrance', async t 
     doc.body.insertAdjacentHTML('beforeend', '<div id="chat-avatar-preview-popup" style="opacity:0"><button id="chatAvatarPreviewRefreshButton">Refresh</button><button id="chatAvatarPreviewCloseButton">Close</button></div>');
     dom.window.appState = { dom: {} };
     dom.window.fetch = async () => ({ ok: true, json: async () => ({}) });
-    dom.window.eval(fs.readFileSync(path.join(__dirname, '../../static/app/app-chat-avatar.js'), 'utf8'));
+    dom.window.eval(flatDomainScript('static/app/app-chat-avatar.js'));
     dom.window.appChatAvatar.init();
     let reason;
     const runner = api.createRunner({ labels, steps: [{ title: 'Card' }], onEnd: value => { reason = value; } });
@@ -1973,6 +2026,48 @@ test('failed chat preparation falls back for this session and retries the same c
     ctx.dom.window.close();
 });
 
+test('she is judged by where the card ends up, not where it first wanted to be', async () => {
+    const { dom, api, doc, target } = setup();
+    Object.defineProperties(dom.window, { innerWidth: { value: 800, writable: true }, innerHeight: { value: 300, writable: true } });
+    target.getBoundingClientRect = () => ({ left: 300, top: 230, right: 500, bottom: 290, width: 200, height: 60 });
+    dom.window.HTMLElement.prototype.getBoundingClientRect = function () {
+        return this.classList.contains('click-guide-card') ? { width: 372, height: 220 } : { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
+    };
+    const guide = api.createRunner({ labels, greets: true, steps: [{ title: 'Hello', target: '#target' }] });
+    await guide.start();
+    await delay(30);
+    const card = doc.querySelector('.click-guide-card');
+    assert.equal(card.style.top, '68px');
+    assert.equal(card.classList.contains('has-lean'), false);
+    dom.window.innerHeight = 700;
+    target.getBoundingClientRect = () => ({ left: 300, top: 630, right: 500, bottom: 690, width: 200, height: 60 });
+    await delay(60);
+    assert.ok(card.classList.contains('has-lean'), 'she still shows when the settled card has room');
+    // A target that nearly fills the window: no side fits, the card is pulled back on top of it.
+    target.getBoundingClientRect = () => ({ left: 20, top: 130, right: 780, bottom: 690, width: 760, height: 560 });
+    await delay(60);
+    assert.equal(card.style.left, '12px');
+    assert.ok(parseFloat(card.style.top) >= 100);
+    assert.equal(card.classList.contains('has-lean'), false);
+    await guide.stop('skipped'); dom.window.close();
+});
+
+test('the choice card shows her only when there is room above it', async () => {
+    const { dom, doc } = setup();
+    dom.window.eval(fs.readFileSync(path.join(__dirname, '../../static/tutorial/click-guide/reactivation.js'), 'utf8'));
+    let top = 240;
+    dom.window.HTMLElement.prototype.getBoundingClientRect = () => ({ top });
+    const choice = dom.window.NekoTutorialReactivation.open(async () => {});
+    const card = doc.querySelector('.click-guide-choice > .click-guide-card');
+    assert.ok(card.classList.contains('has-lean'));
+    top = 60;
+    dom.window.dispatchEvent(new dom.window.Event('resize'));
+    assert.equal(card.classList.contains('has-lean'), false);
+    doc.querySelector('.click-guide-skip').click();
+    assert.equal(await choice, null);
+    dom.window.close();
+});
+
 test('memory reactivation save failure keeps retry and cancel available', async () => {
     const ctx = startup({ choice: null, pending: false });
     ctx.dom.window.eval(fs.readFileSync(path.join(__dirname, '../../static/tutorial/click-guide/reactivation.js'), 'utf8'));
@@ -2091,10 +2186,14 @@ test('memory reactivation offers both flows and starts only an explicitly chosen
     }
 });
 
+function memoryBrowserTutorial(root) {
+    const { createMemoryBrowserTutorialSettings } = require('../../static/js/memory_browser/tutorial-settings.js');
+    return createMemoryBrowserTutorialSettings({
+        window: root, translate: root.translate, showTutorialResetNotice: root.showTutorialResetNotice,
+    });
+}
+
 test('memory browser reactivation saves the choice and resets only the selected progress', async () => {
-    const source = fs.readFileSync(path.join(__dirname, '../../static/js/memory_browser.js'), 'utf8');
-    const start = source.indexOf('    async function resetClickGuide()');
-    const end = source.indexOf('    async function resetTutorial(selection)', start);
     for (const choice of ['click', 'seven-day', null]) {
         const ctx = startup({ choice: 'seven-day', pending: false });
         const root = ctx.dom.window;
@@ -2102,12 +2201,11 @@ test('memory browser reactivation saves the choice and resets only the selected 
         const calls = [];
         root.translate = key => key;
         root.showTutorialResetNotice = async message => { calls.push(message); };
-        root.getTutorialHomeAllResetSuccessMessage = () => 'seven-day-reset';
+        root.t = (key, fallback) => key === 'memory.tutorialHomeAllResetSuccess' ? 'seven-day-reset' : fallback;
         root.AvatarFloatingGuideReset = {
             resetAllAvatarFloatingGuideDays: async () => { calls.push('reset-seven-day'); }
         };
-        root.eval(source.slice(start, end) + '\nwindow.resetClickGuide = resetClickGuide;');
-        const pending = root.resetClickGuide();
+        const pending = memoryBrowserTutorial(root).resetClickGuide();
         const buttons = ctx.doc.querySelectorAll('.click-guide-choice button');
         buttons[choice === 'click' ? 0 : choice === 'seven-day' ? 1 : 2].click();
         await pending;
@@ -2167,16 +2265,12 @@ test('failed seven-day replay reset then cancel preserves the pending click choi
     const ctx = startup(state);
     const root = ctx.dom.window;
     root.eval(fs.readFileSync(path.join(__dirname, '../../static/tutorial/click-guide/reactivation.js'), 'utf8'));
-    const source = fs.readFileSync(path.join(__dirname, '../../static/js/memory_browser.js'), 'utf8');
-    const start = source.indexOf('    async function resetClickGuide()');
-    const end = source.indexOf('    async function resetTutorial(selection)', start);
     root.translate = key => key;
     root.showTutorialResetNotice = async () => {};
     root.AvatarFloatingGuideReset = {
         resetAllAvatarFloatingGuideDays: async () => { throw new Error('reset failed'); }
     };
-    root.eval(source.slice(start, end) + '\nwindow.resetClickGuide = resetClickGuide;');
-    const result = root.resetClickGuide();
+    const result = memoryBrowserTutorial(root).resetClickGuide();
     ctx.doc.querySelectorAll('.click-guide-choice button')[1].click();
     await delay(20);
     assert.deepEqual(state, { choice: 'click', pending: true, revision: 7 });
@@ -2188,9 +2282,11 @@ test('failed seven-day replay reset then cancel preserves the pending click choi
 });
 
 test('seven-day reset continues after either click API failure but retains its own errors', async () => {
-    const source = fs.readFileSync(path.join(__dirname, '../../static/js/memory_browser.js'), 'utf8');
-    const start = source.indexOf('    async function performTutorialReset(selection)');
-    const end = source.indexOf('    async function resetClickGuide()', start);
+    // This inner helper deliberately lets the original reset error reach its UI caller.
+    const source = fs.readFileSync(path.join(__dirname, '../../static/js/memory_browser/tutorial-settings.js'), 'utf8');
+    const start = source.indexOf('async function performTutorialReset(selection)');
+    const end = source.indexOf('async function resetClickGuide()', start);
+    assert.ok(start >= 0 && end > start);
     for (const failure of ['refresh', 'update', 'reset']) {
         const ctx = startup({ choice: 'click', pending: true });
         const root = ctx.dom.window;
@@ -2255,12 +2351,9 @@ test('committed seven-day replay remains successful when auxiliary choice save f
     } };
     const notices = [];
     root.translate = key => key;
-    root.getTutorialHomeAllResetSuccessMessage = () => 'seven-day-reset-success';
+    root.t = (key, fallback) => key === 'memory.tutorialHomeAllResetSuccess' ? 'seven-day-reset-success' : fallback;
     root.showTutorialResetNotice = async message => { notices.push(message); };
-    const source = fs.readFileSync(path.join(__dirname, '../../static/js/memory_browser.js'), 'utf8');
-    root.eval(source.slice(source.indexOf('    async function resetClickGuide()'),
-        source.indexOf('    async function resetTutorial(selection)')) + '\nwindow.resetClickGuide = resetClickGuide;');
-    const result = root.resetClickGuide();
+    const result = memoryBrowserTutorial(root).resetClickGuide();
     ctx.doc.querySelectorAll('.click-guide-choice button')[1].click();
     await result;
     assert.equal(ctx.doc.querySelector('.click-guide-choice'), null);
@@ -2280,12 +2373,9 @@ test('seven-day reactivation commits even when click refresh fails', async () =>
     root.AvatarFloatingGuideReset = { resetAllAvatarFloatingGuideDays: async () => { reset = true; } };
     const notices = [];
     root.translate = key => key;
-    root.getTutorialHomeAllResetSuccessMessage = () => 'seven-day-success';
+    root.t = (key, fallback) => key === 'memory.tutorialHomeAllResetSuccess' ? 'seven-day-success' : fallback;
     root.showTutorialResetNotice = async message => notices.push(message);
-    const source = fs.readFileSync(path.join(__dirname, '../../static/js/memory_browser.js'), 'utf8');
-    root.eval(source.slice(source.indexOf('    async function resetClickGuide()'),
-        source.indexOf('    async function resetTutorial(selection)')) + '\nwindow.resetClickGuide = resetClickGuide;');
-    const result = root.resetClickGuide();
+    const result = memoryBrowserTutorial(root).resetClickGuide();
     ctx.doc.querySelectorAll('.click-guide-choice button')[1].click();
     await result;
     assert.equal(reset, true);

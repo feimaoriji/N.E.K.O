@@ -16,6 +16,7 @@ import main_logic.core.tts_runtime as tts_runtime_module
 import main_logic.core.turn as turn_module
 from main_logic.core.game_speech_audio_cache import GAME_SPEECH_AUDIO_CACHE
 from tests.fake_clock import patch_module_clock
+from tests.support.websocket_source_harness import read_websocket_source
 
 # Patch fake clocks on **the module actually reading time.time()**, not core_module
 # (main_logic.core is a facade reading no clock). Tested methods here live in:
@@ -3234,9 +3235,7 @@ def test_the_frontend_turn_abandoned_branch_only_releases_its_request():
     events: the interrupting turn owns the current bubble, and every release
     in this branch must remain scoped to ``response.request_id``."""
     import re
-    from pathlib import Path
-
-    source = Path("static/app/app-websocket.js").read_text(encoding="utf-8")
+    source = read_websocket_source()
     match = re.search(
         r"response\.data === 'turn abandoned'\) \{(?P<body>.*?)\n\s*// -------- system turn end",
         source, re.S,
@@ -4162,7 +4161,11 @@ async def test_clear_tts_pipeline_drops_only_unplayed_echo_cache(monkeypatch):
 
     assert await completion_future is False
     assert mgr._game_speech_completion_waiter is None
-    assert mgr.tts_request_queue.messages == [("__interrupt__", None)]
+    assert len(mgr.tts_request_queue.messages) == 1
+    assert mgr.tts_request_queue.messages[0][0] == "__interrupt__"
+    assert isinstance(mgr.tts_request_queue.messages[0][1], int)
+    assert not isinstance(mgr.tts_request_queue.messages[0][1], bool)
+    assert mgr.tts_request_queue.messages[0][1] >= 1
     assert mgr.tts_pending_chunks == []
     assert mgr._pending_ai_voice_echo_text == ""
     assert list(mgr._pending_ai_voice_echo_chunks) == []

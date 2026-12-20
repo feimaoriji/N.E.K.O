@@ -1,5 +1,7 @@
+from urllib.parse import unquote
+
 import pytest
-from playwright.sync_api import Page
+from playwright.sync_api import Page, expect
 
 
 def _open_character_card_manager(page: Page, running_server: str) -> None:
@@ -1047,6 +1049,40 @@ def test_character_card_manager_creates_tag_scroll_buttons_for_dynamic_wrapper(
 
 
 @pytest.mark.frontend
+def test_character_card_tag_scroll_buttons_leave_once_the_row_is_wide_enough(
+    mock_page: Page,
+    running_server: str,
+):
+    """The buttons take room themselves: widths between the two must not keep them on screen."""
+    _open_character_card_manager(mock_page, running_server)
+    _mount_steam_preview_dom(mock_page)
+
+    state = mock_page.evaluate(
+        """
+        async () => {
+            const settle = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+            addCharacterCardTag('character-card', 'W'.repeat(30));
+            const wrapper = document.getElementById('character-card-tags-wrapper');
+            const shell = wrapper.parentElement;
+            const buttons = [...shell.querySelectorAll('.tag-scroll-button')];
+            const shown = () => buttons.map(button => getComputedStyle(button).display !== 'none');
+            const tagWidth = Math.ceil(wrapper.querySelector('.tag').getBoundingClientRect().width);
+
+            shell.style.width = (tagWidth - 40) + 'px';
+            await settle();
+            const narrow = shown();
+            // Wide enough for the tag alone, not for the tag plus both buttons.
+            shell.style.width = (tagWidth + 10) + 'px';
+            await settle();
+            return { narrow, wide: shown(), fits: wrapper.scrollWidth <= wrapper.clientWidth };
+        }
+        """
+    )
+
+    assert state == {"narrow": [True, True], "wide": [False, False], "fits": True}
+
+
+@pytest.mark.frontend
 def test_character_card_manager_renders_and_opens_cards_when_model_scan_never_resolves(
     mock_page: Page,
     running_server: str,
@@ -1223,21 +1259,21 @@ def test_character_card_manager_localizes_master_profile_builtin_field_labels(
 
 @pytest.mark.frontend
 @pytest.mark.parametrize(
-    ("viewport", "expected_width", "expected_height"),
+    ("viewport", "floats"),
     [
-        ({"width": 1440, "height": 900}, 920, 720),
-        ({"width": 700, "height": 900}, 652, 720),
-        ({"width": 560, "height": 900}, 540, 880),
+        ({"width": 1440, "height": 900}, False),
+        ({"width": 720, "height": 560}, True),
+        ({"width": 560, "height": 900}, True),
     ],
-    ids=["desktop-dialog", "single-column-dialog", "mobile-dialog"],
+    ids=["sidebar", "smallest-window", "phone-width"],
 )
-def test_master_profile_opens_as_stable_dialog_without_reflowing_layout(
+def test_master_profile_unfolds_under_the_avatar_without_moving_the_cards(
     mock_page: Page,
     running_server: str,
     viewport: dict[str, int],
-    expected_width: int,
-    expected_height: int,
+    floats: bool,
 ):
+    """A wide window unfolds it inside the sidebar; a narrow one drops a sheet from the top row."""
     mock_page.set_viewport_size(viewport)
     _open_character_card_manager(mock_page, running_server)
 
@@ -1250,254 +1286,167 @@ def test_master_profile_opens_as_stable_dialog_without_reflowing_layout(
                 master['需要完整显示的设定名称 ' + index] = '第 ' + index + ' 项完整内容';
             }
             renderMasterForm(master);
-
-            const sidebar = document.getElementById('sidebar');
-            const main = document.querySelector('.main-content');
-            const cover = document.querySelector('.character-card-cover-section');
-            const snapshotRect = (element) => {
-                const rect = element.getBoundingClientRect();
-                return { left: rect.left, top: rect.top, width: rect.width, height: rect.height };
-            };
-            const before = {
-                sidebar: snapshotRect(sidebar),
-                main: snapshotRect(main),
-                cover: snapshotRect(cover),
-            };
-
+            const section = document.getElementById('master-profile-section');
             const trigger = document.getElementById('master-profile-header');
-            trigger.click();
-            const afterClick = {
-                sidebar: snapshotRect(sidebar),
-                main: snapshotRect(main),
-                cover: snapshotRect(cover),
-            };
-            await wait(100);
-            const duringAnimation = {
-                sidebar: snapshotRect(sidebar),
-                main: snapshotRect(main),
-                cover: snapshotRect(cover),
-            };
-            await wait(200);
-
             const content = document.getElementById('master-profile-content');
-            const backdrop = document.getElementById('master-profile-backdrop');
-            const dialogBody = content.querySelector('.master-profile-dialog-body');
-            const dialogFooter = content.querySelector('.master-profile-dialog-footer');
-            const addButton = dialogFooter.querySelector('.settings-primary-action');
-            const addButtonBeforeScroll = snapshotRect(addButton);
-            const rows = Array.from(content.querySelectorAll('.field-row-wrapper'));
-            const customRows = Array.from(content.querySelectorAll('.field-row-wrapper.custom-row'));
-            const labels = Array.from(content.querySelectorAll('.field-row-wrapper label'));
-            const contentRect = content.getBoundingClientRect();
-            const bodyRect = dialogBody.getBoundingClientRect();
-            const after = {
-                sidebar: snapshotRect(sidebar),
-                main: snapshotRect(main),
-                cover: snapshotRect(cover),
+            const rect = (element) => {
+                const { left, top, width } = element.getBoundingClientRect();
+                return [left, top, width].map(Math.round).join(' ');
             };
-            const rectStable = (first, second) => (
-                Math.abs(first.left - second.left) < 1
-                && Math.abs(first.top - second.top) < 1
-                && Math.abs(first.width - second.width) < 1
-                && Math.abs(first.height - second.height) < 1
-            );
+            const around = () => [
+                document.querySelector('.main-content'), document.getElementById('workshop-tabs'),
+                document.getElementById('open-cloudsave-manager-btn'), trigger,
+            ].map(rect).join(' | ');
 
-            const hasInternalScroll = dialogBody.scrollHeight > dialogBody.clientHeight + 1;
-            dialogBody.scrollTop = dialogBody.scrollHeight;
-            await wait(0);
-            const lastRowRect = rows.at(-1).getBoundingClientRect();
-            const addButtonAfterScroll = snapshotRect(addButton);
-            const transitionProperties = getComputedStyle(content).transitionProperty
-                .split(',')
-                .map(value => value.trim())
-                .sort();
+            const before = around();
+            const closed = {
+                expanded: trigger.getAttribute('aria-expanded'),
+                inert: content.hasAttribute('inert'),
+                visibility: getComputedStyle(content).visibility,
+            };
+            trigger.click();
+            const snapshots = [around()];
+            await wait(100);
+            snapshots.push(around());
+            await wait(500);
+            snapshots.push(around());
 
-            const openState = {
+            const rows = Array.from(content.querySelectorAll('.setting-field-row'));
+            const scroller = getComputedStyle(content).position === 'absolute' ? content : document.getElementById('sidebar');
+            const addButton = content.querySelector('#master-profile-add-actions button');
+            addButton.scrollIntoView({ block: 'nearest' });
+            await wait(50);
+            const scrollRect = scroller.getBoundingClientRect();
+            const addRect = addButton.getBoundingClientRect();
+            const open = {
+                expanded: trigger.getAttribute('aria-expanded'),
+                inert: content.hasAttribute('inert'),
                 position: getComputedStyle(content).position,
-                display: getComputedStyle(content).display,
-                contentWidth: contentRect.width,
-                contentHeight: contentRect.height,
-                usesDialogSemantics: trigger.getAttribute('aria-haspopup') === 'dialog'
-                    && !trigger.hasAttribute('aria-expanded'),
-                hasNoDecorativeProfileIcon: !trigger.querySelector('svg')
-                    && !content.querySelector('.master-profile-dialog-header svg'),
-                usesSharedSettingsLayout: dialogBody.classList.contains('settings-form-layout')
-                    && dialogBody.classList.contains('panel-tab-settings')
-                    && dialogFooter.classList.contains('settings-form-layout')
-                    && dialogFooter.classList.contains('panel-tab-settings'),
-                addActionAlwaysVisible: dialogFooter.contains(addButton)
-                    && !dialogBody.contains(addButton)
-                    && rectStable(addButtonBeforeScroll, addButtonAfterScroll)
-                    && addButtonAfterScroll.top >= contentRect.top
-                    && addButtonAfterScroll.top + addButtonAfterScroll.height <= contentRect.bottom,
-                usesCharacterSettingRows: customRows.length === 14 && customRows.every(row => {
-                    const textarea = row.querySelector('textarea');
-                    const deleteButton = row.querySelector('.setting-field-delete');
-                    const deleteStyle = deleteButton && getComputedStyle(deleteButton);
-                    const deleteGlyph = deleteButton && getComputedStyle(deleteButton, '::before');
-                    return row.classList.contains('setting-field-row')
-                        && textarea?.dataset.autoResizeAttached === 'true'
-                        && deleteButton?.getAttribute('aria-label')
-                        && Math.abs(Number.parseFloat(deleteStyle.width) - 36) < 1
-                        && deleteGlyph.content !== 'none';
+                stable: snapshots.every(snapshot => snapshot === before),
+                rowCount: rows.length,
+                rowsComplete: rows.every(row => {
+                    const label = row.querySelector('label');
+                    return row.querySelector('textarea')?.dataset.autoResizeAttached === 'true'
+                        && row.querySelector('.setting-field-delete')?.getAttribute('aria-label')
+                        && label.scrollWidth <= label.clientWidth + 1
+                        && row.getBoundingClientRect().right <= section.getBoundingClientRect().right + window.innerWidth * Number(
+                            getComputedStyle(content).position === 'absolute');
                 }),
-                usesCharacterSettingActions: Boolean(
-                    content.querySelector('.profile-row .rename-action .edit-icon')
-                    && content.querySelector('.settings-toolbar-row .settings-primary-action .add-icon')
-                    && content.querySelector('.settings-action-row .settings-save-action .save-icon')
-                    && content.querySelector('.settings-action-row .settings-cancel-action .cancel-icon')
-                ),
-                backdropVisible: getComputedStyle(backdrop).display === 'block'
-                    && Number.parseFloat(getComputedStyle(backdrop).opacity) > 0.99,
-                dialogInsideViewport: contentRect.left >= 0
-                    && contentRect.top >= 0
-                    && contentRect.right <= window.innerWidth
-                    && contentRect.bottom <= window.innerHeight,
-                sidebarStable: rectStable(before.sidebar, after.sidebar),
-                mainStable: rectStable(before.main, after.main),
-                decorationStable: rectStable(before.cover, after.cover),
-                stableThroughoutAnimation: [afterClick, duringAnimation, after].every(snapshot => (
-                    rectStable(before.sidebar, snapshot.sidebar)
-                    && rectStable(before.main, snapshot.main)
-                    && rectStable(before.cover, snapshot.cover)
-                )),
-                transformOnlyAnimation: transitionProperties.length === 2
-                    && transitionProperties.includes('opacity')
-                    && transitionProperties.includes('transform'),
-                labelsUnclipped: labels.every(label => {
-                    const style = getComputedStyle(label);
-                    return style.whiteSpace === 'normal'
-                        && style.overflow !== 'hidden'
-                        && label.scrollWidth <= label.clientWidth + 1;
-                }),
-                hasInternalScroll,
-                lastRowReachable: lastRowRect.top >= bodyRect.top - 1
-                    && lastRowRect.bottom <= bodyRect.bottom + 1,
+                lastActionReachable: addRect.bottom <= scrollRect.bottom + 1 && addRect.top >= scrollRect.top - 1,
+                insideWindow: scrollRect.right <= window.innerWidth && scrollRect.bottom <= window.innerHeight + 1,
+                pageOverflowsX: document.documentElement.scrollWidth > window.innerWidth + 1,
+                litPrimaries: Array.from(document.querySelectorAll('#sidebar .nk-btn--primary')).length,
             };
-
-            content.querySelector('.master-profile-dialog-close').click();
-            await wait(340);
-
-            return {
-                ...openState,
-                hiddenAfterClose: getComputedStyle(content).display === 'none',
-                backdropHiddenAfterClose: getComputedStyle(backdrop).display === 'none',
-            };
+            trigger.click();
+            await wait(600);
+            return { closed, open, after: {
+                stable: around() === before,
+                inert: content.hasAttribute('inert'),
+                visibility: getComputedStyle(content).visibility,
+            } };
         }
         """
     )
 
-    assert state["position"] == "fixed"
-    assert state["display"] == "flex"
-    assert state["contentWidth"] == pytest.approx(expected_width, abs=2)
-    assert state["contentHeight"] == pytest.approx(expected_height, abs=2)
-    assert state["usesDialogSemantics"] is True
-    assert state["hasNoDecorativeProfileIcon"] is True
-    assert state["usesSharedSettingsLayout"] is True
-    assert state["addActionAlwaysVisible"] is True
-    assert state["usesCharacterSettingRows"] is True
-    assert state["usesCharacterSettingActions"] is True
-    assert state["backdropVisible"] is True
-    assert state["dialogInsideViewport"] is True
-    assert state["sidebarStable"] is True
-    assert state["mainStable"] is True
-    assert state["decorationStable"] is True
-    assert state["stableThroughoutAnimation"] is True
-    assert state["transformOnlyAnimation"] is True
-    assert state["labelsUnclipped"] is True
-    assert state["hasInternalScroll"] is True
-    assert state["lastRowReachable"] is True
-    assert state["hiddenAfterClose"] is True
-    assert state["backdropHiddenAfterClose"] is True
+    assert state["closed"] == {"expanded": "false", "inert": True, "visibility": "hidden"}
+    opened = state["open"]
+    assert opened["expanded"] == "true" and opened["inert"] is False
+    assert (opened["position"] == "absolute") is floats
+    assert opened["stable"] is True
+    assert opened["rowCount"] == 14 and opened["rowsComplete"] is True
+    assert opened["lastActionReachable"] is True
+    assert opened["insideWindow"] is True and opened["pageOverflowsX"] is False
+    # The page already has one lit button (new character), so saving here stays unlit.
+    assert opened["litPrimaries"] == 0
+    assert state["after"] == {"stable": True, "inert": True, "visibility": "hidden"}
 
 
 @pytest.mark.frontend
-def test_master_profile_dialog_traps_tab_focus_without_interfering_with_common_modal(
+def test_master_profile_keyboard_path_and_focus(
     mock_page: Page,
     running_server: str,
 ):
     _open_character_card_manager(mock_page, running_server)
+    active = "() => document.activeElement?.id || document.activeElement?.name || document.activeElement?.tagName"
+    inside = "() => Boolean(document.activeElement?.closest('#master-profile-content'))"
+    mock_page.evaluate("() => renderMasterForm({ '档案名': 'Master', '昵称': 'Yuki' })")
 
-    initial_state = mock_page.evaluate(
-        """
-        () => {
-            renderMasterForm({ '档案名': 'Master', '昵称': 'Yuki' });
-
-            const trigger = document.getElementById('master-profile-header');
-            const content = document.getElementById('master-profile-content');
-            trigger.focus();
-            trigger.click();
-            window.__masterProfileTestFocusables = () => Array.from(content.querySelectorAll([
-                    'a[href]',
-                    'button:not([disabled])',
-                    'input:not([disabled]):not([type="hidden"])',
-                    'select:not([disabled])',
-                    'textarea:not([disabled])',
-                    '[contenteditable="true"]',
-                    '[tabindex]:not([tabindex="-1"])'
-                ].join(','))).filter(element => (
-                    !element.hidden
-                    && element.getAttribute('aria-hidden') !== 'true'
-                    && element.getClientRects().length > 0
-                ));
-            return {
-                contentOpen: content.classList.contains('open'),
-                focusableCount: window.__masterProfileTestFocusables().length,
-            };
-        }
-        """
-    )
-    mock_page.wait_for_timeout(40)
-
-    assert initial_state["contentOpen"] is True
-    assert initial_state["focusableCount"] > 1
-    assert mock_page.evaluate(
-        "() => document.activeElement === window.__masterProfileTestFocusables()[0]"
-    )
-
-    mock_page.evaluate("() => window.__masterProfileTestFocusables().at(-1).focus()")
+    mock_page.locator("#master-profile-header").focus()
     mock_page.keyboard.press("Tab")
-    assert mock_page.evaluate(
-        "() => document.activeElement === window.__masterProfileTestFocusables()[0]"
-    )
+    assert mock_page.evaluate(inside) is False
+    assert mock_page.evaluate(active) != "master-profile-rename"
 
-    mock_page.keyboard.press("Shift+Tab")
-    assert mock_page.evaluate(
-        "() => document.activeElement === window.__masterProfileTestFocusables().at(-1)"
-    )
+    mock_page.locator("#master-profile-header").focus()
+    mock_page.keyboard.press("Enter")
+    mock_page.wait_for_timeout(500)
+    assert mock_page.evaluate(active) == "master-profile-header"
+    mock_page.keyboard.press("Tab")
+    assert mock_page.evaluate(active) == "master-profile-rename"
+    mock_page.keyboard.press("Tab")
+    assert mock_page.evaluate(active) == "master-avatar"
 
+    # A prompt opened from inside keeps the focus to itself.
     mock_page.locator("#master-profile-add-actions .btn.add").click()
     common_overlay = mock_page.locator(".modal-overlay")
     common_overlay.wait_for(state="visible")
     mock_page.wait_for_timeout(120)
-    assert mock_page.evaluate(
-        "() => Boolean(document.activeElement?.closest('.modal-overlay'))"
-    )
-
-    mock_page.keyboard.press("Tab")
-    assert mock_page.evaluate(
-        """
-        () => Boolean(document.activeElement?.closest('.modal-overlay'))
-            && !document.activeElement?.closest('#master-profile-content')
-        """
-    )
-
+    assert mock_page.evaluate("() => Boolean(document.activeElement?.closest('.modal-overlay'))")
     common_overlay.locator(".modal-btn-secondary").click()
     common_overlay.wait_for(state="detached")
-    mock_page.locator(".master-profile-dialog-close").click()
-    assert mock_page.evaluate(
-        "() => document.activeElement === document.getElementById('master-profile-header')"
-    )
 
-    mock_page.keyboard.press("Tab")
-    assert mock_page.evaluate(
-        """
-        () => document.activeElement !== document.getElementById('master-profile-header')
-            && !document.activeElement?.closest('#master-profile-content')
-        """
-    )
+    # Folding it while the focus is inside hands the focus back to the header.
+    mock_page.locator("#master-form textarea[name='昵称']").focus()
+    mock_page.evaluate("() => toggleMasterSection()")
+    assert mock_page.evaluate(active) == "master-profile-header"
 
-    mock_page.evaluate("() => { delete window.__masterProfileTestFocusables; }")
+
+@pytest.mark.frontend
+def test_master_profile_says_so_when_it_cannot_be_saved(
+    mock_page: Page,
+    running_server: str,
+):
+    """The page's own toast drops ordinary errors, which used to make a refused save look like nothing happened."""
+    _open_character_card_manager(mock_page, running_server)
+    mock_page.evaluate("() => { renderMasterForm({}); toggleMasterSection(true); }")
+    mock_page.locator("#save-master-btn").click()
+    alert = mock_page.locator(".modal-overlay")
+    alert.wait_for(state="visible")
+    assert alert.locator(".modal-body").inner_text().strip()
+    alert.locator(".modal-btn-primary").click()
+    alert.wait_for(state="detached")
+
+    mock_page.route("**/api/characters/master", lambda route: route.fulfill(status=503, json={"error": "disk is full"}))
+    mock_page.evaluate("() => renderMasterForm({ '档案名': 'Master', '昵称': 'Yuki' })")
+    mock_page.locator("#master-form textarea[name='昵称']").fill("Yuki2")
+    mock_page.evaluate("() => saveMasterForm()")
+    alert.wait_for(state="visible")
+    assert "disk is full" in alert.locator(".modal-body").inner_text()
+
+
+@pytest.mark.frontend
+def test_master_profile_sheet_closes_on_escape_and_outside_press_but_the_sidebar_stays_open(
+    mock_page: Page,
+    running_server: str,
+):
+    _open_character_card_manager(mock_page, running_server)
+    expanded = "() => document.getElementById('master-profile-header').getAttribute('aria-expanded')"
+
+    mock_page.set_viewport_size({"width": 720, "height": 560})
+    mock_page.locator("#master-profile-header").click()
+    mock_page.wait_for_timeout(500)
+    mock_page.keyboard.press("Escape")
+    assert mock_page.evaluate(expanded) == "false"
+    mock_page.locator("#master-profile-header").click()
+    mock_page.wait_for_timeout(500)
+    mock_page.mouse.click(360, 545)
+    assert mock_page.evaluate(expanded) == "false"
+
+    mock_page.set_viewport_size({"width": 1240, "height": 940})
+    mock_page.locator("#master-profile-header").click()
+    mock_page.wait_for_timeout(500)
+    mock_page.keyboard.press("Escape")
+    mock_page.mouse.click(1100, 900)
+    assert mock_page.evaluate(expanded) == "true"
 
 
 @pytest.mark.frontend
@@ -2683,58 +2632,69 @@ def test_character_card_manager_ignores_older_switch_response_after_newer_commit
             const cResponse = new Promise(resolve => { resolveC = resolve; });
             const originalFetch = window.fetch.bind(window);
             const broadcasts = [];
-            const NativeBroadcastChannel = window.BroadcastChannel;
-            window.BroadcastChannel = class {
-                constructor(name) { this.name = name; }
-                postMessage(message) { broadcasts.push(message); }
-                close() {}
-            };
-            window.handleCatgirlSwitch = async () => {};
-            window._workshopCurrentCatgirl = 'A';
-            window._workshopCurrentCatgirlRevision = 0;
-
-            window.fetch = async (input, init = {}) => {
-                const raw = typeof input === 'string' ? input : input.url;
-                const url = new URL(raw, window.location.origin);
-                if (url.pathname === '/api/characters/current_catgirl'
-                    && String(init.method || 'GET').toUpperCase() === 'POST') {
-                    const body = JSON.parse(init.body || '{}');
-                    if (body.catgirl_name === 'B') return bResponse;
-                    if (body.catgirl_name === 'C') return cResponse;
+            // The page opens its shared channel at startup. Observe successful
+            // native sends on that channel, including an already-open instance.
+            const postMessage = BroadcastChannel.prototype.postMessage;
+            const originalSwitch = window.handleCatgirlSwitch;
+            BroadcastChannel.prototype.postMessage = function (message) {
+                const result = postMessage.call(this, message);
+                if (this.name === 'neko_page_channel' && message.action === 'catgirl_switched') {
+                    broadcasts.push(message);
                 }
-                return originalFetch(input, init);
+                return result;
             };
+            try {
+                window.handleCatgirlSwitch = async () => {};
+                window._workshopCurrentCatgirl = 'A';
+                window._workshopCurrentCatgirlRevision = 0;
 
-            const first = window.applyCurrentCatgirlSelection('B', { oldCatgirl: 'A' });
-            const second = window.applyCurrentCatgirlSelection('C', { oldCatgirl: 'B' });
-            resolveC(new Response(JSON.stringify({ success: true, switch_revision: 802 }), {
-                status: 200, headers: { 'Content-Type': 'application/json' }
-            }));
-            await second;
-            const afterC = {
-                name: window._workshopCurrentCatgirl,
-                revision: window._workshopCurrentCatgirlRevision
-            };
+                window.fetch = async (input, init = {}) => {
+                    const raw = typeof input === 'string' ? input : input.url;
+                    const url = new URL(raw, window.location.origin);
+                    if (url.pathname === '/api/characters/current_catgirl'
+                        && String(init.method || 'GET').toUpperCase() === 'POST') {
+                        const body = JSON.parse(init.body || '{}');
+                        if (body.catgirl_name === 'B') return bResponse;
+                        if (body.catgirl_name === 'C') return cResponse;
+                    }
+                    return originalFetch(input, init);
+                };
 
-            resolveB(new Response(JSON.stringify({ success: true, switch_revision: 801 }), {
-                status: 200, headers: { 'Content-Type': 'application/json' }
-            }));
-            await first;
-            const finalState = {
-                name: window._workshopCurrentCatgirl,
-                revision: window._workshopCurrentCatgirlRevision,
-                broadcasts: broadcasts.map(item => ({
-                    new_catgirl: item.new_catgirl,
-                    switch_revision: item.switch_revision
-                }))
-            };
-            window.fetch = originalFetch;
-            window.BroadcastChannel = NativeBroadcastChannel;
-            return { afterC, finalState };
+                const first = window.applyCurrentCatgirlSelection('B', { oldCatgirl: 'A' });
+                const second = window.applyCurrentCatgirlSelection('C', { oldCatgirl: 'B' });
+                resolveC(new Response(JSON.stringify({ success: true, switch_revision: 802 }), {
+                    status: 200, headers: { 'Content-Type': 'application/json' }
+                }));
+                const committed = await second;
+                const afterC = {
+                    name: window._workshopCurrentCatgirl,
+                    revision: window._workshopCurrentCatgirlRevision
+                };
+
+                resolveB(new Response(JSON.stringify({ success: true, switch_revision: 801 }), {
+                    status: 200, headers: { 'Content-Type': 'application/json' }
+                }));
+                const stale = await first;
+                const finalState = {
+                    name: window._workshopCurrentCatgirl,
+                    revision: window._workshopCurrentCatgirlRevision,
+                    broadcasts: broadcasts.map(item => ({
+                        new_catgirl: item.new_catgirl,
+                        switch_revision: item.switch_revision
+                    }))
+                };
+                return { afterC, finalState, committed, stale };
+            } finally {
+                window.fetch = originalFetch;
+                window.handleCatgirlSwitch = originalSwitch;
+                BroadcastChannel.prototype.postMessage = postMessage;
+            }
         }
         """
     )
 
+    assert state['committed'] is True
+    assert state['stale'] is False
     assert state['afterC'] == {'name': 'C', 'revision': 802}
     assert state['finalState']['name'] == 'C'
     assert state['finalState']['revision'] == 802
@@ -2829,3 +2789,427 @@ def test_rescue_preflight_keeps_current_switch_revision(
     assert state["switchRevision"] == 901
     assert state["skippedVoiceCheckForInvalidName"] is True
 
+
+CARD_SAVE = "/api/characters/catgirl/缓存猫娘"
+
+
+def _open_card_and_hold_its_saves(page: Page, running_server: str) -> list:
+    """Open one card against a fixed roster. Every save of it waits in the returned list until the test answers."""
+    held = []
+    roster = {"主人": {}, "当前猫娘": "缓存猫娘", "猫娘": {"缓存猫娘": {"性格": "安静", "爱好": "看书"}}}
+    page.route("**/api/characters", lambda route: route.fulfill(json=roster)
+               if route.request.method == "GET" else route.continue_())
+    page.route("**/api/characters/catgirl/*", lambda route: held.append(route)
+               if _is_card_save(route.request) else route.continue_())
+    # The first-visit guide would cover parts of the panel.
+    page.add_init_script("localStorage.setItem('neko_tutorial_chara_manager', 'true')")
+    _open_character_card_manager(page, running_server)
+    page.locator(".chara-card-item").filter(has_text="缓存猫娘").locator(".card-name").click()
+    page.wait_for_selector("#catgirl-panel-wrapper textarea[name='爱好'][data-auto-save-attached='true']")
+    return held
+
+
+def _is_card_save(request) -> bool:
+    return request.method == "PUT" and unquote(request.url).endswith(CARD_SAVE)
+
+
+def _wait_for_save(page: Page, held: list, count: int) -> None:
+    for _ in range(200):
+        if len(held) >= count:
+            return
+        page.wait_for_timeout(10)
+    raise AssertionError("leaving the field did not save it")
+
+
+def _leave_field(page: Page, held: list, field) -> None:
+    before = len(held)
+    field.evaluate("node => { node.focus(); node.blur(); }")
+    _wait_for_save(page, held, before + 1)
+
+
+@pytest.mark.frontend
+def test_card_edits_made_while_a_save_is_on_its_way_still_count_as_unsaved(mock_page: Page, running_server: str):
+    held = _open_card_and_hold_its_saves(mock_page, running_server)
+    panel = mock_page.locator("#catgirl-panel-wrapper")
+    trait = panel.locator("textarea[name='性格']")
+    hobby = panel.locator("textarea[name='爱好']")
+    save_button = panel.locator("#save-button")
+
+    def answer() -> None:
+        with mock_page.expect_response(lambda response: _is_card_save(response.request)):
+            held[-1].fulfill(json={"success": True})
+        mock_page.wait_for_timeout(200)
+
+    trait.fill("活泼")
+    _leave_field(mock_page, held, trait)
+    hobby.fill("画画")
+    answer()
+    assert save_button.is_visible()
+    _leave_field(mock_page, held, hobby)
+    assert held[-1].request.post_data_json == {
+        "档案名": "缓存猫娘", "性格": "活泼", "爱好": "画画", "_field_order": ["性格", "爱好"],
+    }
+    answer()
+    assert save_button.is_hidden()
+
+    trait.fill("傲娇")
+    _leave_field(mock_page, held, trait)
+    panel.locator(".field-row-wrapper:has(textarea[name='爱好']) .btn.delete").click()
+    answer()
+    assert save_button.is_visible()
+    trait.fill("温柔")
+    _leave_field(mock_page, held, trait)
+    assert "爱好" not in held[-1].request.post_data_json
+    answer()
+    assert save_button.is_hidden()
+
+    # A setting added to the open panel brings the buttons back too, every time it is edited.
+    panel.locator("#panel-add-catgirl-field-btn").click()
+    mock_page.locator(".modal-input").fill("口头禅")
+    mock_page.locator(".modal-overlay .modal-btn-primary").click()
+    phrase = panel.locator("textarea[name='口头禅']")
+    phrase.fill("喵")
+    _leave_field(mock_page, held, phrase)
+    answer()
+    assert save_button.is_hidden()
+    phrase.fill("喵呜")
+    assert save_button.is_visible()
+
+
+@pytest.mark.frontend
+@pytest.mark.parametrize("choice", ["select[name='voice_id']", "input[name='chat_sync_enabled']"])
+def test_card_save_button_stays_for_a_choice_that_only_the_button_saves(
+    mock_page: Page,
+    running_server: str,
+    choice: str,
+):
+    held = _open_card_and_hold_its_saves(mock_page, running_server)
+    panel = mock_page.locator("#catgirl-panel-wrapper")
+    trait = panel.locator("textarea[name='性格']")
+    panel.locator(choice).evaluate("node => node.dispatchEvent(new Event('change', { bubbles: true }))")
+    trait.fill("活泼")
+    _leave_field(mock_page, held, trait)
+    with mock_page.expect_response(lambda response: _is_card_save(response.request)):
+        held[0].fulfill(json={"success": True})
+    mock_page.wait_for_function("node => !hasInputChanged(node)", arg=trait.element_handle())
+    mock_page.wait_for_timeout(200)
+    assert panel.locator("#save-button").is_visible()
+
+
+@pytest.mark.frontend
+@pytest.mark.parametrize("status", [503, 200, None], ids=["refused", "unsuccessful", "unreachable"])
+def test_a_card_that_could_not_be_saved_says_so_once_and_keeps_what_was_typed(
+    mock_page: Page,
+    running_server: str,
+    status: int | None,
+):
+    held = _open_card_and_hold_its_saves(mock_page, running_server)
+    panel = mock_page.locator("#catgirl-panel-wrapper")
+    trait = panel.locator("textarea[name='性格']")
+    hobby = panel.locator("textarea[name='爱好']")
+    notices = mock_page.locator(".modal-overlay")
+
+    def refuse() -> None:
+        # Without a status there is no answer at all, the way a stopped backend behaves.
+        if status is None:
+            held[-1].abort()
+        else:
+            held[-1].fulfill(status=status, json={"success": False, "error": "disk full"})
+
+    def notice_is(key: str) -> None:
+        notices.wait_for(state="visible")
+        expected = mock_page.evaluate("key => t(key)", key) + ("" if status is None else "\ndisk full")
+        assert notices.locator(".modal-body").inner_text() == expected
+
+    trait.fill("没存上的性格")
+    _leave_field(mock_page, held, trait)
+    hobby.fill("没存上的爱好")
+    refuse()
+    notice_is("character.autoSaveFailed")
+
+    # The notice takes the focus from the field still being typed in, which saves that one too.
+    _wait_for_save(mock_page, held, 2)
+    refuse()
+    mock_page.wait_for_timeout(300)
+    assert notices.count() == 1
+    notices.locator(".modal-btn-primary").click()
+    notices.wait_for(state="detached")
+    assert (trait.input_value(), hobby.input_value()) == ("没存上的性格", "没存上的爱好")
+    assert panel.locator("#save-button").is_visible()
+
+    # Both are still unsaved, so leaving a field without another edit saves again.
+    _leave_field(mock_page, held, hobby)
+    assert held[-1].request.post_data_json["性格"] == "没存上的性格"
+
+    # Closing the panel or cancelling before the answer leaves nothing to save by hand, so the notice does not ask for it.
+    panel.locator("#cancel-button" if status is None else ".panel-close-btn").click()
+    refuse()
+    notice_is("character.saveFailed")
+
+
+def _pick_another_voice(panel) -> None:
+    panel.locator("select[name='voice_id']").evaluate("""select => {
+        select.append(new Option('voice-b', 'voice-b'));
+        select.value = 'voice-b';
+        select.dispatchEvent(new Event('change', { bubbles: true }));
+    }""")
+
+
+@pytest.mark.frontend
+@pytest.mark.parametrize("answers", ["before", "after", "out_of_order", "refused"])
+def test_cancel_goes_back_to_what_the_card_really_stores(mock_page: Page, running_server: str, answers: str):
+    held = _open_card_and_hold_its_saves(mock_page, running_server)
+    panel = mock_page.locator("#catgirl-panel-wrapper")
+    attached = "[data-auto-save-attached='true']"
+    trait = panel.locator(f"textarea[name='性格']{attached}")
+    hobby = panel.locator(f"textarea[name='爱好']{attached}")
+    voice = panel.locator("select[name='voice_id']")
+    sync = panel.locator("input[name='chat_sync_enabled']")
+    saved_voice = voice.input_value()
+
+    trait.fill("活泼")
+    _leave_field(mock_page, held, trait)
+    stored = "活泼"
+    if answers == "before":
+        with mock_page.expect_response(lambda response: _is_card_save(response.request)):
+            held[0].fulfill(json={"success": True})
+        mock_page.wait_for_timeout(200)
+    elif answers == "out_of_order":
+        trait.fill("傲娇")
+        _leave_field(mock_page, held, trait)
+        stored = "傲娇"
+    elif answers == "refused":
+        stored = "安静"
+    hobby.fill("画画")
+    _pick_another_voice(panel)
+    sync.evaluate("node => { node.checked = true; }")
+    old_form = panel.locator("form").element_handle()
+    panel.locator("#cancel-button").click()
+
+    # The answers that are still missing decide what the card stores, so the form waits for them.
+    if answers != "before":
+        mock_page.wait_for_timeout(100)
+        assert old_form.evaluate("form => form.isConnected && form.inert")
+        for route in reversed(held):
+            if answers == "refused":
+                route.fulfill(status=503, json={"success": False, "error": "disk full"})
+            else:
+                route.fulfill(json={"success": True})
+    mock_page.wait_for_function("form => !form.isConnected", arg=old_form)
+    if answers == "refused":
+        notice = mock_page.locator(".modal-overlay")
+        notice.wait_for(state="visible")
+        assert notice.locator(".modal-body").inner_text() == mock_page.evaluate("t('character.saveFailed')") + "\ndisk full"
+        notice.locator(".modal-btn-primary").click()
+        notice.wait_for(state="detached")
+
+    hobby.wait_for(state="visible")
+    assert (trait.input_value(), hobby.input_value()) == (stored, "看书")
+    assert voice.input_value() == saved_voice
+    assert not sync.is_checked()
+    assert panel.locator("#save-button").is_hidden()
+
+    # A later save sends the whole card, so it must not bring the replaced text back.
+    hobby.fill("唱歌")
+    _leave_field(mock_page, held, hobby)
+    assert held[-1].request.post_data_json == {
+        "档案名": "缓存猫娘", "性格": stored, "爱好": "唱歌", "_field_order": ["性格", "爱好"],
+    }
+
+
+@pytest.mark.frontend
+def test_an_earlier_autosave_that_fails_after_a_later_one_was_stored_says_nothing(mock_page: Page, running_server: str):
+    held = _open_card_and_hold_its_saves(mock_page, running_server)
+    panel = mock_page.locator("#catgirl-panel-wrapper")
+    trait = panel.locator("textarea[name='性格']")
+    save_button = panel.locator("#save-button")
+    for value in ("活泼", "傲娇"):
+        trait.fill(value)
+        _leave_field(mock_page, held, trait)
+    held[1].fulfill(json={"success": True})
+    save_button.wait_for(state="hidden")
+
+    with mock_page.expect_response(lambda response: _is_card_save(response.request)):
+        held[0].fulfill(status=503, json={"success": False, "error": "disk full"})
+    mock_page.wait_for_timeout(300)
+    assert mock_page.locator(".modal-overlay").count() == 0
+    assert save_button.is_hidden()
+    assert not trait.evaluate("node => hasInputChanged(node)")
+
+
+@pytest.mark.frontend
+def test_cancel_does_not_save_the_field_it_takes_the_focus_from(mock_page: Page, running_server: str):
+    held = _open_card_and_hold_its_saves(mock_page, running_server)
+    panel = mock_page.locator("#catgirl-panel-wrapper")
+    trait = panel.locator("textarea[name='性格']")
+    hobby = panel.locator("textarea[name='爱好']")
+    trait.fill("活泼")
+    _leave_field(mock_page, held, trait)
+    hobby.fill("画画")
+    old_form = panel.locator("form").element_handle()
+    # Not every press moves the focus to the button, and locking the form then blurs the field.
+    panel.locator("#cancel-button").evaluate("button => button.click()")
+    mock_page.wait_for_timeout(300)
+    assert len(held) == 1
+    held[0].fulfill(json={"success": True})
+    mock_page.wait_for_function("form => !form.isConnected", arg=old_form)
+    assert (trait.input_value(), hobby.input_value()) == ("活泼", "看书")
+
+
+@pytest.mark.frontend
+def test_cancel_leaves_a_save_made_by_the_button_to_finish(mock_page: Page, running_server: str):
+    held = _open_card_and_hold_its_saves(mock_page, running_server)
+    panel = mock_page.locator("#catgirl-panel-wrapper")
+    trait = panel.locator("textarea[name='性格']")
+    trait.fill("活泼")
+    panel.locator("#save-button").click()
+    _wait_for_save(mock_page, held, 1)
+    old_form = panel.locator("form").element_handle()
+    panel.locator("#cancel-button").click()
+    assert trait.input_value() == "活泼"
+    held[0].fulfill(json={"success": True})
+    mock_page.wait_for_function("form => form.dataset.submitting === 'false'", arg=old_form)
+    assert trait.input_value() == "活泼"
+    assert panel.locator("#save-button").is_hidden()
+    assert mock_page.locator(".modal-overlay").count() == 0
+
+
+@pytest.mark.frontend
+@pytest.mark.parametrize("failure", ["refused", "unsuccessful", "unreachable", "voice"])
+def test_save_button_says_when_the_card_was_not_saved(mock_page: Page, running_server: str, failure: str):
+    held = _open_card_and_hold_its_saves(mock_page, running_server)
+    panel = mock_page.locator("#catgirl-panel-wrapper")
+    trait = panel.locator("textarea[name='性格']")
+    notices = mock_page.locator(".modal-overlay")
+    refusal = {"success": False, "error": "disk full"}
+    mock_page.route("**/api/characters/catgirl/voice_id/*", lambda route: route.fulfill(status=500, json=refusal))
+
+    trait.fill("活泼")
+    _pick_another_voice(panel)
+    panel.locator("#save-button").click()
+    _wait_for_save(mock_page, held, 1)
+    key, reason = "character.saveFailedWithError", "disk full"
+    if failure == "unreachable":
+        key, reason = "character.saveError", "Failed to fetch"
+        held[0].abort()
+    elif failure == "voice":
+        key = "character.partialSaveVoiceFailed"
+        held[0].fulfill(json={"success": True})
+    else:
+        held[0].fulfill(status=503 if failure == "refused" else 200, json=refusal)
+
+    notices.wait_for(state="visible")
+    assert notices.locator(".modal-title").inner_text() == "缓存猫娘"
+    assert notices.locator(".modal-body").inner_text() == mock_page.evaluate(
+        "([key, error]) => t(key, { error })", [key, reason])
+    notices.locator(".modal-btn-primary").click()
+    notices.wait_for(state="detached")
+    if failure != "voice":
+        # What was typed is still there, and the same button tries again.
+        assert trait.input_value() == "活泼"
+        panel.locator("#save-button").click()
+        _wait_for_save(mock_page, held, 2)
+
+
+@pytest.mark.frontend
+def test_a_failed_autosave_and_a_failed_button_save_show_one_notice(mock_page: Page, running_server: str):
+    held = _open_card_and_hold_its_saves(mock_page, running_server)
+    panel = mock_page.locator("#catgirl-panel-wrapper")
+    trait = panel.locator("textarea[name='性格']")
+    notices = mock_page.locator(".modal-overlay, .ccm-modal-overlay")
+    trait.fill("活泼")
+    _leave_field(mock_page, held, trait)
+    panel.locator("#save-button").click()
+    _wait_for_save(mock_page, held, 2)
+    for route in held:
+        route.fulfill(status=503, json={"success": False, "error": "disk full"})
+    mock_page.wait_for_function("form => form.dataset.submitting === 'false'",
+                                arg=panel.locator("form").element_handle())
+    notices.first.wait_for(state="visible")
+    mock_page.wait_for_timeout(300)
+    assert notices.count() == 1
+    notices.locator(".modal-btn-primary").click()
+    notices.wait_for(state="detached")
+
+
+@pytest.mark.frontend
+def test_each_card_that_was_not_saved_gets_its_own_notice_in_turn(mock_page: Page, running_server: str):
+    _open_character_card_manager(mock_page, running_server)
+    notices = mock_page.locator(".modal-overlay")
+    mock_page.evaluate("() => [['A', 'first'], ['B', 'second'], ['A', 'again']].forEach(([name, message]) => tellCardSaveProblem(name, message))")
+    for name, message in (("A", "first"), ("B", "second")):
+        expect(notices.locator(".modal-title")).to_have_text(name)
+        expect(notices.locator(".modal-body")).to_have_text(message)
+        expect(notices).to_have_count(1)
+        notices.locator(".modal-btn-primary").click()
+    expect(notices).to_have_count(0)
+
+
+@pytest.mark.frontend
+@pytest.mark.parametrize("chat", ["open", "minimized", "closed"])
+def test_companion_says_a_failed_save_in_the_chat_instead_of_a_notice(mock_page: Page, running_server: str, chat: str):
+    held = _open_card_and_hold_its_saves(mock_page, running_server)
+    panel = mock_page.locator("#catgirl-panel-wrapper")
+    panel.locator("#panel-ai-assist-catgirl-btn").click()
+    mock_page.evaluate("""() => {
+        const state = window._cardCompanion;
+        _companionApplyActions(state, [{ type: 'refine_field', field_key: '性格', value: '活泼' }]);
+        _companionRefreshFormSnapshot(state);
+        window.companionSaving = _companionTryAutoSave(state);
+    }""")
+    _wait_for_save(mock_page, held, 1)
+    if chat == "closed":
+        mock_page.evaluate("() => { _companionTeardown(_cardCompanion); _companionDestroy(_cardCompanion); }")
+    elif chat == "minimized":
+        mock_page.evaluate("() => _companionSetMinimized(_cardCompanion, true)")
+    held[0].fulfill(status=503, json={"success": False, "error": "disk full"})
+    mock_page.evaluate("() => window.companionSaving")
+    reason, retry = mock_page.evaluate(
+        "() => [t('character.saveFailedWithError', { error: 'disk full' }), t('character.aiCompanionAutoSaveFailed')]")
+    if chat != "open":
+        # Nobody can read the chat, so the notice takes over.
+        assert mock_page.locator(".modal-overlay .modal-body").inner_text() == reason
+    else:
+        assert mock_page.locator(".card-companion-bubble-system").all_inner_texts()[-2:] == [reason, retry]
+        assert mock_page.locator(".modal-overlay").count() == 0
+    assert panel.locator("textarea[name='性格']").input_value() == "活泼"
+
+
+@pytest.mark.frontend
+@pytest.mark.parametrize("step", ["generate", "chat"])
+def test_companion_answer_during_a_cancel_goes_into_the_new_form(mock_page: Page, running_server: str, step: str):
+    held = _open_card_and_hold_its_saves(mock_page, running_server)
+    asked = []
+    mock_page.route(f"**/api/card-assist/{step}", lambda route: asked.append(route))
+    panel = mock_page.locator("#catgirl-panel-wrapper")
+    trait = panel.locator("textarea[name='性格']")
+    hobby = panel.locator("textarea[name='爱好']")
+    panel.locator("#panel-ai-assist-catgirl-btn").click()
+    mock_page.evaluate("""step => {
+        const run = step === 'generate' ? _companionRunGenerate : _companionRunChat;
+        window.companionAnswering = run(window._cardCompanion);
+        // The open chat covers the cancel button at this size.
+        _companionSetMinimized(window._cardCompanion, true);
+    }""", step)
+    _wait_for_save(mock_page, asked, 1)
+
+    trait.fill("活泼")
+    _leave_field(mock_page, held, trait)
+    hobby.fill("没保存的爱好")
+    panel.locator("#cancel-button").click()
+    asked[0].fulfill(json={"fields": {"爱好": "画画"}, "reply": "好",
+                           "actions": [{"type": "refine_field", "field_key": "爱好", "value": "画画"}]})
+    mock_page.wait_for_timeout(300)
+    assert len(held) == 1
+    if step == "chat":
+        # The reply itself does not need the form, so it is already there.
+        expect(mock_page.locator(".card-companion-bubble-assistant").last).to_have_text("好")
+    held[0].fulfill(json={"success": True})
+
+    _wait_for_save(mock_page, held, 2)
+    assert held[1].request.post_data_json == {
+        "档案名": "缓存猫娘", "性格": "活泼", "爱好": "画画", "_field_order": ["性格", "爱好"],
+    }
+    held[1].fulfill(json={"success": True})
+    mock_page.evaluate("() => window.companionAnswering")
+    assert (trait.input_value(), hobby.input_value()) == ("活泼", "画画")

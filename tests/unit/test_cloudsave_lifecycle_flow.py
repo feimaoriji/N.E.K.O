@@ -35,6 +35,8 @@ def _role_state_from_session_managers(session_managers: dict) -> dict:
 
 import pytest
 
+from tests.env_overrides import override_environment
+
 from utils.cloudsave_autocloud import CloudSaveManager
 
 
@@ -70,7 +72,7 @@ def _make_config_manager(tmp_root: Path):
         "NEKO_STORAGE_ANCHOR_ROOT": "",
         "NEKO_STORAGE_CLOUDSAVE_ROOT": "",
     }
-    with patch.dict("os.environ", cleared_env, clear=False), patch.object(
+    with override_environment(cleared_env), patch.object(
         ConfigManager,
         "_get_documents_directory",
         return_value=tmp_root,
@@ -1427,7 +1429,7 @@ async def test_release_storage_startup_barrier_compensates_ambiguous_continue_ca
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_memory_server_continue_startup_preserves_409_blocking_payload():
-    import httpx
+    import httpx2 as httpx
     from app import main_server
 
     payload = {

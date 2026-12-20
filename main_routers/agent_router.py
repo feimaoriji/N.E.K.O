@@ -43,7 +43,7 @@ from utils.logger_config import get_module_logger
 from fastapi import APIRouter, Body, Request
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.routing import APIRoute
-import httpx
+import httpx2 as httpx
 from . import familiar_counts, toolbar_plugins
 from .shared_state import get_session_manager, get_config_manager
 from .system_router._shared import _validate_local_mutation_request
@@ -355,11 +355,14 @@ async def _resolve_user_plugin_base() -> str:
 def _get_http_client() -> httpx.AsyncClient:
     global _HTTP_CLIENT
     if _HTTP_CLIENT is None:
-        from utils.internal_http_client import internal_service_event_hooks
+        from utils.internal_http_client import internal_service_event_hooks, internal_service_transport
 
         _HTTP_CLIENT = httpx.AsyncClient(
             timeout=httpx.Timeout(2.5, connect=0.5),
-            limits=httpx.Limits(max_connections=64, max_keepalive_connections=16),
+            transport=internal_service_transport(
+                trust_env=False,
+                limits=httpx.Limits(max_connections=64, max_keepalive_connections=16),
+            ),
             proxy=None,
             trust_env=False,
             event_hooks=internal_service_event_hooks(),

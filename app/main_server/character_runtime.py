@@ -33,6 +33,7 @@ from urllib.parse import urlsplit
 from PIL import Image
 
 from config import USER_NOTIFICATION_ERROR_MAX_CHARS
+from config.ws_events import WsEventType
 from main_logic import core, cross_server
 from main_logic.agent_event_bus import notify_turn_check_ack
 from main_logic.reply_tail import bind_image_validation
@@ -70,10 +71,10 @@ _PLUGIN_IMAGE_FETCH_BATCH_SIZE = 2
 # timeout). Budgets are in DECODED bytes, matching _PLUGIN_IMAGE_MAX_BYTES.
 #
 # The 8 images / 8 MiB figures are the contract docs/plugins/push-message.md
-# (and its zh-CN / ja translations) already advertises to plugin authors ("At
-# most 8 images totaling 8 MiB are injected into the model per message"); all
-# three locales are pinned by tests/unit/test_plugin_image_delivery.py. One push is one turn's worth, so share the constants with the
-# per-turn budget in proactive_delivery rather than keeping a second spelling.
+# (and its zh-CN / ja translations) advertises to plugin authors in its image
+# table; all three locales are pinned by tests/unit/test_plugin_image_delivery.py.
+# One push is one turn's worth, so share the constants with the per-turn budget
+# in proactive_delivery rather than keeping a second spelling.
 _PLUGIN_IMAGE_MAX_COUNT = CALLBACK_IMAGE_MAX_COUNT
 _PLUGIN_IMAGE_TOTAL_MAX_BYTES = CALLBACK_IMAGE_MAX_TOTAL_BYTES
 # The chat path is separate: URL-backed blocks cost the frontend a fetch (count
@@ -592,6 +593,38 @@ def _resolve_event_source(event: dict) -> tuple[str, str]:
         else:
             kind = "system"
     return kind, name
+
+
+def _hud_notice_source(
+    event_type: str, event: dict, visibility: Any, delivery_mode: str
+) -> dict[str, str] | None:
+    """Who a HUD text is from, when the task HUD is the only place the user can see it.
+
+    None for everything the user gets in another way: a task result (the HUD
+    has that task's row), a push she is about to speak about, and parts that
+    are in the chat as well. Those only reach the status line, as before. An
+    event without a visibility list never asked for the HUD, so it is not one.
+    Nor is a plugin push written with the old delivery="silent" /
+    reply=False (``legacy_silent``): its "hud" is a translation of that
+    switch, and its author wrote it when the text was all but invisible.
+
+    ``id`` is what a newer notice replaces an older one by: the plugin, or
+    the topic for what NekoPower says of itself (a full disk and a changed
+    model window are not the same news).
+    """
+    if event_type != "proactive_message" or delivery_mode == "proactive":
+        return None
+    if not isinstance(visibility, list) or "hud" not in visibility or "chat" in visibility:
+        return None
+    if event.get("legacy_silent") is True:
+        return None
+    kind, name = _resolve_event_source(event)
+    if kind == "plugin":
+        label = str(event.get("source_label") or "").strip()
+        return {"kind": "plugin", "id": name, "name": label or name}
+    metadata = event.get("metadata") if isinstance(event.get("metadata"), dict) else {}
+    topic = metadata.get("nekopower_reason") or metadata.get("nekopower_kind") or ""
+    return {"kind": "system", "id": str(topic), "name": ""}
 
 
 _TASK_OUTCOME_CARD_OUTPUT_HINT = (
@@ -1216,7 +1249,7 @@ def _broadcast_summary_alert_status(msg) -> "bool | asyncio.Task[bool]":
 
     import json as _json
 
-    data = _json.dumps({"type": "status", "message": msg})
+    data = _json.dumps(WsEventType.STATUS.frame(message=msg))
 
     async def _deliver_all() -> bool:
         delivered_any = False
@@ -1475,6 +1508,13 @@ try:
 except Exception:
     logger.warning("Failed to register topic session manager getter", exc_info=True)
 
+try:
+    from app.main_server.topic_research import register_topic_research
+
+    register_topic_research(_get_session_manager)
+except Exception:
+    logger.warning("Failed to register local topic research", exc_info=True)
+
 def _select_fallback_session_manager():
     """Return a single connected session manager as a safe fallback, if unambiguous."""
     connected = []
@@ -1534,7 +1574,7 @@ async def _broadcast_vmc_enabled(enabled: bool) -> None:
         return
     try:
         delivered = await _broadcast_to_all_connected(
-            {"type": "vmc_state_changed", "enabled": True}
+            WsEventType.VMC_STATE_CHANGED.frame(enabled=True)
         )
         logger.info("VMC enable broadcast delivered to %d session(s)", delivered)
     except Exception as exc:
@@ -1555,16 +1595,15 @@ async def _send_nekopower_question(event: dict) -> bool:
     was delivered to at least one connected WebSocket.
     """
     question = event.get("question")
-    payload: dict[str, Any] = {
-        "type": "nekopower_question",
-        "task_id": str(event.get("task_id") or ""),
-        "title": str(event.get("title") or ""),
-        "route": event.get("route"),
-        "lanlan_name": event.get("lanlan_name"),
-        "question": question if isinstance(question, dict) else None,
+    payload: dict[str, Any] = WsEventType.NEKOPOWER_QUESTION.frame(
+        task_id=str(event.get("task_id") or ""),
+        title=str(event.get("title") or ""),
+        route=event.get("route"),
+        lanlan_name=event.get("lanlan_name"),
+        question=question if isinstance(question, dict) else None,
         # Of one that stopped waiting: which question that was ("" where it is not known).
-        "question_id": str((question.get("id") if isinstance(question, dict) else event.get("question_id")) or ""),
-    }
+        question_id=str((question.get("id") if isinstance(question, dict) else event.get("question_id")) or ""),
+    )
     if isinstance(event.get("commission_ref"), dict) and event["commission_ref"]:
         payload["commission_ref"] = event["commission_ref"]
     if not payload["task_id"]:
@@ -1637,8 +1676,8 @@ def _apply_role_placeholders_to_ui_notice(
     return expanded
 
 
-async def _handle_agent_event(event: dict):
-    """Receive agent_server events over ZeroMQ and dispatch them to core/websocket."""
+async def _handle_agent_event(event: dict) -> asyncio.Task | None:
+    """Dispatch immediately and return delegated turn checks for direct delivery to drain."""
     try:
         event_type = event.get("event_type")
         lanlan = event.get("lanlan_name")
@@ -1661,24 +1700,22 @@ async def _handle_agent_event(event: dict):
         if event_type == "self_settings_turn_check":
             from main_logic.self_settings.turn_check import handle_self_settings_turn_check_event
 
-            _spawn_self_settings_turn_check_task(
+            return _spawn_self_settings_turn_check_task(
                 handle_self_settings_turn_check_event(
                     event,
                     session_manager_getter=_get_session_manager,
                 )
             )
-            return
 
         if event_type == "builtin_turn_check":
             from main_logic.toolkit.turn_check import handle_builtin_turn_check_event
 
-            _spawn_self_settings_turn_check_task(
+            return _spawn_self_settings_turn_check_task(
                 handle_builtin_turn_check_event(
                     event,
                     session_manager_getter=_get_session_manager,
                 )
             )
-            return
 
         if event_type == "voice_bridge_result":
             event_id = str(event.get("event_id") or "")
@@ -1695,18 +1732,17 @@ async def _handle_agent_event(event: dict):
             activity = event.get("activity")
             if isinstance(activity, dict):
                 await _broadcast_to_all_connected(
-                    {"type": "agent_builtin_activity", "activity": activity}
+                    WsEventType.AGENT_BUILTIN_ACTIVITY.frame(activity=activity)
                 )
             return
 
         # Agent status updates may be broadcast (lanlan_name omitted).
         if event_type == "agent_status_update":
             snapshot = event.get("snapshot", {})
-            payload = {
-                "type": "agent_status_update",
-                "snapshot": snapshot,
-                "lanlan_name": lanlan or "",
-            }
+            payload = WsEventType.AGENT_STATUS_UPDATE.frame(
+                snapshot=snapshot,
+                lanlan_name=lanlan or "",
+            )
             mgr_for_status = _get_session_manager(lanlan)
             if isinstance(snapshot, dict):
                 flags = snapshot.get("flags")
@@ -1766,7 +1802,7 @@ async def _handle_agent_event(event: dict):
                     "code": "AGENT_QUOTA_EXCEEDED",
                 }
             )
-            quota_payload = {"type": "status", "message": status_message}
+            quota_payload = WsEventType.STATUS.frame(message=status_message)
             mgr_for_quota = _get_session_manager(lanlan)
             if lanlan and mgr_for_quota is not None:
                 ws_for_quota = getattr(mgr_for_quota, "websocket", None)
@@ -1799,7 +1835,7 @@ async def _handle_agent_event(event: dict):
         mgr = _get_session_manager(lanlan)
         if not mgr and event_type == "task_update":
             # Broadcast task_update to all connected sessions when lanlan is unresolvable
-            task_payload = {"type": "agent_task_update", "task": event.get("task", {})}
+            task_payload = WsEventType.AGENT_TASK_UPDATE.frame(task=event.get("task", {}))
             delivered = await _broadcast_to_all_connected(task_payload)
             if delivered == 0:
                 logger.warning(
@@ -1811,13 +1847,11 @@ async def _handle_agent_event(event: dict):
         elif event_type == "music_allowlist_add":
             # Music allowlist is a global UI state, broadcast to all active sessions
             targets = [mgr] if mgr else [m for _, m in _iter_session_managers()]
-            payload = {
-                "type": "music_allowlist_add",
-                "domains": event.get("domains")
-                or event.get("metadata", {}).get("domains", []),
-                "http_urls": event.get("http_urls")
-                or event.get("metadata", {}).get("http_urls", []),
-            }
+            metadata = event.get("metadata") or {}
+            payload = WsEventType.MUSIC_ALLOWLIST_ADD.frame(
+                domains=event.get("domains") or metadata.get("domains", []),
+                http_urls=event.get("http_urls") or metadata.get("http_urls", []),
+            )
 
             async def _send_allowlist(target_mgr):
                 if (
@@ -1845,12 +1879,11 @@ async def _handle_agent_event(event: dict):
         elif event_type == "music_play_url":
             # Music playback is a global UI action, broadcast to all active sessions
             targets = [mgr] if mgr else [m for _, m in _iter_session_managers()]
-            payload = {
-                "type": "music_play_url",
-                "url": event.get("url"),
-                "name": event.get("name") or "Plugin Music",
-                "artist": event.get("artist") or "External",
-            }
+            payload = WsEventType.MUSIC_PLAY_URL.frame(
+                url=event.get("url"),
+                name=event.get("name") or "Plugin Music",
+                artist=event.get("artist") or "External",
+            )
 
             async def _send_play(target_mgr):
                 if (
@@ -1886,16 +1919,15 @@ async def _handle_agent_event(event: dict):
                 return
             targets = [mgr]
             action = str(event.get("action") or "").strip().lower()
-            payload = {
-                "type": "jukebox_control",
-                "command": {
+            payload = WsEventType.JUKEBOX_CONTROL.frame(
+                command={
                     "action": action,
                     "query": event.get("query") or "",
                     "value": event.get("value"),
                     "mode": event.get("mode") or "",
                 },
-                "source": event.get("source") or "",
-            }
+                source=event.get("source") or "",
+            )
 
             async def _send_jukebox_control(target_mgr):
                 if (
@@ -1945,6 +1977,14 @@ async def _handle_agent_event(event: dict):
                 lanlan,
             )
             return
+        filed_task_key = ""
+        if event_type == "proactive_message" and event.get("channel") == "nekopower" and event.get("filed_task"):
+            # A task filed for her after she agreed to it out loud. Shown in
+            # the turn she agreed in, it needs no notice in her next one: the
+            # queued notice goes only to a session that does not show it.
+            if mgr.record_filed_task(event["filed_task"]):
+                logger.info("[EventBus] filed task recorded in its turn (lanlan=%s)", lanlan)
+                filed_task_key = event["filed_task"]["turn_key"]
         if event_type in ("task_result", "proactive_message"):
             raw_text = event.get("text") or ""
             # Why: the chat render must preserve verbatim whitespace (the
@@ -2095,6 +2135,13 @@ async def _handle_agent_event(event: dict):
             if media_parts and ai_behavior_v2 in ("respond", "read"):
                 sess = getattr(mgr, "session", None)
                 stream_image = getattr(sess, "stream_image", None) if sess else None
+                # A silent caption belongs to this callback, not the current
+                # screen frame. The role queue owns analysis and its receipt.
+                caption_on_read = (
+                    ai_behavior_v2 == "read"
+                    and (event.get("delivery_mode") or "").strip() == "passive"
+                    and getattr(sess, "requires_passive_image_description", False) is True
+                )
                 image_indexes = [
                     index
                     for index, part in enumerate(media_parts)
@@ -2107,7 +2154,7 @@ async def _handle_agent_event(event: dict):
                         _PLUGIN_IMAGE_MAX_COUNT,
                     )
                     image_indexes = image_indexes[:_PLUGIN_IMAGE_MAX_COUNT]
-                if ai_behavior_v2 == "read" and stream_image is None:
+                if ai_behavior_v2 == "read" and not caption_on_read and stream_image is None:
                     # ``read`` is documented as best-effort into the CURRENT
                     # session; with no session these are dropped at the inject
                     # site regardless. Resolving them first would spend network,
@@ -2121,11 +2168,11 @@ async def _handle_agent_event(event: dict):
                         type(sess).__name__ if sess else "None",
                     )
                     image_indexes = []
-                elif ai_behavior_v2 == "read" and not getattr(
+                elif ai_behavior_v2 == "read" and not caption_on_read and not getattr(
                     sess, "_supports_native_image", True
                 ):
-                    # ``read`` is NOT supported on a realtime provider without
-                    # native vision (standard StepFun is the only one left).
+                    # A non-native provider without a callback-owned caption
+                    # channel (e.g. standard StepFun) still cannot consume read images.
                     #
                     # Such a session answers ``stream_image(cache_latest=False)``
                     # by RETURNING a VISION_MODEL description instead of putting
@@ -2225,9 +2272,9 @@ async def _handle_agent_event(event: dict):
                         continue
                     if not isinstance(resolved_b64, str) or not resolved_b64:
                         continue
-                    if ai_behavior_v2 == "respond":
-                        # Defer: stream when the manager releases this cue so
-                        # the image shares the proactive response's context.
+                    if ai_behavior_v2 == "respond" or caption_on_read:
+                        # Keep the normalized image with its exact text. No
+                        # second fetch and no premature stream_image call.
                         deferred_callback_images.append(resolved_b64)
                         continue
                     # ``read`` is best-effort input to the current session.
@@ -2324,7 +2371,7 @@ async def _handle_agent_event(event: dict):
             )
             # delivery_mode controls how the callback reaches the LLM:
             #   proactive (default): enqueue + immediately schedule trigger_agent_callbacks
-            #   passive            : enqueue only (next user turn will drain)
+            #   passive            : enqueue for silent context or a later turn
             #   silent             : skip LLM channel entirely (frontend HUD still fires)
             delivery_mode = (event.get("delivery_mode") or "proactive").strip()
             if delivery_mode not in ("proactive", "passive", "silent"):
@@ -2400,6 +2447,12 @@ async def _handle_agent_event(event: dict):
                 cb_coalesce_key = event.get("coalesce_key")
                 if not isinstance(cb_coalesce_key, str):
                     cb_coalesce_key = ""
+                # A message a plugin pushed on its own, as opposed to the
+                # result of a task: only its wording tells the character when
+                # tools apply, and only it may declare itself speech-only.
+                plugin_push = (
+                    event_type == "proactive_message" and source_kind == "plugin"
+                )
                 callback = {
                     "event": "agent_task_callback",
                     "origin": origin,
@@ -2422,7 +2475,17 @@ async def _handle_agent_event(event: dict):
                     "metadata": event_metadata,
                     "context_type": event_metadata.get("context_type") or "",
                     CALLBACK_EXPIRES_AT_KEY: expires_at_monotonic,
+                    "plugin_push": plugin_push,
+                    # Limited unless the plugin server says otherwise.
+                    "own_tools_only": (
+                        plugin_push and event.get("every_tool") is not True
+                    ),
+                    "drop_tool_calls": (
+                        plugin_push and event.get("speech_only") is True
+                    ),
                 }
+                if filed_task_key:
+                    callback["filed_task_key"] = filed_task_key
                 if spoken_brief:
                     callback["spoken_brief"] = spoken_brief
                 if outcome_block is not None:
@@ -2459,14 +2522,11 @@ async def _handle_agent_event(event: dict):
                         callback["output_hint"] = q_hint
                 if delivery_mode != "silent":
                     if delivery_mode == "passive":
-                        # Passive cues keep the direct enqueue-only path:
-                        # they must NOT interrupt; the next user turn drains
-                        # them. The pacing manager only governs proactive, but
-                        # enqueue_agent_callback still honors coalesce_key so a
-                        # passive stream can dedup queued snapshots by key.
+                        # The queue can append silent context if the current
+                        # transport supports it. Never trigger a reply here.
                         mgr.enqueue_agent_callback(callback)
                         logger.info(
-                            "[EventBus] %s enqueued callback (passive); next user turn will carry it",
+                            "[EventBus] %s enqueued callback (passive)",
                             event_type,
                         )
                     else:
@@ -2587,12 +2647,11 @@ async def _handle_agent_event(event: dict):
                             lanlan_name=getattr(mgr, "lanlan_name", "") or "",
                             master_name=getattr(mgr, "master_name", "") or "",
                         )
-                        notif = {
-                            "type": "agent_notification",
-                            "text": notif_text,
-                            "source": "brain",
-                            "status": cb_status,
-                        }
+                        notif = WsEventType.AGENT_NOTIFICATION.frame(
+                            text=notif_text,
+                            source="brain",
+                            status=cb_status,
+                        )
                         if event.get("task_id"):
                             notif["task_id"] = str(event["task_id"])
                         if isinstance(event.get("ui_notice"), dict) and event["ui_notice"]:
@@ -2601,6 +2660,11 @@ async def _handle_agent_event(event: dict):
                                 lanlan_name=getattr(mgr, "lanlan_name", "") or "",
                                 master_name=getattr(mgr, "master_name", "") or "",
                             )
+                        hud_notice = _hud_notice_source(
+                            event_type, event, visibility, delivery_mode
+                        )
+                        if hud_notice is not None:
+                            notif["hud_notice"] = hud_notice
                         err_msg = event.get("error_message") or ""
                         if err_msg:
                             notif["error_message"] = err_msg[
@@ -2625,12 +2689,11 @@ async def _handle_agent_event(event: dict):
             ws = getattr(mgr, "websocket", None)
             if _is_websocket_connected(ws):
                 try:
-                    notif = {
-                        "type": "agent_notification",
-                        "text": event.get("text", ""),
-                        "source": event.get("source", "brain"),
-                        "status": event.get("status", "error"),
-                    }
+                    notif = WsEventType.AGENT_NOTIFICATION.frame(
+                        text=event.get("text", ""),
+                        source=event.get("source", "brain"),
+                        status=event.get("status", "error"),
+                    )
                     if event.get("task_id"):
                         notif["task_id"] = str(event["task_id"])
                     if isinstance(event.get("ui_notice"), dict) and event["ui_notice"]:
@@ -2653,7 +2716,7 @@ async def _handle_agent_event(event: dict):
                     lanlan,
                 )
         elif event_type == "task_update":
-            task_payload = {"type": "agent_task_update", "task": event.get("task", {})}
+            task_payload = WsEventType.AGENT_TASK_UPDATE.frame(task=event.get("task", {}))
             ws = getattr(mgr, "websocket", None)
             if _is_websocket_connected(ws):
                 try:
@@ -2958,7 +3021,7 @@ async def _init_character_resources(
                     ):
                         import json as _json
 
-                        data = _json.dumps({"type": "status", "message": msg})
+                        data = _json.dumps(WsEventType.STATUS.frame(message=msg))
 
                         # cross_server runs on our main loop. Returning the tracked Task[bool]
                         # lets awaiting callers (summary alert forwarding) observe true delivery

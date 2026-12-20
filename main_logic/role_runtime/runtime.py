@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
 from contextlib import suppress
 from typing import TypeVar
+from weakref import ref
 
 from . import composition, settings
 from .sessions import SessionError, SessionKernel
@@ -48,6 +50,55 @@ def _identity(manager) -> str | None:
     return uid
 
 
+class SessionScope:
+    """Check a role's input, reload and underlying session before using local work."""
+
+    __slots__ = ("_session",)
+    _EXPIRED = object()
+
+    def __init__(self, owner: RoleRuntime):
+        self._session = self._hold(getattr(owner.manager, "session", None))
+
+    @staticmethod
+    def _hold(session):
+        if session is None:
+            return None
+        try:
+            return ref(session)
+        except TypeError:
+            # Lightweight stand-ins can lack weakref support. Keep identity, never an id.
+            return session
+
+    def current(
+        self, owner: RoleRuntime, revision: int, reload_generation: int, *, allow_start: bool = False,
+        voice_tool: Callable[[], bool] | None = None,
+    ) -> bool:
+        if (self._session is self._EXPIRED or not owner.current()
+                or owner.reload_generation != reload_generation):
+            return False
+        # Only a read-only query with a separately verified transport owner can
+        # outlive a transcript. An intervening unscoped input is never undone.
+        if voice_tool is not None:
+            if owner._last_unscoped_input > revision or voice_tool() is not True:
+                return False
+        elif owner.input_revision != revision:
+            return False
+
+        active = getattr(owner.manager, "session", None)
+        if self._session is None and allow_start and active is not None:
+            # An opening may precede the first session. Bind once, when it appears.
+            self._session = self._hold(active)
+        original = self._session
+        if isinstance(original, ref):
+            if active is not None and original() is active:
+                return True
+        elif original is active:
+            return True
+        # Restoring the same object cannot revive work already observed as stale.
+        self._session = self._EXPIRED
+        return False
+
+
 class RoleRuntime:
     """Own the role's root and the features explicitly installed on this manager."""
 
@@ -57,6 +108,7 @@ class RoleRuntime:
         self.kernel = SessionKernel(uid)
         self.root = self.kernel.create("expression", permissions=_ROOT, priority=100, max_bytes=8192)
         self._input_revision = 0
+        self._last_unscoped_input = 0
         self._components: dict[str, object] = {}
         self._closing: asyncio.Task | None = None
 
@@ -88,14 +140,14 @@ class RoleRuntime:
     def component(self, key: str):
         return self._components.get(key) if self.current() else None
 
-    def _notify(self, event: str) -> None:
+    def _notify(self, event: str, *args) -> None:
         for item in reversed(tuple(self._components.values())):
             if self.closed and event != "revoke":
                 break
             try:
                 callback = getattr(item, event, None)
                 if callback is not None:
-                    callback()
+                    callback(*args)
             except Exception:
                 _log.warning("Role component %s failed", event)
 
@@ -179,12 +231,21 @@ def get_runtime(manager) -> RoleRuntime | None:
         raise
     return owner
 
-def interrupt(manager) -> None:
+def interrupt(manager, *, scoped_transcript: bool = False) -> None:
     """Cancel stale role work without allocating a runtime or waiting for cleanup."""
     owner = getattr(manager, "_role_runtime", None)
     if isinstance(owner, RoleRuntime) and owner.current():
         owner._input_revision += 1
+        if not scoped_transcript:
+            owner._last_unscoped_input = owner._input_revision
         owner._notify("interrupt")
+
+
+def session_ended(manager, session) -> None:
+    """Release session-bound state even while a temporary reload pauses access."""
+    owner = getattr(manager, "_role_runtime", None)
+    if isinstance(owner, RoleRuntime):
+        owner._notify("session_ended", session)
 
 
 def retire(manager) -> None:

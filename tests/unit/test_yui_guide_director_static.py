@@ -13,7 +13,7 @@ YUI_GUIDE_DAY1_PATH = Path(__file__).resolve().parents[2] / "static" / "tutorial
 SCENE_ORCHESTRATOR_PATH = Path(__file__).resolve().parents[2] / "static" / "tutorial/core/scene-orchestrator.js"
 NEW_USER_ICEBREAKER_PATH = Path(__file__).resolve().parents[2] / "static" / "tutorial/icebreaker/new-user-icebreaker.js"
 APP_INTERPAGE_PATH = Path(__file__).resolve().parents[2] / "static" / "app" / "app-interpage"
-PLUGIN_YUI_GUIDE_RUNTIME_PATH = Path(__file__).resolve().parents[2] / "frontend" / "plugin-manager/src/yui-guide-runtime.ts"
+PLUGIN_YUI_GUIDE_DIR = Path(__file__).resolve().parents[2] / "frontend" / "plugin-manager/src/yui-guide"
 YUI_GUIDE_COMMON_PATH = Path(__file__).resolve().parents[2] / "static" / "tutorial/yui-guide/common.js"
 STATIC_LOCALES_DIR = Path(__file__).resolve().parents[2] / "static" / "locales"
 
@@ -299,7 +299,10 @@ def test_avatar_floating_guides_hide_real_cursor_during_takeover_and_show_banner
     guide_css = YUI_GUIDE_CSS_PATH.read_text(encoding="utf-8")
     overlay_source = YUI_GUIDE_OVERLAY_PATH.read_text(encoding="utf-8")
     director_source = _read_director()
-    plugin_runtime_source = PLUGIN_YUI_GUIDE_RUNTIME_PATH.read_text(encoding="utf-8")
+    plugin_runtime_source = "\n".join(
+        (PLUGIN_YUI_GUIDE_DIR / name).read_text(encoding="utf-8")
+        for name in ("overlay.ts", "session.ts", "styles.ts")
+    )
     common_source = YUI_GUIDE_COMMON_PATH.read_text(encoding="utf-8")
     manager_source = (Path(__file__).resolve().parents[2] / "static" / "tutorial/core/universal-manager.js").read_text(
         encoding="utf-8"
@@ -512,7 +515,7 @@ def test_externalized_chat_clear_preserves_pc_cursor_without_stale_cache():
         1,
     )[0]
     cursor_clear_block = app_interpage_source.split(
-        "function applyYuiGuideChatCursor(kind, options) {",
+        "function applyYuiGuideChatCursor(",
         1,
     )[1].split(
         "        if (isYuiGuidePcCursorOnlyMode()) {",
@@ -527,7 +530,7 @@ def test_externalized_chat_clear_preserves_pc_cursor_without_stale_cache():
     )
     assert "preservePcOverlayCursor: shouldPreservePcOverlayCursor" in clear_target_block
     assert "else if (isYuiGuidePcCursorOnlyMode()) {" in cursor_clear_block
-    assert "yuiGuidePcOverlayCursor = null;" in cursor_clear_block
+    assert "rt.yuiGuidePcOverlayCursor = null;" in cursor_clear_block
 
 
 def test_day1_intro_activation_copy_matches_auto_advance_behavior():
@@ -639,7 +642,7 @@ def test_return_control_scene_highlights_compact_input_while_final_line_plays():
 
 def test_standalone_chat_spotlight_input_prefers_compact_capsule():
     source = _read_interpage()
-    target_block = source.split("function getYuiGuideChatSpotlightTarget(kind)", 1)[1].split(
+    target_block = source.split("function getYuiGuideChatSpotlightTarget(", 1)[1].split(
         "function clearYuiGuideChatSpotlightTracking",
         1,
     )[0]

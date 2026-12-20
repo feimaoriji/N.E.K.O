@@ -1,3 +1,4 @@
+const { flatDomainScript } = require('../helpers/flat-domain-source.cjs');
 const assert = require('node:assert/strict');
 const test = require('node:test');
 const fs = require('node:fs');
@@ -5,8 +6,8 @@ const path = require('node:path');
 const { createRequire } = require('node:module');
 const root = path.resolve(__dirname, '../..');
 const { JSDOM, VirtualConsole } = createRequire(path.join(root, 'frontend/react-neko-chat/package.json'))('jsdom');
-const proactiveSource = fs.readFileSync(path.join(root, 'static/app/app-proactive.js'), 'utf8');
-const controllerSource = fs.readFileSync(path.join(root, 'static/app/app-recommendations.js'), 'utf8');
+const proactiveSource = flatDomainScript('static/app/app-proactive.js');
+const controllerSource = flatDomainScript('static/app/app-recommendations.js');
 
 function responseFor(category, registered = false) {
     const music = category === 'music';
@@ -47,14 +48,15 @@ async function exerciseResponse(body, options = {}) {
         let parts;
         let host = { appendMessage: message => messages.push(message), updateMessage() {} };
         if (options.realHost) {
-            for (const file of ['bootstrap-state-and-geometry.js', 'geometry-and-messages.js', 'message-bundle-actions-and-prompts.js']) {
-                w.eval(fs.readFileSync(path.join(root, 'static/app/app-react-chat-window', file), 'utf8'));
-            }
-            parts = w.__appReactChatWindowParts;
+            const { runMigratedPartInContext } = require(path.join(root, 'static/app-part-test-utils.cjs'));
+            const vmContext = dom.getInternalVMContext();
+            parts = runMigratedPartInContext('static/app/app-react-chat-window/bootstrap-state-and-geometry.js', vmContext).initBootstrapStateAndGeometry();
+            runMigratedPartInContext('static/app/app-react-chat-window/geometry-and-messages.js', vmContext).initGeometryAndMessages();
+            runMigratedPartInContext('static/app/app-react-chat-window/message-bundle-actions-and-prompts.js', vmContext).initMessageBundleActionsAndPrompts();
             parts.renderWindow = () => {};
             host = Object.assign(w.reactChatWindowHost, { appendMessage: parts.appendMessage,
                 updateMessage: parts.updateMessage, removeMessage: parts.removeMessage, clearMessages: parts.clearMessages });
-            w.eval(fs.readFileSync(path.join(root, 'static/app/app-character.js'), 'utf8'));
+            w.eval(flatDomainScript('static/app/app-character.js'));
             w.invalidatePendingMusicSearch = () => {};
         }
         if (!options.lateHost) w.reactChatWindowHost = host;

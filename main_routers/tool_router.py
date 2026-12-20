@@ -79,15 +79,16 @@ enforced by ``scripts/check_api_trailing_slash.py``.
 """
 from __future__ import annotations
 
+import re
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Literal, Optional, Tuple
 
 import asyncio
 import ipaddress
 from urllib.parse import urlparse
 
-import httpx
+import httpx2 as httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field, field_validator
 
@@ -215,6 +216,10 @@ def _get_http_client() -> httpx.AsyncClient:
 # ---------------------------------------------------------------------------
 
 
+_PERMISSION_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+_MAX_REGISTER_PERMISSIONS = 64
+
+
 class ToolRegisterRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=64)
     description: str = ""
@@ -235,11 +240,27 @@ class ToolRegisterRequest(BaseModel):
     # A caller that sends its own can target it in /unregister even when it
     # never got this request's answer (e.g. it timed out).
     registration_id: Optional[str] = Field(default=None, min_length=1, max_length=64)
+    permissions: Optional[List[str]] = None
+    risk_tier: Optional[Literal["high", "medium", "low", "safe"]] = None
 
     @field_validator("callback_url")
     @classmethod
     def _check_callback_url_is_local(cls, v: str) -> str:
         return _validate_local_callback_url(v)
+
+    @field_validator("permissions")
+    @classmethod
+    def _check_permissions(cls, v: Optional[List[str]]) -> Optional[List[str]]:
+        if v is None:
+            return None
+        if len(v) > _MAX_REGISTER_PERMISSIONS:
+            raise ValueError(f"permissions may list at most {_MAX_REGISTER_PERMISSIONS} items")
+        cleaned: List[str] = []
+        for item in v:
+            if not isinstance(item, str) or not _PERMISSION_ID_RE.fullmatch(item):
+                raise ValueError(f"invalid permission identifier: {item!r}")
+            cleaned.append(item)
+        return list(dict.fromkeys(cleaned))
 
 
 class ToolUnregisterRequest(BaseModel):
@@ -677,7 +698,9 @@ class _LedgerEntry:
 _remote_tool_ledger: Dict[Tuple[Optional[str], str], _LedgerEntry] = {}
 
 
-def _ledger_record(tool: ToolDefinition, role: Optional[str]) -> None:
+def _ledger_record(
+    tool: ToolDefinition, role: Optional[str], *, excluded: set[str] | None = None,
+) -> None:
     """Record an accepted registration, applying the registries' overwrite rules.
 
     A registry holds one definition per name, so a global registration
@@ -685,16 +708,26 @@ def _ledger_record(tool: ToolDefinition, role: Optional[str]) -> None:
     are gone), and a scoped registration replaces the global copy in that
     one role's registry.
     """
+    excluded = excluded or set()
     if role is None:
-        for key in [k for k in _remote_tool_ledger if k[0] is not None and k[1] == tool.name]:
-            del _remote_tool_ledger[key]
+        # A partial replacement must not erase a refused role's *previous*
+        # registration on rebuild. Split its former global copy out first.
+        previous = _remote_tool_ledger.get((None, tool.name))
+        if previous is not None:
+            for name in excluded - previous.excluded_roles:
+                _remote_tool_ledger.setdefault(
+                    (name, tool.name), _LedgerEntry(tool=previous.tool, role=name),
+                )
+        for key in list(_remote_tool_ledger):
+            if key[0] is not None and key[0] not in excluded and key[1] == tool.name:
+                del _remote_tool_ledger[key]
     else:
         shadowed_global = _remote_tool_ledger.get((None, tool.name))
         if shadowed_global is not None:
             shadowed_global.excluded_roles.add(role)
     key = (role, tool.name)
     _remote_tool_ledger.pop(key, None)
-    _remote_tool_ledger[key] = _LedgerEntry(tool=tool, role=role)
+    _remote_tool_ledger[key] = _LedgerEntry(tool=tool, role=role, excluded_roles=excluded)
 
 
 def _ledger_withdraw_refused(
@@ -816,6 +849,8 @@ async def register_tool(req: ToolRegisterRequest) -> Dict[str, Any]:
             "registration_id": registration_id,
             **host_metadata,
             **({"reply_tail": True} if req.reply_tail else {}),
+            **({"permissions": list(req.permissions)} if req.permissions is not None else {}),
+            **({"risk_tier": req.risk_tier} if req.risk_tier is not None else {}),
         },
     )
 
@@ -842,13 +877,22 @@ async def register_tool(req: ToolRegisterRequest) -> Dict[str, Any]:
             "affected_roles": [], "failed_roles": conflicts,
         }
 
-    # Record ledger before registering targets: registry.register takes effect before wire sync, even if
-    # sync fails. Managers rebuilt mid-loop are outside targets and rely on
-    # ledger replay. With no managers, no registry changed, so record nothing.
+    # Decide the recipients before the first await and before touching either
+    # registry. The local built-in tool path never enters this endpoint.
+    refused_live = {
+        mgr.lanlan_name for mgr in targets
+        if getattr(getattr(mgr, "session", None), "_is_openai_live", False) is True
+    }
+    if refused_live:
+        targets = [mgr for mgr in targets if mgr.lanlan_name not in refused_live]
+    failed: List[Dict[str, str]] = [
+        {"role": name, "error": "GPT-Live cannot call plugin tools. Register again after switching sessions."}
+        for name in sorted(refused_live)
+    ]
+    # Reserve accepted registrations for managers rebuilt during wire sync.
     if targets:
-        _ledger_record(tool, req.role)
+        _ledger_record(tool, req.role, excluded=refused_live)
     affected: List[str] = []
-    failed: List[Dict[str, str]] = []
     ownership_refused: List[str] = []
     attempted = 0
     for mgr in targets:
@@ -1048,6 +1092,16 @@ async def list_tools(role: Optional[str] = Query(None)) -> Dict[str, Any]:
                 "source": t.metadata.get("source", ""),
                 "callback_url": t.metadata.get("callback_url"),
                 "is_remote": t.handler is None,
+                "permissions": (
+                    list(t.metadata.get("permissions"))
+                    if isinstance(t.metadata.get("permissions"), (list, tuple))
+                    else None
+                ),
+                "risk_tier": (
+                    t.metadata.get("risk_tier")
+                    if isinstance(t.metadata.get("risk_tier"), str)
+                    else None
+                ),
             }
             for t in registry.all()
         ]

@@ -24,7 +24,7 @@ import os
 import re
 from typing import Any
 
-import httpx
+import httpx2 as httpx
 
 from config import (
     PROACTIVE_FOR_OWNER_QUEUE_MAX_TOKENS,
@@ -555,10 +555,9 @@ async def request_messenger_proactive_turn(
 
     try:
         client = get_internal_http_client()
-        resp = await asyncio.wait_for(
-            client.post(url, json=payload, timeout=timeout_s),
-            timeout_s,
-        )
+        # Enter the client in the task that just admitted and counted this turn.
+        async with asyncio.timeout(timeout_s):
+            resp = await client.post(url, json=payload, timeout=timeout_s)
     except asyncio.CancelledError:
         raise
     except (asyncio.TimeoutError, httpx.TimeoutException) as exc:

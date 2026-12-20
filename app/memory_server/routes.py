@@ -114,6 +114,8 @@ from memory.recent import (
     restored_theater_history,
     summary_boundary_index,
 )
+from .lifecycle_gate import CharacterWriteMode, character_write_policy
+from .loop_scheduler import PollingLoopSpec, default_loop_scheduler
 from .runtime import app
 from utils.recent_file import KEYED_CACHE_KEY_RE as _KEYED_CACHE_KEY_RE  # noqa: E402
 from utils.recent_file import RECENT_CONTEXT_PATTERN, RECENT_SYNC_ARRIVAL_META_KEY
@@ -182,6 +184,10 @@ class RepetitionInsightsRequest(BaseModel):
 
 
 @app.post("/internal/memory/{lanlan_name}/repetition_insights")
+@character_write_policy(
+    CharacterWriteMode.EXEMPT,
+    reason="read-only local repetition analysis; no character-file writes",
+)
 async def repetition_insights(lanlan_name: str, req: RepetitionInsightsRequest):
     """Analyze persisted assistant text without models, writes, or egress."""
     name_validation = validate_character_name(
@@ -559,6 +565,11 @@ def _locale_identity(name: str) -> tuple[object | None, int | None]:
     return _published_locale_identities.get(name), review._capture_character_admission_generation(name)
 
 
+def published_character_identity(name: str) -> tuple[object | None, int | None]:
+    """Snapshot the publication token and this process's recent-file generation."""
+    return _locale_identity(validate_lanlan_name(name))
+
+
 def _replace_locale_identity(name: str) -> None:
     # Explicit publication can reuse a name even if the recent-file generation
     # in this process never changed (the rename happened in Main).
@@ -633,24 +644,46 @@ def _format_legacy_settings_as_text(
     return header + "\n" + "\n".join(sections)
 
 
+async def _sleep(delay: float) -> None:
+    await asyncio.sleep(delay)
+
+
+async def _flush_new_dialog_qps_once() -> None:
+    snapshot = dict(_new_dialog_qps_counter)
+    _new_dialog_qps_counter.clear()
+    total = sum(snapshot.values())
+    logger.debug(
+        f"[QPS] /new_dialog last {NEW_DIALOG_QPS_FLUSH_INTERVAL}s: "
+        f"total={total} per_char={snapshot}"
+    )
+
+
 async def _periodic_new_dialog_qps_log_loop():
     """Every NEW_DIALOG_QPS_FLUSH_INTERVAL seconds, log the /new_dialog call count and reset it.
 
     Logs a total=0 heartbeat even with no traffic — otherwise silence can't be
     distinguished between "genuinely zero traffic" and "the loop died".
     """
-    while True:
-        await asyncio.sleep(NEW_DIALOG_QPS_FLUSH_INTERVAL)
-        snapshot = dict(_new_dialog_qps_counter)
-        _new_dialog_qps_counter.clear()
-        total = sum(snapshot.values())
-        logger.debug(
-            f"[QPS] /new_dialog last {NEW_DIALOG_QPS_FLUSH_INTERVAL}s: "
-            f"total={total} per_char={snapshot}"
-        )
+    await default_loop_scheduler.run_loop("new_dialog_qps_log")
+
+
+default_loop_scheduler.register(
+    PollingLoopSpec(
+        name="new_dialog_qps_log",
+        tick=lambda: _flush_new_dialog_qps_once(),
+        initial_delay=None,
+        interval=lambda: NEW_DIALOG_QPS_FLUSH_INTERVAL,
+        sleep_first=True,
+        sleep_fn=_sleep,
+        log_tag="QPS",
+        loop_factory=lambda: _periodic_new_dialog_qps_log_loop(),
+    ),
+    replace=True,
+)
 
 
 @app.post("/reflect/{lanlan_name}", dependencies=[Depends(_refuse_browsers)])
+@character_write_policy(CharacterWriteMode.PATH)
 async def api_reflect(lanlan_name: str):
     """Synthesize reflections + automatic state migration, returning the result.
 
@@ -786,6 +819,10 @@ async def _record_surfaced_clarifications(
 
 
 @app.get("/followup_topics/{lanlan_name}")
+@character_write_policy(
+    CharacterWriteMode.EXEMPT,
+    reason="read-only follow-up topic candidates; no character-file writes",
+)
 async def api_followup_topics(lanlan_name: str):
     """Get follow-up topic candidates (does not mark them surfaced; the caller must call /record_surfaced afterwards).
 
@@ -808,6 +845,10 @@ async def api_followup_topics(lanlan_name: str):
 
 
 @app.get("/user_profile/{lanlan_name}")
+@character_write_policy(
+    CharacterWriteMode.EXEMPT,
+    reason="read-only derived shared user-profile slices; no character-file writes",
+)
 async def api_user_profile(
     lanlan_name: str,
     lang: str | None = None,
@@ -855,6 +896,7 @@ async def api_user_profile(
     "/record_surfaced/{lanlan_name}",
     dependencies=[Depends(_refuse_browsers), Depends(_require_json_content_type)],
 )
+@character_write_policy(CharacterWriteMode.PATH)
 async def api_record_surfaced(request: Request, lanlan_name: str):
     """Record the reflections this proactive chat was offered, refreshing the cooldown.
 
@@ -904,7 +946,21 @@ async def api_record_surfaced(request: Request, lanlan_name: str):
     return result
 
 
+async def _restore_legacy_memory(restore, lanlan_name: str):
+    from services.chat_sync.writer import WriterBusy
+
+    try:
+        return await restore(lanlan_name)
+    except WriterBusy as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={"ok": False, "reason": "writer_busy"},
+            headers={"Retry-After": "1"},
+        ) from exc
+
+
 @app.post("/internal/memory/{lanlan_name}/legacy_dedup/restore")
+@character_write_policy(CharacterWriteMode.PATH)
 async def api_restore_legacy_dedup(request: Request, lanlan_name: str):
     """Bring back the facts the one-time duplicate cleanup folded away.
 
@@ -918,11 +974,12 @@ async def api_restore_legacy_dedup(request: Request, lanlan_name: str):
     if any(header in request.headers for header in ("origin", "referer", "sec-fetch-site")):
         raise HTTPException(status_code=403, detail={"ok": False, "reason": "untrusted_origin"})
     lanlan_name = validate_lanlan_name(lanlan_name)
-    restored = await legacy_dedup.restore(lanlan_name)
+    restored = await _restore_legacy_memory(legacy_dedup.restore, lanlan_name)
     return {"ok": True, "restored": restored, "restored_as_new_ids": True}
 
 
 @app.post("/internal/memory/{lanlan_name}/legacy_ingame_cleanup/restore")
+@character_write_policy(CharacterWriteMode.PATH)
 async def api_restore_legacy_ingame_cleanup(request: Request, lanlan_name: str):
     """Undo legacy in-game fact consolidation for one character.
 
@@ -935,7 +992,7 @@ async def api_restore_legacy_ingame_cleanup(request: Request, lanlan_name: str):
     if any(header in request.headers for header in ("origin", "referer", "sec-fetch-site")):
         raise HTTPException(status_code=403, detail={"ok": False, "reason": "untrusted_origin"})
     lanlan_name = validate_lanlan_name(lanlan_name)
-    result = await legacy_ingame_cleanup.restore(lanlan_name)
+    result = await _restore_legacy_memory(legacy_ingame_cleanup.restore, lanlan_name)
     return {
         "ok": True,
         "restored": result["restored"],
@@ -962,6 +1019,7 @@ class OwnerDmExtractRequest(BaseModel):
     "/internal/memory/{lanlan_name}/owner_dm_extract",
     dependencies=[Depends(_refuse_browsers), Depends(_require_json_content_type)],
 )
+@character_write_policy(CharacterWriteMode.PATH)
 async def api_owner_dm_extract(req: OwnerDmExtractRequest, lanlan_name: str):
     """Run Stage-1 private fact extraction for verified-owner DM human messages (Decision 1C).
 
@@ -974,6 +1032,7 @@ async def api_owner_dm_extract(req: OwnerDmExtractRequest, lanlan_name: str):
     from memory import trust_store
     from memory.facts import FactExtractionFailed
     from memory.long_term_sync import FactEvidenceUnavailable
+    from .extraction_handoff import ExtractionDeferred
     from .received_extraction import extract_owner_dm_messages
 
     lanlan_name = validate_lanlan_name(lanlan_name)
@@ -1015,7 +1074,7 @@ async def api_owner_dm_extract(req: OwnerDmExtractRequest, lanlan_name: str):
                 )
             else:
                 processed = await extract_owner_dm_messages(lanlan_name, clean_messages)
-    except (FactExtractionFailed, FactEvidenceUnavailable, MaintenanceModeError) as exc:
+    except (FactExtractionFailed, FactEvidenceUnavailable, ExtractionDeferred, MaintenanceModeError) as exc:
         logger.warning(f"[OwnerDmExtract] {lanlan_name}: 提取失败，fail-closed: {type(exc).__name__}")
         raise HTTPException(status_code=503, detail={"ok": False, "reason": "extraction_failed"}) from exc
     return {"ok": True, "processed": processed}
@@ -1254,6 +1313,7 @@ def _recent_lock_unavailable(exc: RecentLockDirectoryError, *, before_append: bo
 
 
 @app.post("/cache/{lanlan_name}")
+@character_write_policy(CharacterWriteMode.PATH)
 async def cache_conversation(request: HistoryRequest, lanlan_name: str):
     """The "lightweight persistence" endpoint at every turn end: writes recent.json +
     stores into time_indexed.db + registers the per-turn signals outbox op
@@ -1685,6 +1745,10 @@ async def _attach_split_process_summary_alert(payload: dict) -> dict:
 
 
 @app.post("/internal/memory/notify_config_changed", dependencies=[Depends(_refuse_browsers)])
+@character_write_policy(
+    CharacterWriteMode.EXEMPT,
+    reason="global summary-alert config reconciliation; not character-scoped",
+)
 async def notify_memory_config_changed():
     """Reconcile summary alerts and reset stale backup backoff after API/subscription saves."""
     from utils.config_manager import read_cache
@@ -1855,18 +1919,21 @@ async def _handle_settlement(
 
 
 @app.post("/process/{lanlan_name}")
+@character_write_policy(CharacterWriteMode.PATH)
 async def process_conversation(request: HistoryRequest, lanlan_name: str):
     """Backward-compatible settlement alias defaulting ``detailed`` to False."""
     return await _handle_settlement(request, lanlan_name, endpoint="process")
 
 
 @app.post("/renew/{lanlan_name}")
+@character_write_policy(CharacterWriteMode.PATH)
 async def process_conversation_for_renew(request: HistoryRequest, lanlan_name: str):
     """Backward-compatible settlement alias defaulting ``detailed`` to True."""
     return await _handle_settlement(request, lanlan_name, endpoint="renew")
 
 
 @app.post("/settle/{lanlan_name}")
+@character_write_policy(CharacterWriteMode.PATH)
 async def settle_conversation(request: HistoryRequest, lanlan_name: str):
     """Unified settlement endpoint for recent history, time index, and background summary.
 
@@ -1978,6 +2045,10 @@ _RECENT_HISTORY_LOCK_TIMEOUT_SECONDS = 4.0
 
 
 @app.get("/get_recent_history/{lanlan_name}")
+@character_write_policy(
+    CharacterWriteMode.EXEMPT,
+    reason="read-only recent history render; no character-file writes",
+)
 async def get_recent_history(lanlan_name: str, language: str | None = None):
     lanlan_name = validate_lanlan_name(lanlan_name)
     _lang = _normalize_memory_prompt_lang(_activate_request_language(language))
@@ -2056,6 +2127,10 @@ async def _render_recent_history(lanlan_name: str, _lang: str, deadline: float):
 
 
 @app.get("/search_for_memory/{lanlan_name}/{query}")
+@character_write_policy(
+    CharacterWriteMode.EXEMPT,
+    reason="deprecated read-only placeholder endpoint; no character-file writes",
+)
 async def get_memory(
     query: str,
     lanlan_name: str,
@@ -2262,6 +2337,10 @@ class QueryMemoryRequest(BaseModel):
 
 
 @app.post("/query_memory/{lanlan_name}")
+@character_write_policy(
+    CharacterWriteMode.EXEMPT,
+    reason="read-only hybrid recall; engine admission protects reads without write fencing",
+)
 async def query_memory(lanlan_name: str, req: QueryMemoryRequest):
     """Hybrid retrieval entry point — BM25 + cosine embedding parallel recall + RRF fusion.
 
@@ -2382,6 +2461,10 @@ async def query_memory(lanlan_name: str, req: QueryMemoryRequest):
 
 
 @app.get("/get_settings/{lanlan_name}")
+@character_write_policy(
+    CharacterWriteMode.EXEMPT,
+    reason="rendering read; best-effort cooldown refresh guarded by optional_character_write",
+)
 async def get_settings(lanlan_name: str):
     lanlan_name = validate_lanlan_name(lanlan_name)
     # Check whether character exists in configuration.
@@ -2431,6 +2514,7 @@ async def get_settings(lanlan_name: str):
 
 
 @app.get("/internal/memory/{lanlan_name}/persona")
+@character_write_policy(CharacterWriteMode.PATH)
 async def get_private_persona_snapshot(lanlan_name: str):
     """Return the native retained private persona projection."""
     lanlan_name = validate_lanlan_name(lanlan_name)
@@ -2456,6 +2540,10 @@ async def get_private_persona_snapshot(lanlan_name: str):
 
 
 @app.get("/get_persona/{lanlan_name}")
+@character_write_policy(
+    CharacterWriteMode.EXEMPT,
+    reason="read-only persona view; long-term sync inbox consumer uses its own active-task guard",
+)
 async def get_persona(lanlan_name: str):
     """Return the full persona JSON (for the UI / memory_browser)."""
     lanlan_name = validate_lanlan_name(lanlan_name)
@@ -2465,6 +2553,10 @@ async def get_persona(lanlan_name: str):
 
 
 @app.post("/internal/chat-sync/long-term-memory/{uid}")
+@character_write_policy(
+    CharacterWriteMode.EXEMPT,
+    reason="uid-addressed local sync inbox wake; enforces its own active-task and views-lock guards",
+)
 async def apply_synced_long_term_memory(uid: str, request: Request):
     """Wake the native owner to consume its durable, locally authorized inbox."""
     from ipaddress import ip_address
@@ -2482,6 +2574,10 @@ async def apply_synced_long_term_memory(uid: str, request: Request):
 
 
 @app.get("/api/memory/funnel/{lanlan_name}")
+@character_write_policy(
+    CharacterWriteMode.EXEMPT,
+    reason="read-only evidence-pipeline funnel analytics; no character-file writes",
+)
 async def api_memory_funnel(lanlan_name: str, since: str | None = None, until: str | None = None):
     """RFC §3.10 funnel analytics — read-only counts of evidence-pipeline
     transitions in a [since, until] window.
@@ -2537,6 +2633,10 @@ async def api_memory_funnel(lanlan_name: str, since: str | None = None, until: s
 
 
 @app.post("/cancel_correction/{lanlan_name}", dependencies=[Depends(_refuse_browsers)])
+@character_write_policy(
+    CharacterWriteMode.EXEMPT,
+    reason="cancels correction tasks without writing character files; needed during deletion",
+)
 async def cancel_correction(lanlan_name: str):
     lanlan_name = validate_lanlan_name(lanlan_name)
     """Interrupt a character's memory-organization tasks so memory edits take effect immediately."""
@@ -2573,13 +2673,32 @@ async def _prompt_locale_io(operation, *args, **kwargs):
 
 
 @app.get("/prompt-locale/{lanlan_name}")
+@character_write_policy(
+    CharacterWriteMode.EXEMPT,
+    reason="read-only prompt locale preference query; no character-file writes",
+)
 async def get_prompt_locale_preference(lanlan_name: str):
     """Return the durable internal-template locale for one character."""
     name = validate_lanlan_name(lanlan_name)
+    identity = _locale_identity(name)
+
+    def require_current_publication():
+        # The locale cache is keyed by name. Main may have published a new
+        # card while Memory is still waiting for its reload notification.
+        # Reads need no writer lease, but must never serve the old owner's
+        # cached preference or a result produced across a publication.
+        if review.is_character_publication_held(name) or _locale_identity(name) != identity:
+            raise HTTPException(
+                status_code=409,
+                detail={"error_code": "language_preference_superseded"},
+            )
+
+    require_current_publication()
     language, order = await _prompt_locale_io(
         locale_state.get_character_prompt_locale_state,
         name,
     )
+    require_current_publication()
     return {
         "success": True,
         "language": language,
@@ -2591,6 +2710,7 @@ async def get_prompt_locale_preference(lanlan_name: str):
 
 
 @app.put("/prompt-locale/{lanlan_name}")
+@character_write_policy(CharacterWriteMode.PATH)
 async def set_prompt_locale_preference(
     lanlan_name: str,
     request: PromptLocalePreferenceRequest,
@@ -2712,6 +2832,10 @@ def _summary_pending() -> JSONResponse:
 
 
 @app.get("/new_dialog/{lanlan_name}")
+@character_write_policy(
+    CharacterWriteMode.EXEMPT,
+    reason="session-opening read; deferrable locale writes use outbox and optional_character_write",
+)
 async def new_dialog(
     lanlan_name: str,
     language: str | None = None,
@@ -3281,6 +3405,10 @@ async def _new_dialog(
 
 
 @app.get("/last_conversation_gap/{lanlan_name}")
+@character_write_policy(
+    CharacterWriteMode.EXEMPT,
+    reason="read-only time-index gap query; no character-file writes",
+)
 async def last_conversation_gap(lanlan_name: str):
     """Return the seconds elapsed since the last conversation, for the main server to decide whether to trigger proactive chat."""
     lanlan_name = validate_lanlan_name(lanlan_name)
@@ -3312,7 +3440,6 @@ from .browser_routes import (  # noqa: F401, E402
     browser_generate_imprint_note,
     browser_search_memory,
     _queue_long_term_capture,
-    _admit_browser_character_write,
     browser_edit_persona,
     browser_set_persona_flags,
     browser_archive_persona,

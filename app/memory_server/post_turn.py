@@ -42,9 +42,10 @@ from memory.reflection.surfacing import REFLECTION_FEEDBACK_KINDS
 from memory.outbox import OP_POST_TURN_SIGNALS
 from memory.message_sources import is_theater_memory_message
 
-from . import gates, locale_state, outbox_infra, runtime, signal_extraction
+from . import gates, locale_state, outbox_infra, review, runtime, signal_extraction
 from ._shared import logger
 from .rows import _extract_ai_response, _extract_user_messages
+from .task_registry import CharacterTaskKind
 
 
 _character_post_turn_tasks: dict[str, set[asyncio.Task]] = {}
@@ -54,43 +55,16 @@ def _track_character_post_turn_task(
     lanlan_name: str,
     task: asyncio.Task,
 ) -> asyncio.Task:
-    tasks = _character_post_turn_tasks.setdefault(lanlan_name, set())
-    tasks.add(task)
-
-    def _discard(done_task: asyncio.Task) -> None:
-        tasks.discard(done_task)
-        if not tasks and _character_post_turn_tasks.get(lanlan_name) is tasks:
-            _character_post_turn_tasks.pop(lanlan_name, None)
-
-    task.add_done_callback(_discard)
-    return task
+    return review.task_registry.track_multi(
+        CharacterTaskKind.POST_TURN, lanlan_name, task,
+    )
 
 
 async def cancel_character_post_turn_tasks(lanlan_name: str) -> int:
-    try:
-        from memory.directive_extraction import forget_recent_lines
-        forget_recent_lines(lanlan_name)
-    except Exception:  # pragma: no cover - defensive
-        pass
-    tasks = [
-        task
-        for task in _character_post_turn_tasks.get(lanlan_name, ())
-        if not task.done()
-    ]
-    for task in tasks:
-        task.cancel()
-    for task in tasks:
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
-        except Exception as exc:
-            logger.warning(
-                "取消角色 %s 的 post-turn 任务时出现异常: %s",
-                lanlan_name,
-                exc,
-            )
-    return len(tasks)
+    return await review.task_registry.cancel_and_drain(
+        lanlan_name,
+        kinds=(CharacterTaskKind.POST_TURN,),
+    )
 
 
 def _with_language_context(func):
@@ -462,9 +436,15 @@ async def _run_post_turn_signals(
             if getattr(message, 'type', '') == 'human'
         ]
         try:
-            await runtime.fact_store.extract_facts(
+            from .extraction_handoff import begin_extraction
+            store = runtime.fact_store
+            handoff = await begin_extraction(store, lanlan_name)
+            await store.extract_facts(
                 user_messages, lanlan_name, conversation_at=conversation_at,
+                **({'handoff': handoff} if handoff else {}),
             )
+            if handoff is not None:
+                await handoff.schedule()
         except Exception as e:
             logger.warning(f"[MemoryServer] OFF-mode 事实提取失败: {e}")
 

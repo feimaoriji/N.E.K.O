@@ -126,6 +126,7 @@ from config import (
 )
 from memory._embeddings.schema import EmbeddingPurpose
 from memory.evidence import evidence_score
+from memory.pinned_observations import _observation
 from memory.script_fold import fold_script
 from utils.logger_config import get_module_logger
 
@@ -912,7 +913,7 @@ _POOL_CACHE: OrderedDict[str, tuple[object, list[dict]]] = OrderedDict()
 # Bounded 1:1 with entries resident in _POOL_CACHE so a character with hundreds of
 # daily fact_archive/ shards occupies only ONE slot in the 9-file LRU and appending
 # to today's shard never re-parses unchanged historical shards.
-_ARCHIVE_SHARD_CACHE: dict[str, dict[str, tuple[tuple[int, int], list[dict]]]] = {}
+_ARCHIVE_SHARD_CACHE: dict[str, dict[str, tuple[tuple[int, ...], list[dict]]]] = {}
 
 
 def _file_identity(path) -> tuple[int, int] | None:
@@ -996,10 +997,8 @@ def _invalidate_pool_cache(path: str | None = None) -> None:
 
 
 # Every key the recall path reads off an archived fact, and who reads it.
-# Archive rows are projected onto exactly this set at load time (#2550): a real
-# archived fact carries 20+ fields, recall looks at 15, and the difference is
-# permanently resident once the pool cache holds it. Measured on 50k synthetic
-# archived rows: 70MB → 33MB (-53%), on top of the -65% from shedding vectors.
+# Project archive rows at load time (#2550). Extra fields would stay resident
+# for the lifetime of each cached shard.
 #
 #   id                                   _drop_archive_overlap, result rendering
 #   text                                 _hard_filter, _bm25_rank, rendering
@@ -1016,7 +1015,7 @@ def _invalidate_pool_cache(path: str | None = None) -> None:
 #
 # Deliberately NOT carried over: embedding (archive never enters the vector
 # pool), plus importance / hash / schema_version / absorbed /
-# signal_processed / tags / source / speaker_id — all write-path or
+# signal_processed / tags / speaker_id — all write-path or
 # reflection-synthesis concerns that no recall consumer touches.
 #
 # ⚠️ Adding a field read to any recall consumer means adding it here too, or it
@@ -1025,7 +1024,7 @@ def _invalidate_pool_cache(path: str | None = None) -> None:
 # ``test_projected_rows_still_render_every_result_field`` runs a full recall over
 # an archived row and asserts every rendered field survived, so the two cannot
 # drift apart unnoticed.
-_ARCHIVE_RECALL_KEYS = frozenset({
+_ARCHIVE_RESULT_KEYS = frozenset({
     'id', 'text',
     'score', 'suppress', 'suppressed', 'permanent_suppression',
     'protected', 'target_type', 'status',
@@ -1036,15 +1035,22 @@ _ARCHIVE_RECALL_KEYS = frozenset({
 })
 
 
+# Kept only for exact observation checks before ranking. Test the full row
+# first: the projection alone cannot rule out imported or mixed-speaker facts.
+_ARCHIVE_OBSERVATION_KEYS = ('source', 'source_message_ids', 'source_created_at')
+_ARCHIVE_RECALL_KEYS = _ARCHIVE_RESULT_KEYS.union(_ARCHIVE_OBSERVATION_KEYS)
+
+
 def _project_archive_row(row: dict) -> dict:
     """Keep only the keys recall reads. Absent keys stay absent — every consumer
     goes through ``.get()``, so "missing" and "present but None" are already
     indistinguishable to them, and the sparse form is the smaller of the two."""
-    return {k: v for k, v in row.items() if k in _ARCHIVE_RECALL_KEYS}
+    keys = _ARCHIVE_RECALL_KEYS if _observation(row) else _ARCHIVE_RESULT_KEYS
+    return {k: v for k, v in row.items() if k in keys}
 
 
 async def _aload_archive_facts(fact_store, lanlan_name: str) -> list[dict]:
-    """Load searchable archived facts (legacy ``facts_archive.json`` + ``fact_archive/`` shards).
+    """Load searchable facts using the archive store's native sources.
 
     Returns ``[]`` on missing / parse error — archive miss is non-fatal for recall.
     Stores one character-level composite entry in ``_POOL_CACHE`` (occupying a single
@@ -1055,8 +1061,17 @@ async def _aload_archive_facts(fact_store, lanlan_name: str) -> list[dict]:
     from memory.archive_shards import fact_archive_file_paths
     from memory.facts._shared import _fact_scoped_identity
 
+    def archive_sources():
+        # Store resolution can touch the filesystem. The logical cache key is
+        # stable across migrations; only the storage layer selects read paths.
+        key = os.fspath(fact_store._facts_archive_path(lanlan_name))
+        paths = fact_archive_file_paths(os.path.dirname(key), legacy_path=key)
+        # Stores can supply a Path while shard helpers return strings. Use one
+        # spelling for both the legacy identity check and the cache keys.
+        return key, [os.fspath(path) for path in paths]
+
     try:
-        legacy_path = fact_store._facts_archive_path(lanlan_name)
+        cache_key, paths = await asyncio.to_thread(archive_sources)
     except Exception as exc:
         logger.warning(
             "[hybrid_recall] %s: 无法解析 facts_archive 路径: %s",
@@ -1064,32 +1079,34 @@ async def _aload_archive_facts(fact_store, lanlan_name: str) -> list[dict]:
         )
         return []
 
-    char_dir = os.path.dirname(legacy_path)
-    try:
-        paths = await asyncio.to_thread(
-            fact_archive_file_paths, char_dir, legacy_path=legacy_path,
-        )
-    except OSError as exc:
-        logger.warning(
-            "[hybrid_recall] %s: 列举 facts_archive 分片失败: %s", lanlan_name, exc,
-        )
-        return []
-
-    cache_key = legacy_path if isinstance(legacy_path, str) and legacy_path else None
     if not paths:
         if cache_key is not None:
             _POOL_CACHE.pop(cache_key, None)
             _ARCHIVE_SHARD_CACHE.pop(cache_key, None)
         return []
 
-    def _stat_all() -> list[tuple[str, tuple[int, int] | None]]:
-        return [(file_path, _file_identity(file_path)) for file_path in paths]
+    def _archive_identity(path: str) -> tuple[int, ...] | None:
+        if path != cache_key or not isinstance(path, str):
+            return _file_identity(path)
+        # A restored flat file can keep both the size and mtime of the
+        # pre-migration file. Do not reuse its cached, possibly erased rows.
+        from utils.archive_layout import archive_source_stamp
+
+        try:
+            stamp = archive_source_stamp(path)
+        except OSError:
+            return None
+        return tuple(stamp) if stamp else None
+
+    def _stat_all() -> list[tuple[str, tuple[int, ...] | None]]:
+        return [(file_path, _archive_identity(file_path)) for file_path in paths]
 
     file_identities = await asyncio.to_thread(_stat_all)
     composite_identity = tuple(
         (file_path, ident) for file_path, ident in file_identities if ident is not None
     )
-    if cache_key is not None and composite_identity:
+    cacheable = cache_key is not None and len(composite_identity) == len(file_identities)
+    if cacheable:
         cached_pool = _POOL_CACHE.get(cache_key)
         if cached_pool is not None and cached_pool[0] == composite_identity:
             _POOL_CACHE.move_to_end(cache_key)
@@ -1145,6 +1162,7 @@ async def _aload_archive_facts(fact_store, lanlan_name: str) -> list[dict]:
         try:
             chunk = await _make_reader(file_path)()
         except FileNotFoundError:
+            cacheable = False
             shard_map.pop(file_path, None)
             continue
         except (json.JSONDecodeError, UnicodeDecodeError, OSError, RecursionError) as exc:
@@ -1152,6 +1170,7 @@ async def _aload_archive_facts(fact_store, lanlan_name: str) -> list[dict]:
                 "[hybrid_recall] %s: 加载 facts_archive 分片失败 (%s): %s",
                 lanlan_name, os.path.basename(file_path), exc,
             )
+            cacheable = False
             shard_map.pop(file_path, None)
             continue
         if cache_key is not None and ident is not None:
@@ -1170,7 +1189,12 @@ async def _aload_archive_facts(fact_store, lanlan_name: str) -> list[dict]:
             merged.append(projected)
     combined = [row for row in merged if row is not None]
 
-    if cache_key is not None and composite_identity:
+    if not cacheable:
+        # A transient open/stat failure must not turn a partial result into
+        # the permanent cache hit for an otherwise unchanged archive.
+        _POOL_CACHE.pop(cache_key, None)
+        _ARCHIVE_SHARD_CACHE.pop(cache_key, None)
+    else:
         _POOL_CACHE[cache_key] = (composite_identity, combined)
         _POOL_CACHE.move_to_end(cache_key)
         while len(_POOL_CACHE) > HYBRID_RECALL_POOL_CACHE_MAX_FILES:
@@ -1410,6 +1434,9 @@ def _tag_tier(
             )
             continue
         d = dict(it)
+        if tier == 'fact_archive' and 'source' in d:
+            for key in _ARCHIVE_OBSERVATION_KEYS:
+                d.pop(key, None)
         d['_tier'] = tier
         # MemoryRecallReranker._hard_filter looks at target_type='reflection'
         # to drop terminal-status reflections. Tag explicitly so the filter

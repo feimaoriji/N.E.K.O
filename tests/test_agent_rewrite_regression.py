@@ -5,7 +5,6 @@ import re
 import socket
 import time
 from pathlib import Path
-from tests.static_app_parts import read_js_parts
 from urllib.parse import parse_qs, urlencode, urlparse
 
 import pytest
@@ -13,6 +12,8 @@ from starlette.requests import Request
 
 from utils.config_manager import ConfigManager, get_config_manager
 
+from tests.support.shell_template import expand_init_domains
+from tests.static_app_parts import read_js_parts, read_path_or_parts
 from tests.yui_guide_director_parts import DIRECTOR_SCRIPT_NAMES, read_director_source
 
 
@@ -283,7 +284,7 @@ def test_home_page_opens_plugin_dashboard_through_backend_redirect_for_handoff()
     hud_source = Path("static/common-ui-hud.js").read_text(encoding="utf-8")
     handoff_source = Path("static/tutorial/yui-guide/page-handoff.js").read_text(encoding="utf-8")
     director_source = read_director_source()
-    plugin_runtime_source = Path("frontend/plugin-manager/src/yui-guide-runtime.ts").read_text(encoding="utf-8")
+    plugin_runtime_source = Path("frontend/shared-yui-guide/opener.ts").read_text(encoding="utf-8")
 
     assert "def _user_plugin_ctx()" not in pages_router_source
     assert "window.NEKO_USER_PLUGIN_BASE = {{ user_plugin_base | tojson }};" not in page_source
@@ -570,17 +571,25 @@ def test_yui_takeover_overlay_keeps_window_hittable_during_plugin_preview_cleanu
 def test_plugin_dashboard_skip_contract_uses_skip_request_without_bypass_event():
     tutorial_source = Path("static/tutorial/core/universal-manager.js").read_text(encoding="utf-8")
     director_source = read_director_source()
-    plugin_runtime_source = Path("frontend/plugin-manager/src/yui-guide-runtime.ts").read_text(encoding="utf-8")
+    plugin_runtime_source = "\n".join(
+        Path(name).read_text(encoding="utf-8")
+        for name in (
+            "frontend/shared-yui-guide/protocol.ts",
+            "frontend/plugin-manager/src/yui-guide/host.ts",
+            "frontend/plugin-manager/src/yui-guide/session.ts",
+        )
+    )
 
     assert "neko:yui-guide:plugin-dashboard-skip-bypass" not in tutorial_source
     assert "neko:yui-guide:plugin-dashboard-skip-bypass" not in director_source
 
     for expected in (
-        "const PLUGIN_DASHBOARD_SKIP_REQUEST_EVENT = 'neko:yui-guide:plugin-dashboard:skip-request';",
+        "} = window.NekoGuideCore.GUIDE_EVENTS;",
         "const skipButtonScreenRect = await this.getSkipButtonScreenRect();",
         "skipButtonScreenRect: skipButtonScreenRect,",
         "if (data.type === PLUGIN_DASHBOARD_SKIP_REQUEST_EVENT) {",
-        "const SKIP_REQUEST_EVENT = 'neko:yui-guide:plugin-dashboard:skip-request'",
+        "PLUGIN_DASHBOARD_SKIP_REQUEST_EVENT: 'neko:yui-guide:plugin-dashboard:skip-request'",
+        "PLUGIN_DASHBOARD_SKIP_REQUEST_EVENT: SKIP_REQUEST_EVENT",
         "skipButtonScreenRect?: ScreenRect | null",
         "this.homeSkipButtonScreenRect = payload.skipButtonScreenRect",
     ):
@@ -653,7 +662,10 @@ def test_home_yui_return_petal_transition_decouples_petal_opacity_from_model_fad
 def test_yui_guide_cat_paw_click_state_is_visible_before_actions():
     overlay_source = Path("static/tutorial/yui-guide/overlay.js").read_text(encoding="utf-8")
     director_source = read_director_source()
-    plugin_runtime_source = Path("frontend/plugin-manager/src/yui-guide-runtime.ts").read_text(encoding="utf-8")
+    plugin_runtime_source = "\n".join(
+        (Path("frontend/plugin-manager/src/yui-guide") / name).read_text(encoding="utf-8")
+        for name in ("overlay.ts", "session.ts", "styles.ts")
+    )
 
     for source in (overlay_source, director_source, plugin_runtime_source):
         assert "DEFAULT_CURSOR_CLICK_VISIBLE_MS = 420" in source
@@ -1227,10 +1239,11 @@ def test_pages_router_static_asset_version_tracks_tutorial_runtime_modules():
     assert "static/libs/driver.min.js" in tracked_paths
     assert "static/libs/driver.min.css" in tracked_paths
     assert "static/live2d/live2d-init.js" in tracked_paths
-    interpage_parts = sorted(Path("static/app/app-interpage").glob("*.js"))
-    assert interpage_parts
+    assert not list(Path("static/app/app-interpage").glob("*.js"))
     assert {
-        path.as_posix() for path in interpage_parts
+        "static/dist/app-shell/neko-pet-shell.iife.js",
+        "static/dist/app-shell/neko-chat-shell.iife.js",
+        "static/dist/app-shell/init.js",
     }.issubset(tracked_paths)
     assert "static/live2d/live2d-interaction.js" in tracked_paths
 
@@ -1280,27 +1293,31 @@ def test_react_chat_templates_use_react_asset_version_for_chat_bundle():
     react_assets = (
         "/static/react/neko-chat/neko-chat-window.css",
         "/static/react/neko-chat/neko-chat-window.iife.js",
-        "/static/app/app-chat-adapter.js",
-        "/static/app/app-buttons.js",
     )
-    react_host_assets = tuple(
-        "/static/app/app-react-chat-window/" + path.name
-        for path in sorted(Path("static/app/app-react-chat-window").glob("*.js"))
-    )
-    interpage_assets = tuple(
-        "/static/app/app-interpage/" + path.name
-        for path in sorted(Path("static/app/app-interpage").glob("*.js"))
-    )
-    assert react_host_assets
-    assert interpage_assets
+    assert not Path("static/app/app-react-chat-window").exists()
+    assert not list(Path("static/app/app-interpage").glob("*.js"))
 
-    for template_path in ("templates/index.html", "templates/chat.html"):
-        source = Path(template_path).read_text(encoding="utf-8")
+    template_shell_assets = {
+        "templates/index.html": (
+            "/static/dist/app-shell/neko-pet-shell.iife.js",
+            "/static/dist/app-shell/init.js",
+        ),
+        "templates/chat.html": (
+            "/static/dist/app-shell/neko-chat-shell.iife.js",
+            "/static/dist/app-shell/init.js",
+        ),
+    }
+    for template_path, shell_assets in template_shell_assets.items():
+        source = expand_init_domains(Path(template_path).read_text(encoding="utf-8"))
         assert "window.__NEKO_REACT_CHAT_ASSET_VERSION__={{ react_chat_asset_version | tojson }};" in source
-        for asset_path in interpage_assets:
+        assert "/static/app/app-interpage/" not in source
+        for domain in ("app-chat-adapter", "app-reply-tail", "app-buttons"):
+            assert f'/static/dist/app-shell/init.js?v={static_version}" data-init-domain="{domain}"' in source
+        for asset_path in shell_assets:
             assert f"{asset_path}?v={static_version}" in source
             assert f"{asset_path}?v={react_version}" not in source
-        for asset_path in (*react_assets, *react_host_assets):
+        assert "/static/app/app-react-chat-window/" not in source
+        for asset_path in react_assets:
             assert f"{asset_path}?v={react_version}" in source
             assert f"{asset_path}?v={static_version}" not in source
 
@@ -1310,9 +1327,11 @@ def test_pages_router_react_chat_asset_version_tracks_avatar_tool_resources():
 
     assert '*sorted(_PROJECT_ROOT.glob("static/assets/avatar-tools/**/*.png"))' in source
     assert '*sorted(_PROJECT_ROOT.glob("static/sounds/avatar-tools/**/*.mp3"))' in source
-    assert '_PROJECT_ROOT / "static/app/app-chat-adapter.js"' in source
-    assert '_PROJECT_ROOT / "static/app/app-buttons.js"' in source
-    assert 'glob("static/app/app-react-chat-window/*.js")' in source
+    assert '_PROJECT_ROOT / "static/app/app-chat-adapter.js"' not in source
+    assert '_PROJECT_ROOT / "static/app/app-buttons.js"' not in source
+    react_paths = source.split("_REACT_CHAT_ASSET_VERSION_PATHS = (", 1)[1].split("\n)", 1)[0]
+    assert "*_APP_SHELL_ASSET_VERSION_PATHS" in react_paths
+    assert "static/app/app-react-chat-window" not in source
 
     for legacy_name in ("chat_sugar", "cat_claw", "chat_hammer", "cat_moneny", "_cursor.png"):
         assert legacy_name not in source
@@ -1488,27 +1507,23 @@ def test_universal_tutorial_manager_no_longer_has_chara_manager_input_blocker_pa
     assert "if (this.currentPage !== 'chara_manager') return;" not in source
     assert "blockTutorialPointerEvent(event)" not in source
 
-def test_character_card_manager_master_profile_arrow_uses_bubble_style():
-    """Master profile entry uses the sidebar icon-badge button and opens a modal dialog."""
+def test_character_card_manager_master_profile_unfolds_in_place():
+    """The profile is one block in the sidebar that unfolds where it stands, not a button that opens a dialog."""
     template_source = Path("templates/character_card_manager.html").read_text(encoding="utf-8")
     css_source = Path("static/css/character_card_manager.css").read_text(encoding="utf-8")
 
     for expected in (
-        'class="master-profile-header nk-btn nk-btn--secondary"',
-        'aria-haspopup="dialog" aria-controls="master-profile-content"',
-        'class="sidebar-entry-icon sidebar-profile-icon"',
-        'class="master-profile-content" id="master-profile-content"',
-        'role="dialog" aria-modal="true"',
+        # 新手引导指着这个锚点
+        'id="master-profile-section"',
+        'id="master-profile-header" onclick="toggleMasterSection()" aria-expanded="false" aria-controls="master-profile-content"',
+        'class="master-profile-content" id="master-profile-content" inert',
+        'data-nk-icon="user"',
     ):
         assert expected in template_source
-
-    for expected in (
-        ".master-profile-header.nk-btn",
-        ".sidebar-entry-icon",
-        ".sidebar-profile-icon::before",
-        ".master-profile-content.open",
-    ):
-        assert expected in css_source
+    for retired in ("master-profile-backdrop", "character-card-cover", "steam.selectCharacterForCover"):
+        assert retired not in template_source
+        assert retired not in css_source
+    assert ".master-profile-section.open > .master-profile-content" in css_source
 
 
 def test_character_card_manager_cloudsave_button_uses_icon_badge():
@@ -1572,10 +1587,13 @@ def test_home_yui_guide_avatar_override_does_not_persist_tutorial_model():
     assert "const snapshot = this._avatarFloatingModelLockSnapshot" in avatar_interaction_restore_block
     assert "if (!snapshot) {" in avatar_interaction_restore_block
     assert "return;" in avatar_interaction_restore_block
-    assert "window.live2dManager.setLocked(!!snapshot.live2d, { updateFloatingButtons: false });" in avatar_interaction_restore_block
-    assert "window.vrmManager.core.setLocked(!!snapshot.vrm);" in avatar_interaction_restore_block
-    assert "window.mmdManager.core.setLocked(!!snapshot.mmd);" in avatar_interaction_restore_block
-    assert "window.pngtuberManager.setLocked(!!snapshot.pngtuber, { updateFloatingButtons: false });" in avatar_interaction_restore_block
+    assert "if (kind === 'live2d' || kind === 'pngtuber') {" in avatar_interaction_restore_block
+    assert "manager.setLocked(!!locked, { updateFloatingButtons: false });" in avatar_interaction_restore_block
+    assert "adapter.setLocked(!!locked, { updateFloatingButtons: false });" in avatar_interaction_restore_block
+    assert "restoreKindLock('live2d', snapshot.live2d, 'Live2D');" in avatar_interaction_restore_block
+    assert "restoreKindLock('vrm', snapshot.vrm, 'VRM');" in avatar_interaction_restore_block
+    assert "restoreKindLock('mmd', snapshot.mmd, 'MMD');" in avatar_interaction_restore_block
+    assert "restoreKindLock('pngtuber', snapshot.pngtuber, 'PNGTuber');" in avatar_interaction_restore_block
     assert "modelType === 'live3d'" in tutorial_source
     assert "live3d_sub_type" in tutorial_source
     assert "pointerEvents: {" in tutorial_source
@@ -1707,39 +1725,40 @@ def test_home_yui_guide_avatar_override_does_not_persist_tutorial_model():
     assert "async waitForTutorialTeardownSettled(reason = '')" in tutorial_source
     assert "suppressInitialIdle: true" in tutorial_source
     assert "suppressInitialIdle: skipIdleRestore" in interpage_source
-    assert "var skipPersistentExpressions = !!reloadOptions.skipPersistentExpressions;" in interpage_source
+    assert "const skipPersistentExpressions = !!normalizedReloadOptions.skipPersistentExpressions;" in interpage_source
     assert "suppressPersistentExpressions: skipPersistentExpressions" in interpage_source
-    assert "var frozenScreenPoint = freezePoint ? yuiGuideChatCursorFrozenScreenPoints[freezeKey] : null;" in interpage_source
+    assert "const frozenScreenPoint = freezePoint ? rt.yuiGuideChatCursorFrozenScreenPoints[freezeKey] : null;" in interpage_source
     assert "if (!targetPoint && !frozenScreenPoint) return false;" in interpage_source
     assert "if (event.origin !== window.location.origin) return;" in interpage_source
     assert "if (!deferRevealPrepared) {" in interpage_source
     assert "live2dContainer2.style.removeProperty('opacity');" in interpage_source
     assert "live2dCanvas2.style.removeProperty('opacity');" in interpage_source
     assert "typeof window.showLive2d === 'function'" in interpage_source
-    live2d_show_block = interpage_source.split("if (typeof window.showLive2d === 'function')", 1)[0].rsplit(
-        "await window.live2dManager.loadModel(newModelPath,",
+    assert "if (!deferRevealPrepared && typeof window.showLive2d === 'function')" in interpage_source
+    live2d_show_block = interpage_source.split("if (!deferRevealPrepared && typeof window.showLive2d === 'function')", 1)[0].rsplit(
+        "trackModelLoad(() => live2dManager.loadModel(newModelPath,",
         1,
     )[1]
     assert "window.lanlan_config.model_type = newModelType;" in live2d_show_block
     assert "window.lanlan_config.live3d_sub_type = live3dSubType;" in live2d_show_block
-    assert "window.live2dManager.resumeRendering();" in interpage_source
-    assert "function ensureLive2DRenderActive(reason)" in interpage_source
+    assert "setAvatarRendering('live2d', true);" in interpage_source
+    assert "function ensureLive2DRenderActive(reason" in interpage_source
     assert "ensureLive2DRenderActive('model-reload-live2d');" in interpage_source
-    assert "function scheduleLive2DRenderActivation(reason)" in interpage_source
+    assert "function scheduleLive2DRenderActivation(reason" in interpage_source
     assert "scheduleLive2DRenderActivation('model-reload-live2d');" in interpage_source
     assert "[80, 300].forEach(function (delayMs)" in interpage_source
     assert "currentModel.visible = true;" in interpage_source
     assert "currentModel.alpha = 1;" in interpage_source
     assert "ticker.start();" in interpage_source
     assert "ticker.update();" in interpage_source
-    assert "function restoreLive2DDisplaySurface(reason)" in app_ui_source
-    assert "function activateLive2DRenderForDisplay(reason)" in app_ui_source
-    assert "function scheduleLive2DDisplayActivation(reason)" in app_ui_source
+    assert "function restoreLive2DDisplaySurface(_reason?: any)" in app_ui_source
+    assert "function activateLive2DRenderForDisplay(reason?: any)" in app_ui_source
+    assert "function scheduleLive2DDisplayActivation(reason?: any)" in app_ui_source
     assert "restoreLive2DDisplaySurface('show-live2d-fast-path');" in app_ui_source
     assert "scheduleLive2DDisplayActivation('show-live2d-fast-path');" in app_ui_source
     assert "scheduleLive2DDisplayActivation('show-live2d');" in app_ui_source
-    restore_live2d_surface_block = app_ui_source.split("function restoreLive2DDisplaySurface(reason)", 1)[1].split(
-        "function activateLive2DRenderForDisplay(reason)",
+    restore_live2d_surface_block = app_ui_source.split("function restoreLive2DDisplaySurface(_reason?: any)", 1)[1].split(
+        "function activateLive2DRenderForDisplay(reason?: any)",
         1,
     )[0]
     assert "shouldPreserveYuiGuideLive2DPreparing()" in app_ui_source
@@ -2200,7 +2219,8 @@ def test_tutorial_lifecycle_modules_export_reusable_controllers():
     assert "CSS.escape(value)" in ensure_styles_block
     assert "`#${escapeCssId(this.buttonId)}`" in ensure_styles_block
     assert "${selector}:hover" in ensure_styles_block
-    assert "html[data-theme='dark'] ${selector}" in ensure_styles_block
+    # Colours come from the design tokens, so one rule serves both themes.
+    assert "var(--nk-surface-solid)" in ensure_styles_block
     assert "#neko-tutorial-skip-btn:hover" not in ensure_styles_block
 
     for expected in (
@@ -2228,7 +2248,7 @@ def test_theme_system_preference_does_not_become_saved_user_choice():
 
 def test_home_yui_guide_uses_platform_capability_matrix_for_cross_window_skip():
     director_source = read_director_source()
-    plugin_runtime_source = Path("frontend/plugin-manager/src/yui-guide-runtime.ts").read_text(encoding="utf-8")
+    plugin_runtime_source = Path("frontend/plugin-manager/src/yui-guide/session.ts").read_text(encoding="utf-8")
 
     assert "window.homeTutorialPlatformCapabilities" in director_source
     assert "createHomeTutorialPlatformCapabilities" in director_source
@@ -2471,7 +2491,7 @@ def test_agent_ui_v2_keeps_agent_status_short_during_tutorial():
 def test_agent_popup_state_sync_includes_pngtuber_prefix():
     hud_source = Path("static/common-ui-hud.js").read_text(encoding="utf-8")
     ui_v2_source = Path("static/js/agent_ui_v2.js").read_text(encoding="utf-8")
-    legacy_source = Path("static/app/app-agent.js").read_text(encoding="utf-8")
+    legacy_source = read_path_or_parts(Path("static/app/app-agent.js"))
 
     assert "const avatarPrefix = this && typeof this._avatarPrefix === 'string'" in hud_source
     assert "statusDiv.id = `${avatarPrefix}-agent-status`;" in hud_source

@@ -33,6 +33,12 @@
             onAdvance() { manager()?.closeAllPopups?.(); } };
     }
 
+    function setToolDrawer(host, open, reason) {
+        // A cached host may predate the drawer command. Issue just one request.
+        const command = host.setCompactToolDrawerOpen ?? host.setCompactToolFanOpen;
+        return command.call(host, open, reason);
+    }
+
     function historyBarRect(element) {
         const button = element.getBoundingClientRect();
         const line = root.getComputedStyle(element, '::before');
@@ -76,7 +82,7 @@
         const snapshot = host.getState();
         const chatWasVisible = document.getElementById('react-chat-window-overlay')?.hidden === false;
         const historyOpen = find('.compact-history-visibility-handle')?.getAttribute('aria-expanded') === 'true';
-        const fanOpen = drawerOpen();
+        const wasDrawerOpen = drawerOpen();
         const native = root.nekoChatWindow;
         let nativeSnapshot;
         try {
@@ -84,7 +90,7 @@
                 nativeSnapshot = await native.prepareExpandedForTutorial();
                 if (!nativeSnapshot.ready) throw new Error('native_chat_not_ready');
             }
-            await host.openWindow();
+            await host.openWindow({ source: 'tutorial' });
             await api.waitUntil(() => host.getState()?.mounted, new AbortController().signal, 10000);
             host.setChatSurfaceMode('compact');
             host.setCompactChatState('input');
@@ -104,7 +110,7 @@
         return async () => {
             host.setAvatarToolMenuOpen(false, 'click-guide-end');
             host.deactivateAvatarTool();
-            host.setCompactToolFanOpen(fanOpen, 'click-guide-end');
+            setToolDrawer(host, wasDrawerOpen, 'click-guide-end');
             host.setCompactHistoryOpen(historyOpen, 'click-guide-end');
             host.setChatSurfaceMode(snapshot.chatSurfaceMode);
             host.setCompactChatState(snapshot.compactChatState);
@@ -144,7 +150,7 @@
                     }
                     host().setCompactChatState('input');
                     host().setCompactHistoryOpen(false, 'click-guide-overview');
-                    host().setCompactToolFanOpen(false, 'click-guide-overview');
+                    setToolDrawer(host(), false, 'click-guide-overview');
                 }
             }),
             { ...click('history', history, historyOpen),
@@ -175,7 +181,7 @@
                 body: () => t(hasDraft() ? 'toolsDraft.body' : 'tools.body'),
                 enter() {
                     host().setCompactChatState('input');
-                    host().setCompactToolFanOpen(false, 'click-guide-tools');
+                    setToolDrawer(host(), false, 'click-guide-tools');
                 },
                 onAdvance({ by }) {
                     skipTools = by === 'next';
@@ -198,7 +204,7 @@
                         host().setCompactHistoryOpen(false, 'click-guide-tools');
                     }
                     // 打开就能看到，不用转；不动草稿。用户可能把这一个拿掉了：把讲的是哪个写在理由里，聊天窗临时补上它
-                    host().setCompactToolFanOpen(true, 'click-guide:' + tool);
+                    setToolDrawer(host(), true, 'click-guide:' + tool);
                 }
             }));
         });
@@ -207,7 +213,7 @@
                 if (host().getChatSurfaceMode() === 'minimized') host().setChatSurfaceMode('compact');
                 host().setAvatarToolMenuOpen(false, 'click-guide');
                 host().deactivateAvatarTool();
-                host().setCompactToolFanOpen(false, 'click-guide');
+                setToolDrawer(host(), false, 'click-guide');
                 host().setCompactHistoryOpen(false, 'click-guide');
             } });
         items.push({ ...click('restore', '#react-chat-window-shell.is-minimized', () => host().getChatSurfaceMode() === 'compact'),
