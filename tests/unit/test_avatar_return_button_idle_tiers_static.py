@@ -4522,7 +4522,7 @@ def test_live2d_renderer_ignores_and_recovers_return_ball_viewport_size():
 
     assert "const LIVE2D_RETURN_BALL_VIEWPORT_MAX_SIZE = 200;" in core_source
     assert "function isLive2DReturnBallViewportSize(width, height)" in core_source
-    assert "if (!window.__LANLAN_IS_ELECTRON_PET__) return false;" in core_source
+    assert "if (!window.__NEKO_IS_ELECTRON_PET__) return false;" in core_source
     assert "recoverRendererFromReturnBallViewport(reason = 'manual')" in core_source
 
     resize_block = _source_slice_between(
@@ -4617,7 +4617,7 @@ def test_live2d_renderer_ignores_and_recovers_return_ball_viewport_size():
         save_block,
         "live2d save recovers renderer before reading viewportInfo",
         "this.recoverRendererFromReturnBallViewport('save-position-before');",
-        "const position = { x: this.currentModel.x, y: this.currentModel.y };",
+        "const position = options.positionSnapshot || { x: this.currentModel.x, y: this.currentModel.y };",
         "let viewportInfo = null;",
         "viewportInfo = { width: rw, height: rh };",
         "this.saveUserPreferences",

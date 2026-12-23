@@ -13,7 +13,7 @@ from main_logic.role_runtime import expression, install_work, runtime
 def _role(key="a"):
     manager = SimpleNamespace(
         lanlan_name=key,
-        lanlan_basic_config={key: {"_reserved": {"character_uid": key * 32}}},
+        character_basic_config={key: {"_reserved": {"character_uid": key * 32}}},
         user_language="zh-CN", send_status=AsyncMock(return_value=True),
     )
     owner = runtime.get_runtime(manager)
@@ -28,8 +28,8 @@ def _say(owner, text, source="text"):
     return expression.begin(owner, text, source)
 
 
-def test_work_not_loaded_by_default(monkeypatch):
-    monkeypatch.delenv("NEKO_ROLE_RUNTIME", raising=False)
+def test_work_not_loaded_when_explicitly_disabled(monkeypatch):
+    monkeypatch.setenv("NEKO_ROLE_RUNTIME", "0")
     assert _role() is None
 
 
@@ -61,6 +61,24 @@ def test_independent_modes_and_read_only_transcription(monkeypatch):
     assert av.read()["length"] == "default"
     runtime.retire(b.manager)
     assert latest() is None and a.current()
+
+
+# Adding 90 and taking it away again rounds above this reading.
+ROUNDED_TICK = 8102.2
+
+
+def test_a_disposition_counts_on_the_tick_it_was_observed(monkeypatch):
+    monkeypatch.setenv("NEKO_ROLE_RUNTIME", "1")
+    assert (ROUNDED_TICK + 90.0) - 90.0 > ROUNDED_TICK
+    desk = _role().component("work")
+    now = [ROUNDED_TICK]
+    desk.clock = lambda: now[0]
+    desk.observe("playful")
+    assert desk.disposition() == "playful"
+    now[0] = ROUNDED_TICK - 1
+    assert desk.disposition() is None
+    now[0] = ROUNDED_TICK + 90.0
+    assert desk.disposition() is None
 
 
 @pytest.mark.asyncio
@@ -158,3 +176,98 @@ async def test_explicit_off_keeps_seated_work_available(monkeypatch):
     assert json.loads(reader())["timer_request"] == "not_started"
     assert desk.mode == "work" and not desk.timer.timer_in_use()
     await a.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["work", "leisure", "game"])
+async def test_default_work_context_only_on_requests(monkeypatch, mode):
+    from main_logic.omni_offline_client import TurnContext
+    from utils.llm_client import HumanMessage
+
+    monkeypatch.delenv("NEKO_ROLE_RUNTIME", raising=False)
+    owner = _role()
+    try:
+        desk = owner.component("work")
+        assert json.loads(_say(owner, "/neko " + mode)())["mode"] == mode
+        ordinary = _say(owner, "今天的云很好看")
+        assert expression.with_advice(TurnContext(), ordinary).request_ephemeral() is None
+
+        assert json.loads(_say(owner, "/neko length brief")())["length"] == "brief"
+        for source in ("text", "voice"):
+            reader = _say(owner, "为什么天空是蓝色的？", source)
+            for base in (TurnContext(), TurnContext(ephemeral=HumanMessage(content="recall"))):
+                assert expression.with_advice(base, reader).request_ephemeral() is base.ephemeral
+        assert desk.read()["mode"] == mode and desk.read()["length"] == "brief"
+        assert json.loads(_say(owner, "/neko desk")())["length"] == "brief"
+        assert json.loads(_say(owner, "你的作品做到哪了？")())["mode"] == mode
+        assert json.loads(_say(owner, "番茄钟还剩多久？")())["mode"] == mode
+    finally:
+        await owner.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("explicit", [False, True])
+async def test_feedback_keeps_local_state_and_respects_context_policy(monkeypatch, explicit):
+    if explicit:
+        monkeypatch.setenv("NEKO_ROLE_RUNTIME", "1")
+    else:
+        monkeypatch.delenv("NEKO_ROLE_RUNTIME", raising=False)
+    owner = _role()
+    try:
+        _say(owner, "/neko leisure")
+        assert json.loads(_say(owner, "说短点")())["length"] == "brief"
+        assert json.loads(_say(owner, "先别打扰我")())["initiative"] == "quiet"
+        expression.register(owner, "topic", lambda turn: lambda: "topic fact")
+        projected = _say(owner, "另一件事").project(1536).splitlines()
+        assert projected[0] == "topic fact"
+        if explicit:
+            assert json.loads(projected[1])["reply_length"] == "brief"
+        else:
+            assert len(projected) == 1
+        assert owner.component("work").read()["initiative"] == "quiet"
+    finally:
+        await owner.aclose()
+
+
+# ---------------------------------------------------------------------------
+# Merged from test_work_action_settings.py
+# ---------------------------------------------------------------------------
+
+# Local desk controls and saved proactive preferences have separate lifetimes.
+
+from main_logic.proactive_chat.attention import Opportunity
+from main_logic.self_settings import service
+from main_logic.self_settings.registry import SETTING_SPECS
+from tests.unit.test_self_settings import isolated_env
+
+
+@pytest.mark.asyncio
+async def test_persistent_preset_and_temporary_role_pause_do_not_overwrite_each_other(isolated_env, monkeypatch):
+    monkeypatch.setenv("NEKO_ROLE_RUNTIME", "1")
+    manager = isolated_env["mgr"]
+    manager.character_basic_config = {"Lanlan": {"_reserved": {"character_uid": "a" * 32}}}
+    owner = runtime.get_runtime(manager)
+    prefs = isolated_env["prefs"]
+
+    async def apply(preset):
+        result = await service._apply_setting_mutation(
+            SETTING_SPECS["proactive.mode"], preset, character_name="Lanlan", lang="zh",
+            via="tool", session_manager=isolated_env["sm"], ledger=isolated_env["ledger"],
+        )
+        assert result["success"]
+
+    try:
+        _say(owner, "/neko leisure")
+        _say(owner, "/neko proactive pause")
+        await apply("frequent")
+        assert prefs.settings["proactiveChatEnabled"] is True
+        assert not Opportunity.capture(manager).allowed()
+        await apply("off")
+        before = prefs.snapshot()
+        _say(owner, "/neko proactive resume")
+        _say(owner, "/neko length brief")
+        assert owner.component("work").read()["length"] == "brief"
+        assert prefs.settings["proactiveChatEnabled"] is False
+        assert prefs.snapshot() == before
+    finally:
+        await owner.aclose()

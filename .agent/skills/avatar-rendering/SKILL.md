@@ -16,7 +16,7 @@ description: Live2D / VRM / MMD 形象渲染这一层的不变式和踩过的坑
 ## 先分清代码跑在哪个页面
 
 - 陪伴用的形象只在 `templates/index.html` 里渲染，`/chat`、`/subtitle` 等独立窗口不渲染第二个。开发时 `index.html` 是浏览器单窗口；分发版里它是 Electron 的 Pet 窗口（没有单独的 `/pet` 路由），一个盖住桌面的透明窗口，不受后台节流影响。
-- `index.html` 头部的同步脚本设置 `window.__LANLAN_IS_ELECTRON_PET__`。判据里包含 UA 里有 `Electron`，所以**任何 Electron 内嵌的浏览器打开开发页都会被当成 Pet 窗口**：`isMobileWidth()` 恒为 false、帧率总闸生效、Cubism 的 profile 保存被跳过。要测手机布局分支，得在页面加载后把这个标记改回 false。
+- `index.html` 头部的同步脚本设置 `window.__NEKO_IS_ELECTRON_PET__`。判据里包含 UA 里有 `Electron`，所以**任何 Electron 内嵌的浏览器打开开发页都会被当成 Pet 窗口**：`isMobileWidth()` 恒为 false、帧率总闸生效、Cubism 的 profile 保存被跳过。要测手机布局分支，得在页面加载后把这个标记改回 false。
 - ⚠️ `window.__NEKO_MULTI_WINDOW__` 只表示「在 Electron 里」，Pet 窗口也带。要判断「是不是聊天窗口」必须再按路径 `/^\/chat(?:_full)?(?:\/|$)/` 区分（#3125）。
 - 模型管理、角色卡、卡面制作、小游戏等预览页设了 `window.__NEKO_DISABLE_AVATAR_IDLE_THROTTLE__ = true`：满帧，不启动空闲治理。
 - 一个页面里可能有多个 `Live2DManager`（`live2d-init.js`、`card_maker.js`、`character_card_manager/model-previews.js` 各建一个）。只有 Pet 窗口保证只有一个，所以只有那里才接管全局的 `PIXI.Ticker.shared/system`。
@@ -76,7 +76,7 @@ description: Live2D / VRM / MMD 形象渲染这一层的不变式和踩过的坑
 
 - 页面不可见（后台标签页、不出帧的内嵌预览）时 rAF 完全不派发，`setTimeout` 也被强节流。VRM 的「等 3 帧」、场景稳定等待、淡入，以及弹窗动画都会卡住或极慢，这不是回归。可以用 `window.requestAnimationFrame = cb => setTimeout(cb, 16)` 垫一下驱动状态机，但视觉收尾仍然验不了。
 - 高端独显机器上，全窗画布和裁剪画布的差别量不出来。GPU 侧结论要在核显机器上验。
-- `tests/frontend/` 下的文件 CI 不直接收集。要进 CI，要么在 `tests/unit/` 里包一层 pytest（照 `tests/unit/test_pet_frame_pacing_gate.py`），要么写进 `.github/workflows/unit-test-shards.yml` 的 node 清单。`tests/unit/*.test.js` 由 CI 用 `node --test` 按通配全跑。`tests/frontend/test_subtitle_incremental.py`（真实浏览器）CI 不跑，改字幕窗口要本地跑。
+- `tests/frontend/` 下的文件 CI 不直接收集。要进 CI，要么把纯 Node 契约测试直接放到 `tests/unit/*.test.js`（由 CI 用 `node --test` 按通配全跑，如 `tests/unit/pet_frame_pacing_gate.test.js`），要么写进 `.github/workflows/unit-test-shards.yml` 的 node 清单。`tests/frontend/test_subtitle_incremental.py`（真实浏览器）CI 不跑，改字幕窗口要本地跑。
 
 ## references 索引
 

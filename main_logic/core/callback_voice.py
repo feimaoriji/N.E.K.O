@@ -16,6 +16,7 @@
 from typing import TYPE_CHECKING, Any
 
 from ._shared import logger
+from .callback_render import has_split_tail, mark_split_tail, split_callbacks_by_instruction_budget
 
 if TYPE_CHECKING:
     from .callback_delivery import CallbackDelivery
@@ -28,6 +29,7 @@ class VoiceCallbackAttempt:
         "_delivery", "_host", "_session", "_language", "_callbacks", "_extras",
         "_committed", "_rejected", "_acknowledged", "_retired", "_media_done",
         "_media_unsafe", "_native_owners", "_generation", "_retry_scheduled",
+        "_coordinator", "_action", "_deferred",
     )
 
     def __init__(self, delivery: "CallbackDelivery", session: Any, callbacks: list) -> None:
@@ -49,6 +51,15 @@ class VoiceCallbackAttempt:
         self._native_owners: list[int] = []
         self._generation = host._get_task_outcome_generation()
         self._retry_scheduled = False
+        self._coordinator = bridge.ProactiveDeliveryCoordinator.for_manager(host)
+        self._action = None
+        self._deferred: list = []
+
+    def _finish_action(self, outcome: str) -> None:
+        # A provider can both reject asynchronously and fail the send.
+        action, self._action = self._action, None
+        if action is not None:
+            action.finish(outcome)
 
     def _still_admitted(self) -> bool:
         return (
@@ -62,8 +73,11 @@ class VoiceCallbackAttempt:
         host = self._host
         if self._retry_scheduled or host._get_task_outcome_generation() != self._generation:
             return
+        batch = self._callbacks + self._deferred
+        if host.session is None and self._delivery.only_split_tail(batch):
+            return  # Closed meanwhile: do not open a session just for the leftovers.
         self._retry_scheduled = True
-        host._schedule_proactive_retry(host.proactive_manager.min_gap_s)
+        self._delivery.schedule_retry(batch, host.proactive_manager.min_gap_s)
 
     def _retry_after_handoff(self) -> None:
         # A hot swap does not drain pending callbacks. Teardown has no
@@ -92,6 +106,7 @@ class VoiceCallbackAttempt:
         independent_asr = getattr(self._host, "_independent_asr_user_turn_active", None)
         return bool(
             voice_sess.is_active_response()
+            or self._coordinator.callback_input_busy(self._callbacks)
             or getattr(voice_sess, "_client_vad_active", False)
             or (callable(independent_asr) and independent_asr())
             or getattr(voice_sess, "_user_recent_activity_time", 0.0) > started_at
@@ -143,30 +158,41 @@ class VoiceCallbackAttempt:
         existing_cb_obj_ids = {id(cb) for cb in host.pending_agent_callbacks}
         existing_extra_ids = self._delivery._delivery_ids(host.pending_extra_replies)
         retry_ids = self._delivery._delivery_ids(retry_snapshot)
+        restored = []
         for cb in retry_snapshot:
             cb_id = cb.get("_callback_delivery_id")
             if (cb_id and cb_id in existing_cb_ids) or (
                 not cb_id and id(cb) in existing_cb_obj_ids
             ):
                 continue
-            host.pending_agent_callbacks.append(cb)
+            restored.append(cb)
             if cb_id:
                 existing_cb_ids.add(cb_id)
             else:
                 existing_cb_obj_ids.add(id(cb))
+        restored_extras = []
         for extra in self._extras:
             extra_id = extra.get("_callback_delivery_id")
             if extra_id not in retry_ids:
                 continue
             if extra_id and extra_id in existing_extra_ids:
                 continue
-            host.pending_extra_replies.append(extra)
+            restored_extras.append(extra)
+        if self._deferred or has_split_tail(retry_snapshot):
+            # The rest of the batch never left the queue and is younger, and so
+            # is whatever arrived after the batch.
+            host.pending_agent_callbacks[:0] = restored
+            host.pending_extra_replies[:0] = restored_extras
+        else:
+            host.pending_agent_callbacks.extend(restored)
+            host.pending_extra_replies.extend(restored_extras)
 
     def _reject(self, error_msg: str, *, media: bool = False) -> bool:
         if self._rejected or self._acknowledged:
             return False
         self._release_commit()
         self._rejected = True
+        self._finish_action("rejected")
         # A failed text leaves every native image orphaned. For an image
         # rejection only other images count, once all sends have returned.
         orphaned = (self._media_done and len(self._native_owners) > 1) if media else bool(self._native_owners)
@@ -178,7 +204,11 @@ class VoiceCallbackAttempt:
         if self._host._get_task_outcome_generation() != self._generation:
             return False
         retry_snapshot = self._delivery._current_callbacks(self._callbacks)
+        # Nothing of this part will be heard, so there is no end to wait for.
+        self._delivery.forget_voice_tail()
         if not retry_snapshot:
+            if self._deferred:
+                self._retry()
             return False
         # A rejected response may never emit a turn-end. Never retry inline.
         self._retry()
@@ -290,15 +320,25 @@ class VoiceCallbackAttempt:
 
     async def _inject(self, instruction: str, events_before_text: tuple) -> bool:
         host, voice_sess = self._host, self._session
+        self._action = action = self._coordinator.callback_attempt(self._callbacks)
+        if action is not None and (
+            self._coordinator.callback_input_busy(self._callbacks) or not action.claim()
+        ):
+            if self._native_owners:
+                await self._retire_unsafe_session()
+            self._retry()
+            return False
         try:
             inject_kwargs = {
                 "on_rejected": self._reject,
             }
             if events_before_text:
                 inject_kwargs["events_before_text"] = events_before_text
-            if getattr(voice_sess, "_is_openai_live", False) is True:
-                # Session teardown unbinds the manager before closing its socket.
-                inject_kwargs["admission_check"] = lambda: host.session is voice_sess
+            if action is not None or getattr(voice_sess, "_is_openai_live", False) is True:
+                # WebSocket rechecks after item ACK, Gemini after tools, Live before sending.
+                inject_kwargs["admission_check"] = lambda: (
+                    self._still_admitted() and (action is None or action.can_speak())
+                )
             await voice_sess.inject_text_and_request_response(
                 instruction,
                 **inject_kwargs,
@@ -308,21 +348,7 @@ class VoiceCallbackAttempt:
             # image must not stay in a session that cannot inject the text.
             if self._native_owners:
                 await self._retire_unsafe_session()
-            voice_ids = {id(cb) for cb in self._callbacks}
-            host.pending_agent_callbacks = [
-                cb for cb in host.pending_agent_callbacks
-                if id(cb) not in voice_ids
-            ]
-            await host._acommit_callbacks_task_outcomes(
-                self._callbacks,
-                mode="standalone",
-                expected_generation=self._generation,
-            )
-            logger.info(
-                "[%s] trigger_agent_callbacks: voice provider does not support manual inject; falling back to hot-swap (n=%d)",
-                host.lanlan_name, len(self._callbacks),
-            )
-            return False
+            return await self._standalone()
         except Exception as exc:
             if self._native_owners:
                 await self._retire_unsafe_session()
@@ -334,8 +360,50 @@ class VoiceCallbackAttempt:
             return False
         return True
 
+    async def _standalone(self) -> bool:
+        """Commit task cards without claiming that the character spoke."""
+        host = self._host
+        voice_ids = {id(cb) for cb in self._callbacks}
+        host.pending_agent_callbacks = [
+            cb for cb in host.pending_agent_callbacks if id(cb) not in voice_ids
+        ]
+        await host._acommit_callbacks_task_outcomes(
+            self._callbacks, mode="standalone", expected_generation=self._generation,
+        )
+        return False
+
+    def _render(self, callbacks: list, *, truncate: bool = True) -> str:
+        from . import proactive as bridge
+
+        return bridge._build_callback_instruction(
+            callbacks, lang=self._language, character_name=self._host.lanlan_name,
+            master_name=self._host.master_name, passive=False, spoken=True, truncate=truncate,
+        )
+
+    def _fit_turn(self) -> None:
+        """Keep the oldest cues one inject can carry whole.
+
+        The others stay in the queue. Only what is kept gets acknowledged, and
+        whatever the prompt's own limit cut off would count as delivered without
+        her ever seeing it. Dropping cues later only shortens the text.
+        """
+        from . import proactive as bridge
+
+        taken, over_images = bridge.split_callbacks_by_image_budget(self._callbacks)
+        taken, over_text = split_callbacks_by_instruction_budget(
+            taken, lambda batch, truncate: self._render(batch, truncate=truncate),
+        )
+        self._deferred = over_text + over_images
+        if self._deferred:
+            mark_split_tail(self._deferred)
+            self._callbacks[:] = taken
+            logger.info(
+                "[%s] proactive turn budget (voice): delivering %d cb(s), deferring %d (text) + %d (images) to the next turn",
+                self._host.lanlan_name, len(taken), len(over_text), len(over_images),
+            )
+
     async def deliver(self) -> bool:
-        """Claim one image-budgeted snapshot and prune only after its text is accepted."""
+        """Claim the cues one turn can carry and prune only after their text is accepted."""
         from . import proactive as bridge
 
         host = self._host
@@ -344,17 +412,26 @@ class VoiceCallbackAttempt:
             return False
         if not self._refresh_snapshot():
             return False
+        if getattr(self._session, "_is_gemini_duplex", False) is True:
+            host.proactive_manager.release_inflight_noop()
+            # Only actual cards have an independent delivery path. Keep the
+            # other notices and their acks pending for a capable session.
+            self._callbacks = [cb for cb in self._callbacks if bridge.ProactiveMixin._callback_has_task_outcome(cb)]
+            if not self._callbacks:
+                return False
+            # The card coordinator owns delivery and reconnect retries from
+            # here. Retire only these cards' voice copies before yielding.
+            for cb in self._callbacks:
+                cb["_duplex_card_role"] = (host.lanlan_name, getattr(host, "_window_initial_uid", None))
+            card_ids = self._delivery._delivery_ids(self._callbacks)
+            self._delivery._drop_paired_extras(card_ids)
+            return await self._standalone()
         # A callback can expire or be superseded while rotation is pending.
         if not await self._rotate() or not self._refresh_snapshot():
             return False
         callbacks = self._callbacks
-        taken, overflow = bridge.split_callbacks_by_image_budget(callbacks)
-        if overflow:
-            callbacks[:] = taken
-            logger.info(
-                "[%s] proactive image budget (voice): streaming %d cb(s), deferring %d to the next turn",
-                host.lanlan_name, len(taken), len(overflow),
-            )
+        # Before any image goes out: one cannot be taken back.
+        self._fit_turn()
         # Hold the original claim even if explicit withdrawal shrinks callbacks.
         host._mark_voice_delivery_committed(callbacks)
         self._committed = tuple(callbacks)
@@ -374,15 +451,12 @@ class VoiceCallbackAttempt:
                     "[%s] trigger_agent_callbacks: voice proactive callbacks retracted before inject (native prefix committed=%s)",
                     host.lanlan_name, bool(self._native_owners),
                 )
-                if callbacks:
+                if callbacks or self._deferred:
                     self._retry()
                 else:
                     host.proactive_manager.release_inflight_noop()
                 return False
-            instruction = bridge._build_callback_instruction(
-                callbacks, lang=self._language, lanlan_name=host.lanlan_name,
-                master_name=host.master_name, passive=False, spoken=True,
-            )
+            instruction = self._render(callbacks)
             delivered_ids = self._delivery._delivery_ids(callbacks)
             self._extras[:] = [
                 extra for extra in self._extras
@@ -391,6 +465,7 @@ class VoiceCallbackAttempt:
             events = self._select_events(media_events, callbacks)
             reply_seq_before = int(getattr(host, "_voice_reply_turn_seq", 0) or 0)
             user_input_seq_before = int(getattr(host, "_voice_user_input_seq", 0) or 0)
+            sent_at = bridge.time.monotonic()
             sent = await self._inject(instruction, events)
             if not sent:
                 return False
@@ -406,6 +481,7 @@ class VoiceCallbackAttempt:
             # A sent description needs its rejection hook until the server
             # replies. Never retain an unsent batch behind the expiry timer.
             if not sent:
+                self._finish_action("failed")
                 for _, event in media_events:
                     self._session._inject_rejection_handlers.pop(event.get("event_id"), None)
 
@@ -420,6 +496,7 @@ class VoiceCallbackAttempt:
             return False
 
         if host._get_task_outcome_generation() != self._generation:
+            self._finish_action("cancelled")
             logger.info(
                 "[%s] trigger_agent_callbacks: conversation reset during voice inject "
                 "(gen %s -> %s); skipping stale attach for %d cb(s)",
@@ -438,6 +515,11 @@ class VoiceCallbackAttempt:
             and id(cb) not in voice_obj_ids
         ]
         self._delivery._drop_paired_extras(delivered_ids)
+        if host.session is self._session:
+            self._delivery.defer_voice_tail(self._deferred, sent_at)
+        elif self._deferred:
+            # A successor does not wait for audio of the session before it.
+            self._delivery.schedule_retry(self._deferred, host.proactive_manager.min_gap_s)
         logger.info(
             "[%s] trigger_agent_callbacks: voice proactive inject sent (n=%d)",
             host.lanlan_name, len(callbacks),
@@ -463,6 +545,7 @@ class VoiceCallbackAttempt:
             if self._rejected:
                 return
             if host._get_task_outcome_generation() != self._generation:
+                self._finish_action("cancelled")
                 return
             self._acknowledged = True
             committed_batch = []
@@ -471,6 +554,7 @@ class VoiceCallbackAttempt:
                     continue
                 bridge.resolve_callback_delivery_ack(cb, True)
                 committed_batch.append(cb)
+            self._finish_action("accepted" if committed_batch else "cancelled")
             if not committed_batch:
                 return
             cur_user_seq = int(getattr(host, "_voice_user_input_seq", 0) or 0)

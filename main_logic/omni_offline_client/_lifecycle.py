@@ -292,10 +292,10 @@ class _LifecycleMixin:
             return False
         # __new__-built instances (tests, legacy callers) never ran __init__,
         # read the name the same defensive way the media helpers read it.
-        lanlan_name = str(getattr(self, "lanlan_name", "") or "") or None
+        character_name = str(getattr(self, "lanlan_name", "") or "") or None
         try:
             published = bool(await publish_conversation_turn_observed_best_effort(
-                lanlan_name,
+                character_name,
                 content=text,
                 turn_type=turn_type,
                 conversation_id=conversation_id,
@@ -758,12 +758,36 @@ class _LifecycleMixin:
                 "started": False,
             }
 
-        async def _emit_observed_text(*args, **kwargs):
+        async def _emit_observed_text(text, first):
+            nonlocal assistant_message, assistant_message_total
+            # A proactive writer can veto a delta inside the transport await.
+            # Keep the model's original text only if that delta was published.
+            # A cancelled send may already have crossed the sync-queue boundary.
+            published = (
+                _ephemeral_published_text_chunks.get()
+                if completion_mode == "proactive" and self.on_text_delta else None
+            )
+            before = len(published) if published is not None else 0
+            legacy_accepted = False
+            if _observation is not None:
+                _observation["_tracks_publication"] = False
             token = conversation_reply_observation.set(_observation)
             try:
-                return await self.on_text_delta(*args, **kwargs)
+                if self.on_text_delta:
+                    await self.on_text_delta(text, first)
+                    delivered_delta_chunks.append(text)
+                    # Callback delivery binds a list even for legacy sinks that
+                    # acknowledge by returning normally. A writer that tracks
+                    # publication (or already reported a chunk) needs a receipt.
+                    legacy_accepted = (
+                        not published and _observation is not None
+                        and not _observation["_tracks_publication"]
+                    )
             finally:
                 conversation_reply_observation.reset(token)
+                if published is None or len(published) > before or legacy_accepted:
+                    assistant_message += text
+                    assistant_message_total += text
 
         # Frames actually attached after budget reduction. Initialize outside if images: text-only proactive
         # turns skip that branch while publishing below unconditionally reads it.
@@ -1067,21 +1091,17 @@ class _LifecycleMixin:
                 return
             prefix_checked = True
             master_match = self._match_name_prefix(prefix_buffer, self.master_name)
-            lanlan_match = self._match_name_prefix(prefix_buffer, self.lanlan_name)
+            character_match = self._match_name_prefix(prefix_buffer, self.lanlan_name)
             if master_match:
                 logger.info("OmniOfflineClient.prompt_ephemeral: 段末剥离主人名前缀")
                 flush_text = prefix_buffer[master_match:]
-            elif lanlan_match:
+            elif character_match:
                 logger.info("OmniOfflineClient.prompt_ephemeral: 段末剥离角色名前缀")
-                flush_text = prefix_buffer[lanlan_match:]
+                flush_text = prefix_buffer[character_match:]
             else:
                 flush_text = prefix_buffer
             if flush_text and flush_text.strip():
-                assistant_message += flush_text
-                assistant_message_total += flush_text
-                if self.on_text_delta:
-                    await _emit_observed_text(flush_text, is_first_chunk)
-                    delivered_delta_chunks.append(flush_text)
+                await _emit_observed_text(flush_text, is_first_chunk)
                 is_first_chunk = False
                 emitted_any = True
                 # Replies shorter than prefix-buffer thresholds entirely use this path without entering chunk handling;
@@ -1231,13 +1251,13 @@ class _LifecycleMixin:
                                 if len(prefix_buffer) >= self._prefix_buffer_size:
                                     prefix_checked = True
                                     master_match = self._match_name_prefix(prefix_buffer, self.master_name)
-                                    lanlan_match = self._match_name_prefix(prefix_buffer, self.lanlan_name)
+                                    character_match = self._match_name_prefix(prefix_buffer, self.lanlan_name)
                                     if master_match:
                                         logger.info(f"OmniOfflineClient.prompt_ephemeral: 剥离主人名前缀 '{prefix_buffer[:master_match]}'")
                                         emit_content = prefix_buffer[master_match:]
-                                    elif lanlan_match:
-                                        logger.info(f"OmniOfflineClient.prompt_ephemeral: 剥离角色名前缀 '{prefix_buffer[:lanlan_match]}'")
-                                        emit_content = prefix_buffer[lanlan_match:]
+                                    elif character_match:
+                                        logger.info(f"OmniOfflineClient.prompt_ephemeral: 剥离角色名前缀 '{prefix_buffer[:character_match]}'")
+                                        emit_content = prefix_buffer[character_match:]
                                     else:
                                         emit_content = prefix_buffer
                                 else:
@@ -1247,11 +1267,7 @@ class _LifecycleMixin:
                             if not emit_content:
                                 continue
 
-                            assistant_message += emit_content
-                            assistant_message_total += emit_content
-                            if self.on_text_delta:
-                                await _emit_observed_text(emit_content, is_first_chunk)
-                                delivered_delta_chunks.append(emit_content)
+                            await _emit_observed_text(emit_content, is_first_chunk)
                             is_first_chunk = False
                             emitted_any = True
                             # This turn actually spoke; show suspended image-reduction notices now.
@@ -1894,6 +1910,8 @@ class _LifecycleMixin:
         self._conversation_history = []
         self._spoken_turns().clear()
         self._pending_images.clear()
+        if hasattr(self, "_request_staged_images"):
+            self._request_staged_images.clear()
         self.set_proactive_screenshot(None)
         if self.llm:
             try:

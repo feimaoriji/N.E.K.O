@@ -697,6 +697,8 @@ def test_real_card_switch_is_compact_defaults_from_saved_state_and_has_no_long_h
             # The existing advanced recovery entry remains available on saved cards.
             assert page.get_by_text('chatSync.moreOptions').count() == (0 if is_new else 1)
             assert page.locator('.character-chat-sync-row').bounding_box()['height'] < 80
+            # The name stays on one line, however long it is; hovering scrolls it (neko-ui.js).
+            assert page.locator('.character-chat-sync-label').evaluate("el => getComputedStyle(el).whiteSpace") == 'nowrap'
             assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
             toggle.focus();toggle.press('Space')
             assert toggle.is_checked() != expected

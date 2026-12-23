@@ -243,7 +243,7 @@ class NotifyMixin:
                         "role": roles.get(i['role'], "system"),
                         "content": i['text'],
                         # Proactive deliveries are cached as their own
-                        # entries (send_lanlan_response); keep them apart.
+                        # entries (send_character_response); keep them apart.
                         "additional_kwargs": {"dialog_source": i['source']}
                         if i.get('source') else {},
                     }
@@ -337,7 +337,7 @@ class NotifyMixin:
             # the task tools' receipts.
             head = (
                 _loc(SESSION_INIT_PROMPT_AGENT, _lang).format(name=self.lanlan_name)
-                + self.lanlan_prompt
+                + self.character_prompt
             )
         else:
             # With the NekoPower master switch off there is no task tool and no
@@ -347,7 +347,7 @@ class NotifyMixin:
             head = (
                 _loc(SESSION_INIT_PROMPT, _lang).format(name=self.lanlan_name)
                 + _loc(SESSION_INIT_NO_NEKOPOWER, _lang)
-                + self.lanlan_prompt
+                + self.character_prompt
             )
         # Running tasks, bans and recent topics: the tasks come back empty
         # when the agent server does not answer in time, bans are listed by
@@ -358,7 +358,7 @@ class NotifyMixin:
             volatile += active_tasks_prompt
 
         # Record/query key: empty lanlan_name uses default, matching sinks
-        # that write directives to default buckets for empty/default lanlan;
+        # that write directives to default buckets for empty/default character;
         # readers need the same key or user bans never arrive.
         # system prompt，codex P2）。
         _directives_key = self.lanlan_name or "default"
@@ -502,7 +502,7 @@ class NotifyMixin:
         except Exception as exc:  # pragma: no cover - defensive
             logger.debug("[UserDirectives] manager unavailable: %s", exc)
             return
-        # Match _build_initial_prompt keys: sinks map empty/default lanlan
+        # Match _build_initial_prompt keys: sinks map empty/default character
         # to default buckets.
         key = self.lanlan_name or "default"
         try:
@@ -650,14 +650,6 @@ class NotifyMixin:
             )
         except Exception:
             return ""
-
-    def _get_translation_service(self):
-        """Get the translation service instance (lazily initialized)"""
-        if self._translation_service is None:
-            from utils.language_utils import get_translation_service
-
-            self._translation_service = get_translation_service(self._config_manager)
-        return self._translation_service
 
     def set_user_language(self, language: str):
         """
@@ -1243,7 +1235,7 @@ class NotifyMixin:
         except Exception as e:
             logger.error(f"💥 WS Send Avatar Interaction Ack Error: {e}")
 
-    async def send_session_ended_by_server(self):  # Notify frontend server terminated session.
+    async def send_session_ended_by_server(self, *, handoff_failed=False):
         """Notify the frontend that the session was terminated server-side (e.g. API disconnect), so it resets the session state"""
         payload = WsEventType.SESSION_ENDED_BY_SERVER.frame(input_mode=self.input_mode)
         try:
@@ -1252,6 +1244,22 @@ class NotifyMixin:
             recorder = self._voice_owner_socket()
             connection_id = getattr(self, "_voice_lease_connection_id", None)
             owner = SessionIdentity.capture(self)
+            if handoff_failed and recorder is not None and getattr(self, "_voice_lease_owner", "none") != "game":
+                # Retirement is already scheduled. The new window is unwinding
+                # capture locally, but the old one still has an open device.
+                # Notify that recorder before a slow display write can let
+                # retirement detach the session and suppress the stop.
+                display = self.websocket
+                operation = getattr(self, "_start_operation", None)
+                await self._send_to_voice_owner(payload, pinned_socket=recorder)
+                recorder = None
+                if (
+                    self.websocket is not display
+                    or getattr(self, "_start_operation", None) is not operation
+                    or getattr(self, "_session_generation", None) != owner.generation
+                    or (getattr(self, "session", None) is not None and not owner.is_current(self))
+                ):
+                    return
             if (
                 self.websocket
                 and hasattr(self.websocket, "client_state")

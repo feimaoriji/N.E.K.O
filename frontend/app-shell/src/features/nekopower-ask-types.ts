@@ -20,6 +20,7 @@ interface SettingDiffInput {
 type SettingInput = {
     setting_key?: string;
     target_name?: string;
+    target_gender?: string;
     risk?: string;
     via?: string;
     action_kind?: string;
@@ -118,6 +119,7 @@ export interface WaitingQuestion {
 
 export type QuestionFrame = Omit<WaitingQuestion, 'question'> & {
     type?: 'nekopower_question';
+    action_scope?: string;
     question?: AgentQuestion | null;
     question_id?: string;
 };
@@ -338,6 +340,9 @@ export interface NekoPowerAsk {
 }
 
 interface AskEvents {
+    'DOMContentLoaded': undefined;
+    'neko:action-scope-changed': undefined;
+    'neko:websocket-disconnected': { source?: string };
     'react-chat-window:messages-cleared': undefined;
     'react-chat-window:messages-replaced': { historyRestore?: boolean };
     'react-chat-window:action': {
@@ -349,12 +354,15 @@ export interface AskWindow {
     location: Location;
     lanlan_config?: { lanlan_name?: string };
     __NEKO_MULTI_WINDOW__?: boolean;
+    nekoTerminalControl?: { actionScope?(): string; isReadonly?(): boolean };
+    appState?: { socket?: WebSocket | null };
     nekoPet?: { focusChatWindow?(options: { reason: 'heavy_ask'; taskId: string; questionId: string }): void };
     nekoLocalMutationSecurity?: {
         refreshToken?(): Promise<unknown>;
         getMutationHeaders?(): Record<string, string> | Promise<Record<string, string>>;
     };
     nekoChatHistory?: object;
+    nekoCrossWindowBus?: import('../foundation/messaging-types').CrossWindowBus;
     safeT?(key: string, options?: string | TranslationParams): string;
     t?(key: string, options?: string | TranslationParams): string;
     AgentHUD?: { openPowerWindow?(ref: PowerDetailRef): void };

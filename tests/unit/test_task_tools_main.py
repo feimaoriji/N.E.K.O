@@ -1014,7 +1014,7 @@ def _said(text: str) -> dict:
 
 
 def _replied(text: str) -> dict:
-    return {"type": "json", "data": {"type": "gemini_response", "text": text, "isNewMessage": True}}
+    return {"type": "json", "data": {"type": "assistant_response", "text": text, "isNewMessage": True}}
 
 
 @pytest.fixture
@@ -1032,7 +1032,7 @@ def connector(monkeypatch):
         triggers: list[str] = []
 
         async def turn_check(
-            lanlan_name,
+            character_name,
             trigger,
             messages,
             *,
@@ -1226,7 +1226,7 @@ async def test_a_turn_is_sent_once_with_both_sides_and_the_hint(published):
     assert sent is True
     assert calls == [
         {
-            "lanlan_name": "Lan",
+            "character_name": "Lan",
             "user_text": "帮我订个闹钟",
             "reply_text": "好，我去订",
             "ack_timeout_s": 0.8,
@@ -1291,7 +1291,7 @@ async def test_publish_analyze_reliably_cleans_up_ack_waiter_on_cancellation(mon
         bus._publish_analyze_reliably(
             event_id,
             {"event_type": "turn_check_request", "event_id": event_id},
-            lanlan_name="Lan",
+            character_name="Lan",
             label="turn_check_request",
             ack_timeout_s=5.0,
             retries=1,
@@ -1377,7 +1377,7 @@ async def test_only_text_that_was_published_counts_as_having_spoken(published):
         checks.append(1)
         return len(checks) == 1 or published
 
-    result = await TurnMixin.send_lanlan_response(manager, "好的", is_first_chunk=True, publish_if=still_ours)
+    result = await TurnMixin.send_character_response(manager, "好的", is_first_chunk=True, publish_if=still_ours)
 
     assert (result is None) is (not published)
     assert manager._turn_has_spoken is published
@@ -1485,7 +1485,7 @@ async def test_sync_connector_nekopower_off_mutual_exclusion_and_single_inflight
     allow_finish = asyncio.Event()
 
     async def fake_on(
-        lanlan_name,
+        character_name,
         trigger,
         messages,
         *,
@@ -1498,7 +1498,7 @@ async def test_sync_connector_nekopower_off_mutual_exclusion_and_single_inflight
         return True
 
     async def fake_off(
-        lanlan_name,
+        character_name,
         *,
         user_text,
         reply_text,
@@ -1624,12 +1624,12 @@ async def test_sync_connector_builtin_gate_needs_a_turn_without_a_toolkit_call(m
     off_cancelled: list[asyncio.Event] = []
     allow_finish = asyncio.Event()
 
-    async def fake_on(lanlan_name, trigger, messages, *, conversation_id=None, language=None,
+    async def fake_on(character_name, trigger, messages, *, conversation_id=None, language=None,
                       settings_write_generation=None, user_turn_serial=None):
         on_calls.append({"trigger": trigger, "user_turn_serial": user_turn_serial})
         return True
 
-    async def fake_off(lanlan_name, *, user_text, reply_text, conversation_id=None, language=None,
+    async def fake_off(character_name, *, user_text, reply_text, conversation_id=None, language=None,
                        source_message_ref=None, initial_write_generation=None, builtin_turn_serial=None,
                        settings_gate=True):
         started, cancelled = asyncio.Event(), asyncio.Event()
@@ -1734,7 +1734,7 @@ async def test_r2_4_snapshot_settings_write_generation_before_original_output_fi
     conv_seq = [1]
 
     async def fake_on(
-        lanlan_name,
+        character_name,
         trigger,
         messages,
         *,
@@ -1748,13 +1748,13 @@ async def test_r2_4_snapshot_settings_write_generation_before_original_output_fi
                 "trigger": trigger,
                 "conversation_id": conversation_id,
                 "settings_write_generation": settings_write_generation,
-                "current_gen": ss_service.get_settings_write_generation(lanlan_name),
+                "current_gen": ss_service.get_settings_write_generation(character_name),
             }
         )
         return True
 
     async def fake_off(
-        lanlan_name,
+        character_name,
         *,
         user_text,
         reply_text,
@@ -1768,7 +1768,7 @@ async def test_r2_4_snapshot_settings_write_generation_before_original_output_fi
             {
                 "conversation_id": conversation_id,
                 "initial_write_generation": initial_write_generation,
-                "current_gen": ss_service.get_settings_write_generation(lanlan_name),
+                "current_gen": ss_service.get_settings_write_generation(character_name),
             }
         )
         off_done.set()
@@ -1832,7 +1832,7 @@ async def test_r2_4_snapshot_settings_write_generation_before_original_output_fi
                 raise AssertionError("stale local turn check must abort before Stage 1 LLM")
 
         stale_out = await ss_turn_check.run_local_self_settings_turn_check(
-            lanlan_name="Lan",
+            character_name="Lan",
             user_text="帮我打开悬浮字幕",
             reply_text="好的",
             lang="zh",
@@ -1863,18 +1863,20 @@ async def test_r2_4_snapshot_settings_write_generation_before_original_output_fi
 
 @pytest.mark.asyncio
 async def test_r3_3_local_turn_check_drain_wait_does_not_hang_on_uncancellable_cleanup(monkeypatch):
-    import time
-
     async def memory(
         endpoint, name, payload, *, timeout_s, language=None, render_language=None,
         detailed=None, summary_in_background=False, boundary_id=None, recent_context=None,
     ):
+        remembered.set()
         return True, "", {}
 
+    remembered = asyncio.Event()
     started = asyncio.Event()
     release_cleanup = asyncio.Event()
+    checks = []
 
     async def stubborn_local_check(*args, **kwargs):
+        checks.append(asyncio.current_task())
         started.set()
         try:
             await asyncio.sleep(30.0)
@@ -1885,7 +1887,6 @@ async def test_r3_3_local_turn_check_drain_wait_does_not_hang_on_uncancellable_c
 
     monkeypatch.setattr(cross_server, "_post_memory_server", memory)
     monkeypatch.setattr(cross_server, "_run_local_self_settings_turn_check", stubborn_local_check)
-    monkeypatch.setattr(cross_server, "LOCAL_TURN_CHECK_DRAIN_TIMEOUT_S", 0.05)
 
     queue: asyncio.Queue = asyncio.Queue()
     task = asyncio.create_task(
@@ -1900,14 +1901,25 @@ async def test_r3_3_local_turn_check_drain_wait_does_not_hang_on_uncancellable_c
     try:
         for item in (_said("帮我打开悬浮字幕"), _replied("好的"), {"type": "system", "data": "turn end"}):
             queue.put_nowait(item)
-        await _drained(queue)
-        await asyncio.wait_for(started.wait(), timeout=2.0)
+        # Not a deadline under test, only a guard against waiting forever.
+        await asyncio.wait_for(asyncio.gather(started.wait(), remembered.wait()), timeout=30.0)
 
-        t0 = time.monotonic()
-        task.cancel()
-        await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=1.0)
-        elapsed = time.monotonic() - t0
-        assert elapsed < 0.8
+        # Measure the stop in loop time that only this test moves. A real clock also counts
+        # however long the machine froze, which is not a wait the connector chose.
+        loop = asyncio.get_running_loop()
+        began = now = loop.time()
+        with monkeypatch.context() as clock:
+            clock.setattr(loop, "time", lambda: now)
+            task.cancel()
+            while not task.done() and now - began < 5.0:
+                now += 0.01
+                for _ in range(10):
+                    await asyncio.sleep(0)
+        assert task.cancelled()
+        # It gave up on the check rather than seeing it end, and within that check's own budget.
+        assert not checks[0].done()
+        assert now - began < cross_server.LOCAL_TURN_CHECK_DRAIN_TIMEOUT_S + 0.05
     finally:
         release_cleanup.set()
-        await asyncio.sleep(0.02)
+        task.cancel()
+        await asyncio.gather(task, *checks, return_exceptions=True)

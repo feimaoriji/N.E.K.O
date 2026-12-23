@@ -663,8 +663,8 @@ export function init(): void {
         const text = String(transcript || '').trim();
         if (!text) return;
 
-        const lanlanName = S.gameRouteLanlanName || (window.lanlan_config && window.lanlan_config.lanlan_name) || '';
-        if (!lanlanName) {
+        const characterName = S.gameRouteCharacterName || (window.lanlan_config && window.lanlan_config.lanlan_name) || '';
+        if (!characterName) {
             console.warn('[GameVoiceSTT] missing lanlan_name, drop transcript');
             return;
         }
@@ -705,7 +705,7 @@ export function init(): void {
         try {
             const url = `/api/game/${encodeURIComponent(gameType)}/route/voice-transcript`;
             const bodyJson = JSON.stringify({
-                lanlan_name: lanlanName,
+                lanlan_name: characterName,
                 session_id: sessionId,
                 sdk_route_instance_id: routeInstanceId,
                 transcript: text,
@@ -1518,7 +1518,10 @@ export function init(): void {
             // 不做去抖，保证 proactive tick 能读到最新值。与后端
             // _user_recent_activity_time 对称：不等 sustain、不等 VAD 判定，
             // 只要麦克风真的收到过声音就算"用户可能在说话"。
-            S.userRecentSpeechTime = Date.now();
+            const now = Date.now();
+            // Revoke once at the start of a burst, never once per audio frame.
+            if (!S.userRecentSpeechTime || now - S.userRecentSpeechTime >= 2000) window.nekoActions?.input();
+            S.userRecentSpeechTime = now;
             if (!S.hasSoundDetected) {
                 S.hasSoundDetected = true;
                 console.log('麦克风静音检测：检测到声音，RMS =', rms);
@@ -2519,8 +2522,8 @@ export function init(): void {
         }
 
         // 显示待机状态
-        const lanlanName = (window.lanlan_config && window.lanlan_config.lanlan_name) || '';
-        window.showStatusToast(window.t ? window.t('app.standby', { name: lanlanName }) : `${lanlanName}待机中...`, 2000);
+        const characterName = (window.lanlan_config && window.lanlan_config.lanlan_name) || '';
+        window.showStatusToast(window.t ? window.t('app.standby', { name: characterName }) : `${characterName}待机中...`, 2000);
 
         // 延迟重置模式切换标志
         setTimeout(() => {
@@ -3752,16 +3755,18 @@ export function init(): void {
 
             var volumeLabelDiv = document.createElement('div');
             volumeLabelDiv.className = 'nk-textline';   // 名字和状态按基线对齐
-            Object.assign(volumeLabelDiv.style, { justifyContent: 'space-between', marginBottom: '8px' });
+            Object.assign(volumeLabelDiv.style, { justifyContent: 'space-between', gap: '8px', marginBottom: '8px' });
 
             var volumeLabelText = document.createElement('span');
             volumeLabelText.textContent = window.t ? window.t('microphone.volumeLabel') : '实时麦克风音量';
-            Object.assign(volumeLabelText.style, { fontSize: '13px', color: 'var(--neko-popup-text)', fontWeight: '500' });
+            // 名字和状态一行放不下时，名字出省略号，鼠标移上去滚动着看全
+            Object.assign(volumeLabelText.style, { minWidth: '0', overflowX: 'clip', overflowY: 'visible', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: '13px', color: 'var(--neko-popup-text)', fontWeight: '500' });
 
             var volumeStatus = document.createElement('span');
             volumeStatus.id = 'mic-volume-status';
             volumeStatus.textContent = window.t ? window.t('microphone.volumeIdle') : '未录音';
-            Object.assign(volumeStatus.style, { fontSize: '11px', color: 'var(--neko-popup-text-sub)' });
+            // 状态随时在变，总是写全
+            Object.assign(volumeStatus.style, { flexShrink: '0', fontSize: '11px', color: 'var(--neko-popup-text-sub)', whiteSpace: 'nowrap' });
 
             volumeLabelDiv.appendChild(volumeLabelText);
             volumeLabelDiv.appendChild(volumeStatus);
@@ -4357,24 +4362,28 @@ export function init(): void {
 
                 var header = document.createElement('div');
                 header.setAttribute('data-neko-sidepanel-header', '');
+                // 关闭钮自己占右边一列，左边再长也挤不到它
                 Object.assign(header.style, {
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: '8px',
+                    display: 'grid',
+                    gridTemplateColumns: 'minmax(0, 1fr) auto',
+                    alignItems: 'start',
+                    gap: '7px',
                     padding: '4px 6px 8px',
                     borderBottom: '1px solid var(--neko-popup-separator)',
                     marginBottom: '4px',
                     flexShrink: '0'
                 });
 
+                // 标题栏只放标题和关闭钮，永远一层。面板自己的选项放到最底下的页脚（见屏幕来源的「记住窗口」）
                 var titleWrap = document.createElement('div');
-                Object.assign(titleWrap.style, { display: 'flex', alignItems: 'center', gap: '6px', minWidth: '0', color: 'var(--nk-primary-ink, #4f8cff)', fontSize: '13px', fontWeight: '600' });
+                // 30px 是关闭钮的高：标题和它一样高，两边的中线就对着
+                Object.assign(titleWrap.style, { display: 'flex', alignItems: 'center', gap: '6px', minWidth: '0', minHeight: '30px', color: 'var(--nk-primary-ink, #4f8cff)', fontSize: '13px', fontWeight: '600' });
                 var titleEl = document.createElement('span');
                 titleEl.textContent = title;
-                // 右边的关闭钮对着标题的中线（样式库的 .nk-capbox）；盒子裁矮了，省略号只横着裁
+                // 右边的关闭钮对着标题的中线（样式库的 .nk-capbox）；盒子裁矮了，省略号只横着裁。
+                // 标题只占一行：占满这一列还放不下时，鼠标移上去滚动着看全
                 titleEl.className = 'nk-capbox';
-                Object.assign(titleEl.style, { overflowX: 'clip', overflowY: 'visible', textOverflow: 'ellipsis', whiteSpace: 'nowrap' });
+                Object.assign(titleEl.style, { minWidth: '0', overflowX: 'clip', overflowY: 'visible', textOverflow: 'ellipsis', whiteSpace: 'nowrap' });
                 if (iconText) {
                     var icon = document.createElement('span');
                     icon.textContent = iconText;
@@ -4400,23 +4409,9 @@ export function init(): void {
                     if (action && leftColumn.contains(action)) action._nekoMicHoverDismissed = true;
                 });
 
-                var headerActions = document.createElement('div');
-                Object.assign(headerActions.style, {
-                    display: 'flex',
-                    flexWrap: 'wrap',
-                    alignItems: 'center',
-                    justifyContent: 'flex-end',
-                    gap: '7px',
-                    minWidth: '0',
-                    maxWidth: '100%',
-                    flexShrink: '1'
-                });
-                headerActions.appendChild(closeBtn);
-
                 header.appendChild(titleWrap);
-                header.appendChild(headerActions);
+                header.appendChild(closeBtn);
                 panel.appendChild(header);
-                panel._nekoMicSubwindowHeaderActions = headerActions;
 
                 var body = document.createElement('div');
                 body.className = 'neko-mic-popup-scroll neko-mic-subwindow-body';
@@ -4885,21 +4880,18 @@ export function init(): void {
                     positionMicSubwindow(panel);
                     return;
                 }
-                var headerActions = panel._nekoMicSubwindowHeaderActions;
-                if (headerActions
-                    && typeof window.isScreenSourceTitleMatchEnabled === 'function'
+                if (typeof window.isScreenSourceTitleMatchEnabled === 'function'
                     && typeof window.setScreenSourceTitleMatchEnabled === 'function') {
                     var rememberWrap = document.createElement('div');
                     rememberWrap.className = 'neko-screen-source-remember-control';
+                    rememberWrap.setAttribute('data-neko-sidepanel-footer', '');
+                    // 子窗最底下一条，在滚动的列表外面，和标题栏一样用一条线隔开
                     Object.assign(rememberWrap.style, {
                         display: 'flex',
-                        alignItems: 'center',
-                        gap: '6px',
+                        flexShrink: '0',
                         minWidth: '0',
-                        color: 'var(--neko-popup-text-sub)',
-                        fontSize: '11px',
-                        fontWeight: '500',
-                        whiteSpace: 'nowrap'
+                        paddingTop: '4px',
+                        borderTop: '1px solid var(--neko-popup-separator)'
                     });
                     // 小开关：一个没有说明的勾选格
                     var rememberToggle = createVoiceSettingCheck(
@@ -4912,8 +4904,11 @@ export function init(): void {
                     rememberToggle.input.classList.add('neko-screen-source-title-match-toggle');
                     rememberToggle.input.setAttribute('aria-label', rememberToggle.title.textContent);
                     rememberToggle.input.title = rememberToggle.title.textContent;
+                    // 子窗很窄、一行放不下时出省略号，鼠标移上去滚动着看全
+                    rememberToggle.element.style.minWidth = '0';
+                    Object.assign(rememberToggle.title.style, { minWidth: '0', overflowX: 'clip', overflowY: 'visible', textOverflow: 'ellipsis' });
                     rememberWrap.appendChild(rememberToggle.element);
-                    headerActions.insertBefore(rememberWrap, headerActions.firstChild);
+                    panel.appendChild(rememberWrap);
                 }
                 var panelBody = panel._nekoMicSubwindowBody || panel;
                 var screenSourceList = document.createElement('div');

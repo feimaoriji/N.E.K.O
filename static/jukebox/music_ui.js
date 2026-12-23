@@ -446,6 +446,12 @@
     }
 
     function reportMusicPlaybackState(state, track, playbackContext, failureReason) {
+        // A ready media element can still be canceled before its first play.
+        if (state === 'playing' && playbackContext && playbackContext.source === 'proactive'
+            && !playbackContext.recommendationCounted) {
+            playbackContext.recommendationCounted = true;
+            markProactiveMusicRecommended();
+        }
         reportRecommendationPlaybackState(state, playbackContext, failureReason);
         try {
             // After a character switch the old playback's receipts must not reach
@@ -1568,6 +1574,7 @@
             const sender = mirrorBarLeaderSender;
             const playbackId = mirrorBarLastState && mirrorBarLastState.playbackId;
             rememberClosedMusicPlayback(sender, playbackId);
+            window.dispatchEvent(new CustomEvent('neko:music-stop'));
             broadcastBarCtrl('close');
             // Dismiss locally even if the owner cannot respond. These checks
             // only guard synchronous bridge re-entry; asynchronous stale controls
@@ -2144,7 +2151,7 @@
 
     // --- 主动推荐频率限流 ---
     // 用户反馈"推荐太频繁"，加一层硬性最小间隔：任意一次 proactive 推荐
-    // 成功派发后，接下来 RECOMMEND_COOLDOWN_MS 内不再放行新的 proactive 推荐。
+    // 在播放器确认起播后，接下来 RECOMMEND_COOLDOWN_MS 内不再放行新的 proactive 推荐。
     // 非 proactive 来源（用户主动点播、插件直推、对话里的 toolkit 点歌）不受影响。
     const RECOMMEND_COOLDOWN_MS = 18000;
     let lastProactiveRecommendAt = 0;
@@ -2246,7 +2253,7 @@
         }
         lastMusicPlayedThroughKey = trackKey;
         lastMusicPlayedThroughAt = now;
-        const lanlanName = (window.lanlan_config && window.lanlan_config.lanlan_name) || '';
+        const characterName = (window.lanlan_config && window.lanlan_config.lanlan_name) || '';
         // fire-and-forget：用 async IIFE 包一层，让 getMutationHeaders 能 await
         // 但不阻塞外层调用方（aplayer 'ended' 回调本身不关心后端是否成功）。
         (async () => {
@@ -2260,7 +2267,7 @@
                     method: 'POST',
                     headers: playedHeaders,
                     body: JSON.stringify({
-                        lanlan_name: lanlanName,
+                        lanlan_name: characterName,
                         track: track ? { name: track.name, artist: track.artist, url: track.url } : null
                     })
                 });
@@ -2643,6 +2650,7 @@
 
 
     function closeLocalMusicPlayer() {
+        window.dispatchEvent(new CustomEvent('neko:music-stop'));
         recordMusicCloseFeedback(playbackStartedAt);
         playbackStartedAt = 0;
         destroyMusicPlayer(true, true, true);

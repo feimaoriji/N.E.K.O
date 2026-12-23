@@ -46,6 +46,8 @@ class _TransportIngressMixin:
         ):
             self._voice_handoff_input_open = False
             self._voice_handoff_input_sequence = max(0, expected_sequence - 1)
+            if getattr(self, "_is_openai_live", False) is True and self.ws is not None:
+                self.ws.dialogue.notify_input_change()
 
 
     def _ensure_voice_handoff_audio_timeline(self) -> None:
@@ -406,8 +408,19 @@ class _TransportIngressMixin:
         return identity
 
 
-    async def _deliver_input_transcript(self, transcript: str, *, item_id: object = None, on_role_advice=None) -> bool:
-        identity = self._take_input_route_identity(item_id)
+    async def _deliver_input_transcript(
+        self, transcript: str, *, item_id: object = None, on_role_advice=None,
+        claim_route=None,
+    ) -> bool:
+        if claim_route is None:
+            identity = self._take_input_route_identity(item_id)
+        else:
+            # None is a captured no-game route, distinct from an absent snapshot.
+            captured = self._input_route_identity_captured or self._input_route_identity_stream_armed
+            identity = self._take_input_route_identity(item_id)
+            accepted, identity = claim_route(identity if captured else Ellipsis)
+            if not accepted:
+                return False
         routed_callback = getattr(self, "on_input_transcript_with_route", None)
         if callable(routed_callback):
             result = await routed_callback(
@@ -428,6 +441,7 @@ class _TransportIngressMixin:
         captured_at: float | None = None,
         raise_on_error: bool = False,
         require_output_commit: bool = False,
+        send_guard=None,
     ) -> bool | None:
         """Stream raw audio data to the API.
 
@@ -439,8 +453,8 @@ class _TransportIngressMixin:
         frame. ``None`` preserves the legacy locally-buffered result for DSP or
         resampler frames that did not produce a provider write yet.
 
-        ``require_output_commit`` is an activation-only receipt contract.  The
-        ordinary microphone path deliberately keeps the BASE return value of
+        Activation and Duplex microphone ingress request an explicit receipt.
+        Other ordinary microphone paths keep the BASE return value of
         ``None`` even when the transport reports a definitive result.
         """
         from . import _transport as _transport_facade
@@ -564,6 +578,9 @@ class _TransportIngressMixin:
                 handoff_input_sequence=handoff_input_sequence,
                 raise_on_error=raise_on_error,
                 require_output_commit=require_output_commit,
+                **({"ingress_route_identity": ingress_route_identity}
+                   if getattr(self, "_continuous_voice", False) is True else {}),
+                **({"send_guard": send_guard} if send_guard is not None else {}),
             )
 
     async def _stream_audio_websocket(

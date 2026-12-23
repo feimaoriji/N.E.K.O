@@ -2014,19 +2014,19 @@ class FactsMixin:
         entry.update(subject.as_entry_fields())
         return entry
 
-    def _get_entity_stop_names(self, lanlan_name: str | None = None) -> list[str]:
-        """Return master + lanlan names + their nicknames (``昵称``) — used to strip
+    def _get_entity_stop_names(self, character_name: str | None = None) -> list[str]:
+        """Return master + character names + their nicknames (``昵称``) — used to strip
         stop-names before any keyword/BM25/extraction step in the memory pipeline.
 
-        ``lanlan_name`` defaults to the currently active neko. When given,
+        ``character_name`` defaults to the currently active neko. When given,
         use that character's own ``昵称`` — on this path ``aadd_fact`` etc.
         explicitly know the target character, avoiding misuse of the active
         character's nicknames in multi-character setups.
         """  # noqa: DOCSTRING_CJK
-        return collect_stop_names(self._config_manager, lanlan_name)
+        return collect_stop_names(self._config_manager, character_name)
 
-    async def _aget_entity_stop_names(self, lanlan_name: str | None = None) -> list[str]:
-        return await acollect_stop_names(self._config_manager, lanlan_name)
+    async def _aget_entity_stop_names(self, character_name: str | None = None) -> list[str]:
+        return await acollect_stop_names(self._config_manager, character_name)
 
     @staticmethod
     def _texts_may_contradict(old_text: str, new_text: str,
@@ -2034,7 +2034,7 @@ class FactsMixin:
         """Lightweight keyword-overlap heuristic for contradiction detection.
 
         Uses the same CJK-aware tokenization as ``_is_mentioned``.
-        ``stop_names`` — master/lanlan + their nicknames — are substring-replaced
+        ``stop_names`` — master/character + their nicknames — are substring-replaced
         out of the texts first, before cutting n-grams, so shared entity names
         can't single-handedly inflate the overlap ratio into false positives.
         """

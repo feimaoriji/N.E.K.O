@@ -18,6 +18,7 @@ from datetime import datetime
 from fastapi import HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
+from config.prompts._gender import prompt_character
 from utils.language_utils import is_supported_language_code, language_context, normalize_language_code
 from memory.external_import_target import ImportTargetChanged, resolve_import_target
 from memory.external_markdown_import import MAX_ENTRIES, MAX_ENTRY_CHARS
@@ -57,7 +58,7 @@ async def get_import_progress(character_name: str):
     """External import progress for the Molili import progress bar.
 
     Pure in-memory counter read: no IO."""
-    name = _routes.validate_lanlan_name(character_name)
+    name = _routes.validate_character_name_param(character_name)
     entry = _IMPORT_PROGRESS.get(name)
     if entry is None:
         return {'success': True, 'active': False}
@@ -75,7 +76,7 @@ async def import_external_markdown(request: ExternalMemoryImportRequest):
     persona fusion can run for minutes, so it has to register here explicitly —
     otherwise release sees no active request and can dispose underneath it.
     """
-    name = _routes.validate_lanlan_name(request.character_name)
+    name = _routes.validate_character_name_param(request.character_name)
     with _routes.runtime.lifecycle_gate.admit_foreground_write(name) as admitted:
         if not admitted:
             return JSONResponse(
@@ -117,7 +118,7 @@ async def _import_external_markdown(
     frontend can retry; retries are idempotent (same fingerprint -> skip the whole
     batch / changed -> replace-then-fuse).
     """
-    name = _routes.validate_lanlan_name(request.character_name)
+    name = _routes.validate_character_name_param(request.character_name)
     if request.source_format not in {"openclaw", "hermes", "molili"}:
         raise HTTPException(status_code=400, detail="Invalid source_format")
     if not request.candidates or len(request.candidates) > MAX_ENTRIES:
@@ -248,7 +249,7 @@ async def _import_external_markdown(
         explicit_language,
         render_language=request.render_language,
     )
-    with language_context(memory_language):
+    with language_context(memory_language), prompt_character(name):
         async def _fuse_and_mark(entity: str, entity_candidates: list[dict]):
             outcome = await _routes.runtime.persona_manager.afuse_external_facts(
                 name, entity, entity_candidates, request.source_format,
@@ -346,7 +347,7 @@ async def _import_external_markdown(
     daily_added = 0
     if daily_candidates:
         try:
-            with language_context(memory_language):
+            with language_context(memory_language), prompt_character(name):
                 def _on_daily_progress(update: dict) -> None:
                     progress.update(update)
                     progress['stage'] = 'daily'

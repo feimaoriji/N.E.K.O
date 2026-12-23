@@ -836,8 +836,10 @@ body.cookies-login-page.neko-page-minimized .console-main {
 }
 
 /* ---------- 提交操作栏与提示 ---------- */
+/* 提示和按钮并排；按钮的字长（平台名加「保存配置」的译文），留给提示的地方不够 280px 时，提示自己占一行，按钮折到下面靠右 */
 .submit-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: flex-end;
   gap: var(--nk-s-3);
@@ -857,7 +859,7 @@ body.cookies-login-page.neko-page-minimized .console-main {
 
 .alert {
   display: none;
-  flex: 1 1 auto;
+  flex: 1 1 280px;
   min-width: 0;
   min-height: 40px;
   padding: 8px 14px;
@@ -1011,13 +1013,20 @@ body.cookies-login-page.neko-page-minimized .console-main {
   display: block;
 }
 
+/* 平台名只占一行，放不下就省略，鼠标移到这一行上滚动着看全（样式库的悬停滚动） */
 .status-name {
+  min-width: 0;
   color: var(--nk-ink);
   font: var(--nk-type-row);
   letter-spacing: var(--nk-type-row-track);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/* 日文的「QQミュージック」加上字距刚好差几个像素：不加字距，一行放下 */
+:lang(ja) .status-name {
+  letter-spacing: 0;
 }
 
 .status-actions {
@@ -1237,8 +1246,12 @@ body.cookies-login-page .del-btn.nk-btn {
   }
 
   .submit-row {
-    flex-direction: column;
+    flex-flow: column nowrap;
     align-items: stretch;
+  }
+
+  .alert {
+    flex: none;
   }
 
   .submit-btn {

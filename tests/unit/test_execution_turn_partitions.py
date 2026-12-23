@@ -23,7 +23,7 @@ def manager(monkeypatch):
     monkeypatch.setenv("NEKO_ROLE_RUNTIME", "1")
     mgr = ToolCallingMixin()
     mgr.lanlan_name = "Test"
-    mgr.lanlan_basic_config = {"Test": {"_reserved": {"character_uid": "b" * 32}}}
+    mgr.character_basic_config = {"Test": {"_reserved": {"character_uid": "b" * 32}}}
     mgr.session = object()
     mgr.tool_registry = ToolRegistry()
     return mgr
@@ -39,7 +39,7 @@ def query(mgr, handler, **details):
 def draft(mgr, monkeypatch, request, *, preempted=lambda: False, recheck_consent=None):
     monkeypatch.setattr(generation, "request_messenger_proactive_turn", request)
     return generation._messenger_candidate(
-        mgr, {"topic": "fixture"}, lanlan_name=mgr.lanlan_name, log=None, preempted=preempted,
+        mgr, {"topic": "fixture"}, character_name=mgr.lanlan_name, log=None, preempted=preempted,
         recheck_consent=recheck_consent,
     )
 
@@ -49,7 +49,12 @@ def branches(host):
 
 
 @pytest.mark.parametrize("slow", [False, True])
-async def test_registered_task_lookup_reads_once_without_marking_action(manager, monkeypatch, slow):
+@pytest.mark.parametrize("mode", [None, "1"], ids=["default", "explicit"])
+async def test_registered_task_lookup_reads_once_without_marking_action(manager, monkeypatch, slow, mode):
+    if mode is None:
+        monkeypatch.delenv("NEKO_ROLE_RUNTIME", raising=False)
+    else:
+        monkeypatch.setenv("NEKO_ROLE_RUNTIME", mode)
     monkeypatch.delenv("NEKO_DISABLE_BUILTIN_TOOLS", raising=False)
     manager._is_agent_enabled = manager._nekopower_master_on = lambda: True
     manager.user_language = "en"
@@ -353,7 +358,7 @@ async def test_messenger_screen_change_before_partition_request(manager, monkeyp
         result = await generation._run_phase2_generation(
             dispatch=ProactiveDispatch(host.kernel.role_id, lambda: True), mgr=manager, proactive_sid="s",
             model_config=SimpleNamespace(conversation_model="local", vision_model="local", has_vision_model=True),
-            lanlan_name=manager.lanlan_name, proactive_lang="en", master_name="Local", system_prompt="local",
+            character_name=manager.lanlan_name, proactive_lang="en", master_name="Local", system_prompt="local",
             dynamic_context="", screenshot_b64="data:image/png;base64,VEVTVA==" if material == "image" else None,
             focus_thinking=False, expects_source_tag=True, active_channels=[], selected_music_link=None,
             selected_meme_link=None, music_content=None, meme_content=None, is_playing_music=False,
@@ -411,9 +416,9 @@ async def test_legacy_runtime_runs_each_original_once(manager, monkeypatch, mode
     generation_read = Mock(wraps=preferences.get_preferences_write_generation)
     monkeypatch.setattr(preferences, "get_preferences_write_generation", generation_read)
     if mode == "disabled":
-        monkeypatch.delenv("NEKO_ROLE_RUNTIME")
+        monkeypatch.setenv("NEKO_ROLE_RUNTIME", "0")
     else:
-        manager.lanlan_basic_config = {}
+        manager.character_basic_config = {}
     lookup = AsyncMock(return_value="10 min")
     candidate = AsyncMock(return_value=MessengerTurnOutcome(True, text="draft"))
     assert (await query(manager, lookup)).output == "10 min"
@@ -432,7 +437,7 @@ async def test_legacy_runtime_runs_each_original_once(manager, monkeypatch, mode
 async def test_progress_and_final_read_follow_the_querying_role(manager, monkeypatch):
     peer = ToolCallingMixin()
     peer.lanlan_name = "Other"
-    peer.lanlan_basic_config = {"Other": {"_reserved": {"character_uid": "c" * 32}}}
+    peer.character_basic_config = {"Other": {"_reserved": {"character_uid": "c" * 32}}}
     peer.session = object()
     peer.tool_registry = ToolRegistry()
     first, second = get_runtime(manager), get_runtime(peer)

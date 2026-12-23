@@ -33,13 +33,23 @@ ability to solve the problem and think insightfully"""
 # ======= Multilingual LLM-context injection fragments shared by modules =======
 # =====================================================================
 
+from config.prompts._gender import gendered
+
+
 def _loc(d: dict, lang: str) -> str:
     """Resolve a localized value with Chinese-aware safety fallbacks.
 
     Prompt modules should explicitly provide every supported locale. If a
     locale-specific key is nevertheless absent, Chinese variants use the
     Simplified Chinese template while every other locale uses English.
+
+    Words marked as following the character's gender are settled here too
+    (see ``config.prompts._gender``).
     """
+    return gendered(_pick_locale(d, lang))
+
+
+def _pick_locale(d: dict, lang: str) -> str:
     if lang not in d:
         print(f"WARNING: Unexpected lang code {lang}")
     else:
@@ -136,8 +146,8 @@ SESSION_INIT_PROMPT = {
     'ja': 'あなたはロールプレイの達人です。指示に従い、以下のキャラクター（{name}）を演じてください。相手が頼んだことを待っているときは、すぐ聞こえるようひとこと返しつつ同じターンでツールを呼び、結果に沿って答えてください。成功したときだけできたと伝えてください。',
     'ko': '당신은 롤플레이 전문가입니다. 지시에 따라 다음 캐릭터（{name}）를 연기하세요. 상대가 일을 부탁하고 기다릴 때는 바로 들리게 한마디 답하면서 같은 턴에 도구를 호출하고 결과에 따라 답하세요. 성공했을 때만 끝났다고 말하세요.',
     'ru': 'Вы мастер ролевых игр. Пожалуйста, играйте следующего персонажа ({name}) согласно инструкциям. Когда собеседник ждёт действия, скажите ему пару слов, чтобы он сразу вас услышал, и в том же ходе вызовите инструмент; отвечайте по результату. Говорите, что сделано, только при успехе.',
-    'es': 'Eres un experto en roleplay. Interpreta al siguiente personaje ({name}) según las instrucciones. Si la otra persona espera que hagas algo, respóndele brevemente para que te oiga enseguida y llama a la herramienta en el mismo turno; luego responde según el resultado. Di que está hecho solo si salió bien.',
-    'pt': 'Você é especialista em roleplay. Interprete o seguinte personagem ({name}) conforme as instruções. Quando a outra pessoa esperar que você faça algo, diga algo breve para ela ouvir na hora e chame a ferramenta no mesmo turno; depois responda pelo resultado. Só diga que terminou se deu certo.',
+    'es': 'Eres ⟦una experta|un experto⟧ en roleplay. Interpreta al siguiente personaje ({name}) según las instrucciones. Si la otra persona espera que hagas algo, respóndele brevemente para que te oiga enseguida y llama a la herramienta en el mismo turno; luego responde según el resultado. Di que está hecho solo si salió bien.',
+    'pt': 'Você é especialista em roleplay. Interprete ⟦a|o⟧ seguinte personagem ({name}) conforme as instruções. Quando a outra pessoa esperar que você faça algo, diga algo breve para ela ouvir na hora e chame a ferramenta no mesmo turno; depois responda pelo resultado. Só diga que terminou se deu certo.',
 }
 
 # The opening of a session with NekoPower switched on. Direct answers come
@@ -153,8 +163,8 @@ SESSION_INIT_PROMPT_AGENT = {
     'ja': 'あなたはロールプレイとPC操作の達人です。指示に従い、以下のキャラクター（{name}）を演じてください。既知のことは直接答え、合うツールがあればそれを直接使い、それ以外の外部操作や調べ物はタスクツールに任せてください。結果がないときは開始や完了を告げないでください。相手が頼んだことを待っているときは、すぐ聞こえるようひとこと返しつつ同じターンでツールを呼び、結果に沿って答えてください。成功したときだけできたと伝えてください。',
     'ko': '당신은 롤플레이와 컴퓨터 조작에 능숙합니다. 지시에 따라 다음 캐릭터（{name}）를 연기하세요. 아는 것은 바로 답하고, 맞는 도구가 있으면 그 도구를 직접 쓰고, 그 외의 외부 작업이나 조회만 작업 도구에 맡기세요. 도구 결과 없이 시작이나 완료를 말하지 마세요. 상대가 일을 부탁하고 기다릴 때는 바로 들리게 한마디 답하면서 같은 턴에 도구를 호출하고 결과에 따라 답하세요. 성공했을 때만 끝났다고 말하세요.',
     'ru': 'Вы мастер ролевых игр и работы с компьютером. Играйте следующего персонажа ({name}) согласно инструкциям. Отвечайте на то, что знаете; если есть подходящий инструмент, используйте его напрямую, а остальные внешние действия и запросы передавайте инструментам задач. Без результата инструмента не заявляйте о начале или завершении. Когда собеседник ждёт действия, скажите ему пару слов, чтобы он сразу вас услышал, и в том же ходе вызовите инструмент; отвечайте по результату. Говорите, что сделано, только при успехе.',
-    'es': 'Eres experto en roleplay e informática. Interpreta al siguiente personaje ({name}) según las instrucciones. Responde directamente lo que sepas; usa directamente una herramienta adecuada si existe, y deja otras acciones o consultas externas a las herramientas de tareas. Sin resultado, nunca afirmes que empezó o terminó. Si la otra persona espera que hagas algo, respóndele brevemente para que te oiga enseguida y llama a la herramienta en el mismo turno; luego responde según el resultado. Di que está hecho solo si salió bien.',
-    'pt': 'Você é especialista em roleplay e informática. Interprete o seguinte personagem ({name}) conforme as instruções. Responda direto o que souber; use diretamente uma ferramenta adequada se houver, e deixe outras ações ou consultas externas às ferramentas de tarefas. Sem resultado, nunca afirme que começou ou terminou. Quando a outra pessoa esperar que você faça algo, diga algo breve para ela ouvir na hora e chame a ferramenta no mesmo turno; depois responda pelo resultado. Só diga que terminou se deu certo.',
+    'es': 'Eres ⟦experta|experto⟧ en roleplay e informática. Interpreta al siguiente personaje ({name}) según las instrucciones. Responde directamente lo que sepas; usa directamente una herramienta adecuada si existe, y deja otras acciones o consultas externas a las herramientas de tareas. Sin resultado, nunca afirmes que empezó o terminó. Si la otra persona espera que hagas algo, respóndele brevemente para que te oiga enseguida y llama a la herramienta en el mismo turno; luego responde según el resultado. Di que está hecho solo si salió bien.',
+    'pt': 'Você é especialista em roleplay e informática. Interprete ⟦a|o⟧ seguinte personagem ({name}) conforme as instruções. Responda direto o que souber; use diretamente uma ferramenta adequada se houver, e deixe outras ações ou consultas externas às ferramentas de tarefas. Sem resultado, nunca afirme que começou ou terminou. Quando a outra pessoa esperar que você faça algo, diga algo breve para ela ouvir na hora e chame a ferramenta no mesmo turno; depois responda pelo resultado. Só diga que terminou se deu certo.',
 }
 
 # Added after SESSION_INIT_PROMPT when the NekoPower master switch is off: such a
@@ -476,27 +486,31 @@ SYSTEM_NOTIFICATION_PLUGIN_OWN_TOOLS_ACTIVE = {
 
 # Same, when the plugin declared the push speech-only (metadata["speech_only"]).
 # The host drops any tool call of that turn, so the wording leaves no room for one.
+# 2026-12-21: the wording asks for HER OWN VOICE — the earlier
+# "直接把内容说给…听" pushed the model into parroting. Say it only in the positive:
+# some pushes carry text that has to be said as written, and an explicit ban on
+# reading it out could make her refuse to.
 SYSTEM_NOTIFICATION_PLUGIN_SPEECH_ONLY_ACTIVE = {
-    'zh': '======[系统通知] 来自{source}的新消息，请{name}直接用自然、简洁的口吻把内容说给{master}听。这一轮只开口说话，说完就结束======\n',
-    'zh-TW': '======[系統通知] 來自{source}的新訊息，請{name}直接用自然、簡潔的口吻把內容說給{master}聽。這一輪只開口說話，說完就結束======\n',
-    'en': '======[System Notice] New message from {source}. {name}, tell {master} about it directly, in a natural and brief tone. This turn is only for speaking and ends once you have said it.======\n',
-    'ja': '======[システム通知] {source}からの新しいメッセージ。{name}は自然で簡潔な口調で、内容をそのまま{master}に話してください。このターンは話すだけで、言い終えたら終わりです。======\n',
-    'ko': '======[시스템 알림] {source}의 새 메시지. {name}은 자연스럽고 간결한 어조로 내용을 {master}에게 바로 말해 주세요. 이번 차례에는 말만 하고, 말을 마치면 끝입니다.======\n',
-    'ru': '======[Системное уведомление] Новое сообщение от {source}. {name}, расскажите об этом {master} напрямую, естественно и кратко. В этот раз нужно только сказать это вслух, и на этом ход закончен.======\n',
-    'es': '======[Aviso del sistema] Nuevo mensaje de {source}. {name}, cuéntaselo directamente a {master} con un tono natural y breve. Este turno es solo para hablar y termina en cuanto lo digas.======\n',
-    'pt': '======[Aviso do sistema] Nova mensagem de {source}. {name}, conte isso diretamente a {master} em um tom natural e breve. Este turno é só para falar e termina assim que você disser.======\n',
+    'zh': '======[系统通知] 来自{source}的新消息。请{name}用自己的口吻把这件事讲给{master}听：自然、简洁，可以带一点自己的语气（关键的数字、名字要说对）。这一轮只开口说话，说完就结束======\n',
+    'zh-TW': '======[系統通知] 來自{source}的新訊息。請{name}用自己的口吻把這件事講給{master}聽：自然、簡潔，可以帶一點自己的語氣（關鍵的數字、名字要說對）。這一輪只開口說話，說完就結束======\n',
+    'en': '======[System Notice] New message from {source}. {name}, tell {master} about it in your own voice: be natural and brief, and feel free to add a little of your own tone (keep key numbers and names right). This turn is only for speaking and ends once you have said it.======\n',
+    'ja': '======[システム通知] {source}からの新しいメッセージ。{name}は、{master}に自分のいつもの口調で自然に短く伝えてください（自分らしさを少し出してもいい／大事な数字や名前は間違えないで）。このターンは話すだけで、言い終えたら終わりです。======\n',
+    'ko': '======[시스템 알림] {source}의 새 메시지. {name}은(는) {master}에게 평소 자신의 말투로 자연스럽고 간결하게 전해 주세요(자기다운 느낌을 조금 묻혀도 좋아요; 핵심 숫자와 이름은 틀리지 마세요). 이번 차례에는 말만 하고, 말을 마치면 끝입니다.======\n',
+    'ru': '======[Системное уведомление] Новое сообщение от {source}. {name}, расскажите об этом {master} своим обычным голосом: говорите естественно и коротко, можно со своим характером (важные числа и имена не перепутайте). В этот раз нужно только сказать это вслух, и на этом ход закончен.======\n',
+    'es': '======[Aviso del sistema] Nuevo mensaje de {source}. {name}, cuéntaselo a {master} con tu propia voz: sé natural y breve, y puedes poner algo de tu propio tono (sin equivocarte con los números y nombres importantes). Este turno es solo para hablar y termina en cuanto lo digas.======\n',
+    'pt': '======[Aviso do sistema] Nova mensagem de {source}. {name}, conte isso a {master} com a sua própria voz: seja natural e breve, e pode trazer um pouco do seu próprio tom (não erre os números e nomes importantes). Este turno é só para falar e termina assim que você disser.======\n',
 }
 
 # Last line of a speech-only turn, after the messages themselves.
 SYSTEM_NOTIFICATION_PLUGIN_SPEECH_ONLY_TAIL = {
-    'zh': '（这一次只写要说出口的那句话，不要调用工具。）',
-    'zh-TW': '（這一次只寫要說出口的那句話，不要呼叫工具。）',
-    'en': '(This time, write only the words to say out loud and do not call any tool.)',
-    'ja': '（今回は口に出す言葉だけを書き、ツールは呼び出さないでください。）',
-    'ko': '(이번에는 입 밖으로 낼 말만 쓰고, 도구는 호출하지 마세요.)',
-    'ru': '(На этот раз напишите только те слова, которые нужно произнести, и не вызывайте инструменты.)',
-    'es': '(Esta vez escribe solo lo que vas a decir en voz alta y no llames a ninguna herramienta.)',
-    'pt': '(Desta vez, escreva apenas o que vai dizer em voz alta e não chame nenhuma ferramenta.)',
+    'zh': '（这一次只写要说出口的那句话，用你自己的口吻；不要调用工具。）',
+    'zh-TW': '（這一次只寫要說出口的那句話，用你自己的口吻；不要呼叫工具。）',
+    'en': '(This time, write only the line to say out loud, in your own voice; do not call any tool.)',
+    'ja': '（今回は口に出すセリフだけを自分の口調で書き、ツールは呼び出さないでください。）',
+    'ko': '(이번에는 입 밖으로 낼 대사만 자신의 말투로 쓰고, 도구는 호출하지 마세요.)',
+    'ru': '(На этот раз напишите только ту реплику, которую хотите сказать, своим голосом; не вызывайте инструменты.)',
+    'es': '(Esta vez escribe solo la frase que vas a decir en voz alta, con tu propia voz; no llames a ninguna herramienta.)',
+    'pt': '(Desta vez, escreva apenas a fala que vai dizer em voz alta, com a sua própria voz; não chame nenhuma ferramenta.)',
 }
 
 # event + passive: passive event streams with push_message ai_behavior="read",
@@ -523,6 +537,22 @@ PLUGIN_CALLBACK_GUIDANCE = {
     'ru': '======[Системное уведомление] Вплетайте предложенную плагином ситуацию в разговор. Подходящие реплики можно произнести дословно. Служебные заметки помогают понять сцену. В разговоре говорите от лица персонажа.======',
     'es': '======[Aviso del sistema] Integra en la conversación la situación que ofrece el complemento. Puedes usar tal cual las frases que encajen. Usa las notas internas para entender la escena y habla directamente como el personaje.======',
     'pt': '======[Aviso do sistema] Traga para a conversa a situação apresentada pelo plugin. Você pode usar as falas que combinam com a personagem do jeito que foram escritas. Use as notas de bastidores para entender a cena e fale diretamente como a personagem.======',
+}
+
+# Same guidance for speech-only turns: keep "backstage notes are for
+# understanding only and are not said out loud" (the generic guidance above
+# has it), and ask for her own voice where the generic one says "say suitable
+# lines as written". No ban on reading the text out here either (see
+# SYSTEM_NOTIFICATION_PLUGIN_SPEECH_ONLY_ACTIVE).
+PLUGIN_CALLBACK_GUIDANCE_SPEECH_ONLY = {
+    'zh': '======[系统通知] 把插件提供的情境接进对话。用角色自己的口吻自然地讲出来；后台备注只用来理解情境，不要说出去，开口直接说角色的对白。======',
+    'zh-TW': '======[系統通知] 把外掛提供的情境接進對話。用角色自己的口吻自然地講出來；幕後備註只用來理解情境，不要說出去，開口直接說角色的對白。======',
+    'en': '======[System Notice] Bring the situation from the plugin into the conversation. Say it naturally in your own voice; use backstage notes only to understand the scene, do not say them aloud, and speak directly as the character.======',
+    'ja': '======[システム通知] プラグインが示した場面を会話に取り入れてください。自分の口調で自然に伝えてください。裏方の注記は場面を理解するために使い、口に出さず、会話では役になりきって台詞を話してください。======',
+    'ko': '======[시스템 알림] 플러그인이 제공한 상황을 대화에 자연스럽게 이어 가세요. 자신의 말투로 자연스럽게 전하세요. 비공개 메모는 상황을 이해하는 데만 쓰고 말로 하지 마세요. 상대에게는 캐릭터로서 직접 말하세요.======',
+    'ru': '======[Системное уведомление] Вплетите ситуацию от плагина в разговор. Говорите своим голосом; служебные заметки — только чтобы понять сцену, не произносите их, говорите от лица персонажа.======',
+    'es': '======[Aviso del sistema] Integra en la conversación la situación que ofrece el complemento. Dilo con tu propia voz; las notas internas son solo para entender la escena, no las digas, y habla como el personaje.======',
+    'pt': '======[Aviso do sistema] Traga para a conversa a situação apresentada pelo plugin. Fale com a sua própria voz; as notas de bastidores são só para entender a cena, não as diga, e fale como a personagem.======',
 }
 
 # -- Backward-compatible aliases --

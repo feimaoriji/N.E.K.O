@@ -319,7 +319,10 @@ describe('CompactToolHangers plugin integration', () => {
 
     // Search filters candidates cleanly
     const searchInput = screen.getByPlaceholderText('Search tools or plugins');
-    expect(container.querySelector('[data-tray-id="plugin:web_search"]')).toBeInTheDocument();
+    const searchCell = container.querySelector('[data-tray-id="plugin:web_search"]');
+    expect(searchCell).toBeInTheDocument();
+    // A three-line name makes the cell taller than what the hover scroll takes for one row by itself.
+    expect(searchCell).toHaveAttribute('data-nk-hover-row');
     expect(container.querySelector('[data-tray-id="plugin:mcp_adapter"]')).toBeInTheDocument();
 
     fireEvent.change(searchInput, { target: { value: 'mcp' } });
@@ -722,8 +725,8 @@ describe('useCompactToolbarPlugins localechange refresh', () => {
       }), { status: 200 });
     }));
 
-    function Harness({ lanlanName }: { lanlanName: string }) {
-      const state = useCompactToolbarPlugins({ ...toolbarDefaults, lanlanName });
+    function Harness({ lanlanName: characterName }: { lanlanName: string }) {
+      const state = useCompactToolbarPlugins({ ...toolbarDefaults, lanlanName: characterName });
       return <div data-testid="state">{state.nekopowerEnabled ? 'on' : 'off'}</div>;
     }
 
@@ -749,8 +752,8 @@ describe('useCompactToolbarPlugins localechange refresh', () => {
       }), { status: 200 });
     }));
 
-    function Harness({ lanlanName }: { lanlanName: string }) {
-      const state = useCompactToolbarPlugins({ ...toolbarDefaults, lanlanName });
+    function Harness({ lanlanName: characterName }: { lanlanName: string }) {
+      const state = useCompactToolbarPlugins({ ...toolbarDefaults, lanlanName: characterName });
       return (
         <div>
           <div data-testid="plugin">{state.plugins[0]?.id ?? ''}</div>

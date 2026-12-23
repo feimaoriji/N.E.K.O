@@ -290,6 +290,8 @@ export interface CharacterWindow extends Pick<Window,
     lanlan_config: PageConfig;
     getPageSwitchRevision?(): number;
     nekoWindowRole?: {
+        pinnedName?: string;
+        pinnedUid?: string;
         prepareRename?(oldName: string, newName: string, uid: string, previous: Rename | null): (() => void) | null;
         accepts(name: string): boolean;
     };
@@ -370,8 +372,7 @@ export interface CharacterWindow extends Pick<Window,
     resetAgentUiForCharacterSwitch?(name: string): MaybePromise<unknown>;
     invalidatePendingMusicSearch(): void;
     _resetReactChatSwitchState?(): void;
-    _realisticGeminiTimestamp: number | null;
-    realisticGeminiCurrentTurnId: string | null;
+    assistantReplyCurrentTurnId: string | null;
     appChatAvatarState?: {
         beginCharacterSwitch(id: number): void;
         commitCharacterSwitch(id: number, identity: { uid: string; name: string }): void;

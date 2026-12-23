@@ -337,7 +337,9 @@ async function _deleteCharaCardWithParticle(card, targetCardElement, triggerButt
     }
 }
 
-function appendPinnedCharacterWindowButton(container, name, listView) {
+function appendPinnedCharacterWindowButton(container, name, listView, card) {
+    const uid = card.rawData?._reserved?.character_uid;
+    if (typeof uid !== 'string' || !/^[0-9a-f]{32}$/.test(uid)) return;
     if (window.document?.documentElement?.dataset?.nekoRoleRuntime !== '1') return;
     // Only a regular browser can open another independent home page here.
     if (window.electronShell || /\bElectron\//i.test(window.navigator?.userAgent || '')
@@ -358,7 +360,7 @@ function appendPinnedCharacterWindowButton(container, name, listView) {
     }
     button.onclick = function (e) {
         e.stopPropagation();
-        const query = new URLSearchParams({ lanlan_name: name, pin_role: '1' });
+        const query = new URLSearchParams({ lanlan_name: name, pin_role: '1', character_uid: uid });
         window.open('/?' + query, '_blank', 'popup,noopener,noreferrer');
     };
     container.appendChild(button);
@@ -589,7 +591,7 @@ function renderCharaCardsGrid(container, cards, currentCatgirl, hiddenKeys, opti
 
             item.appendChild(actionsRow);
         }
-        if (isSaved) appendPinnedCharacterWindowButton(item, name, false);
+        if (isSaved) appendPinnedCharacterWindowButton(item, name, false, card);
         if (isCurrent) {
             // 主角位是一个占两列两行的格子，卡放在里面：窗口矮、卡被压矮时，它只在这个格子里跟着滚，不会压到下面的卡
             const slot = document.createElement('div');
@@ -667,7 +669,7 @@ function renderCharaCardsList(container, cards, currentCatgirl, hiddenKeys) {
             if (!switchBtn.disabled) workshopSwitchCatgirl(name);
         };
         actions.appendChild(switchBtn);
-        if (isSaved) appendPinnedCharacterWindowButton(actions, name, true);
+        if (isSaved) appendPinnedCharacterWindowButton(actions, name, true, card);
 
         if (canToggleHidden && isHidden) {
             const unhideBtn = document.createElement('button');
@@ -840,7 +842,8 @@ function openCatgirlPanel(card, originEl) {
         const cardFaceUrl = `/api/characters/catgirl/${encodeURIComponent(name)}/card-face`;
         const img = document.createElement('img');
         img.className = 'card-face-img';
-        img.alt = window.t ? window.t('steam.characterCardCover') : '角色卡面';
+        img.alt = window.t ? window.t('steam.characterCardCover', '角色卡面') : '角色卡面';
+        img.setAttribute('data-i18n-alt', 'steam.characterCardCover');
         img.dataset.i18nAlt = 'steam.characterCardCover';
         img.onload = () => {
             imgPlaceholder.style.display = 'none';
@@ -1230,6 +1233,8 @@ function openCatgirlPanel(card, originEl) {
     overlay.appendChild(wrapper);
     document.body.appendChild(overlay);
     updateCatgirlPanelSteamCardLayout(wrapper);
+    // 存过东西的卡，列表里的 rawData 不一定是最后存下的那份，换成后端存着的；还有保存没回来就先等它
+    if (_catgirlSaves.has(name)) reloadCatgirlForm(settingsContent.querySelector('form'), name, rawData);
 
     // 动画 Phase 1: 卡面移动到中间
     requestAnimationFrame(() => {
@@ -1363,7 +1368,7 @@ function observeTemporaryModelManager(form, receipt, popup) {
     if (!receipt || receipt.popup !== popup) return;
     try {
         // 关闭可能早于下一次轮询。只查这一笔创建时打开的窗口，保存或归属不明都保留。
-        const owner = popup._modelManagerLanlanName;
+        const owner = popup._modelManagerCharacterName;
         if (popup._modelManagerHasSaved || (owner && owner !== receipt.name)) {
             form._temporaryCatgirls.delete(receipt);
         }

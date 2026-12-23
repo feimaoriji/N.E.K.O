@@ -93,7 +93,7 @@ class FactStore(
         self._pinned_fact_store = store
 
     async def _aadmit_pinned_candidates(
-        self, lanlan_name: str, extracted, *, default_source: str = 'user_observation',
+        self, character_name: str, extracted, *, default_source: str = 'user_observation',
         conversation_at: datetime | None = None, handoff=None,
     ) -> None:
         """Offer one private-chat Stage-1 result to the pinned-fact section.
@@ -108,7 +108,7 @@ class FactStore(
             return
         try:
             await store.aadmit_extracted(
-                lanlan_name, extracted, default_source=default_source,
+                character_name, extracted, default_source=default_source,
                 **({'handoff': handoff} if handoff else {}),
                 noted_at=(
                     conversation_at.timestamp()
@@ -117,7 +117,7 @@ class FactStore(
             )
         except Exception as e:
             _facts_facade.logger.warning(
-                f"[FactStore] {lanlan_name}: pinned-fact admission failed: "
+                f"[FactStore] {character_name}: pinned-fact admission failed: "
                 f"{type(e).__name__}"
             )
 
@@ -131,7 +131,7 @@ class FactStore(
         self._shared_state = state
         self._config_manager = _facts_facade.get_config_manager()
         self._time_indexed = time_indexed_memory
-        self._facts: dict[str, list[dict]] = state.facts  # {lanlan_name: [fact, ...]}
+        self._facts: dict[str, list[dict]] = state.facts  # {character_name: [fact, ...]}
         self._locks: dict[str, threading.Lock] = state.locks  # Per-character file locks.
         self._locks_guard = state.locks_guard  # Protect the _locks dictionary itself.
         self._persist_alocks: dict[str, _facts_facade.asyncio.Lock] = state.persist_alocks

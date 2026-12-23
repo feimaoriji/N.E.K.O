@@ -1818,6 +1818,46 @@ body.emote-maker-body #wardrobe-entry-actions > .wardrobe-feature-tile > span {
   min-width: 0;
 }
 
+/* 开关本身很窄，把剩下的宽度都给标签 */
+.select-row-toggle > span {
+  flex: 1 1 auto;
+}
+
+/* 中文以外的标签和选项都更长，对半分会截掉选项：格式行、状态行让出标签的宽度，
+   形象包的三行（名称、格式、优先级）标签在上、控件占满一行；俄语的状态行两边都长，也这样排 */
+:root:not(:lang(zh)) .export-section > .select-row:not(.select-row--compact, .select-row-toggle) > span {
+  flex: 1 1 30%;
+}
+
+:root:not(:lang(zh)) .export-section > .select-row:not(.select-row--compact, .select-row-toggle) > .emote-select {
+  flex: 0 1 70%;
+}
+
+:root:not(:lang(zh), :lang(ru)) .pack-basic-row > span {
+  flex: 0 1 38%;
+}
+
+:root:not(:lang(zh), :lang(ru)) .pack-basic-row > .emote-select {
+  flex: 1 1 62%;
+}
+
+:root:not(:lang(zh)) .pack-basic-row .emote-select-trigger {
+  gap: 4px;
+  padding: 0 8px;
+}
+
+:root:not(:lang(zh)) .pack-section > .select-row,
+:root:lang(ru) .pack-basic-row {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+}
+
+:root:not(:lang(zh)) .pack-section > .select-row > *,
+:root:lang(ru) .pack-basic-row > * {
+  flex: 0 0 auto;
+}
+
 .export-compact-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -2406,15 +2446,17 @@ body.nk-standalone-page .group-picker-row .emote-select-trigger:focus-visible,
   box-shadow: none;
 }
 
+/* 两颗对半分；有一颗的字超过一半宽时各占一行 */
 .pack-actions {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  display: flex;
+  flex-wrap: wrap;
   gap: 8px;
 }
 
 body.emote-maker-body .pack-actions > .nk-btn {
-  width: 100%;
-  min-width: 0;
+  flex: 1 1 calc(50% - 4px);
+  min-width: fit-content;
+  text-wrap: balance;
   height: auto;
   min-height: 32px;
   padding: 6px 8px;
@@ -2434,6 +2476,7 @@ body.emote-maker-body .pack-actions > .nk-btn {
   border-top: 1px solid var(--nk-line);
 }
 
+/* 两颗始终对半分，字最多两行，只在词之间断：译文里别留比半宽还长的单词 */
 .export-actions-row {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -2450,7 +2493,26 @@ body.emote-maker-body .export-actions-row > .nk-btn {
   line-height: 1.25;
   white-space: normal;
   text-align: center;
+  text-wrap: balance;        /* 两行长短匀称，不把一个短词单独甩到第二行 */
   overflow-wrap: break-word;
+  word-break: auto-phrase;   /* 日文折行按词组断 */
+}
+
+/* 日文七个字带着宽字距，差两三个像素就放不进一行 */
+body.emote-maker-body .export-actions-row > .nk-btn:lang(ja) {
+  letter-spacing: 0;
+  text-indent: 0;
+}
+
+/* 韩文折行不从词中间断开 */
+body.emote-maker-body .export-actions-row > .nk-btn:lang(ko) {
+  word-break: keep-all;
+}
+
+/* 中日韩一行就写得下。别的语言常要两行，一直留着两行的高度：
+   切换模板时第一颗会换成「预览暂不可用」，底栏不跟着变高变矮 */
+:root:not(:lang(zh), :lang(ja), :lang(ko)) body.emote-maker-body .export-actions-row > .nk-btn {
+  min-height: calc(2lh + 12px + 2 * var(--nk-stroke));
 }
 
 body.emote-maker-body .export-actions-row > .nk-btn > span {
@@ -3583,12 +3645,18 @@ dialog.emote-confirm-card::backdrop {
 .wardrobe-footer {
   flex-shrink: 0;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: flex-end;
   gap: 8px;
   padding: var(--nk-s-3) var(--nk-s-4);
   border-top: 1px solid var(--nk-line);
   background: var(--nk-surface-1);
+}
+
+/* 中文以外两颗按钮多半要各占一行：撑满整行，左右才对得齐 */
+:root:not(:lang(zh)) .wardrobe-footer > .nk-btn {
+  flex: 1 1 auto;
 }
 
 /* ---------- 形象包进阶状态舞台（emote_state_stage.js） ---------- */

@@ -19,17 +19,27 @@ older hosts keep updating their own fields as well.
 """
 
 import asyncio
+from collections.abc import Callable
 
 from config.ws_events import WsEventType
 
 from ._collaborator import SessionCollaborator
 from ._shared import _ReplyTurn, logger
+from .proactive_stream import ProactiveDeliveryCoordinator
+from .session_records import SessionIdentity
+
+
+class TextSubmissionSuperseded(Exception):
+    """A newer submission or another speaker took over during text preparation."""
 
 
 class ReplyTurnCoordinator(SessionCollaborator):
     """Reply ownership, continuation links and deferred turn completion."""
 
-    __slots__ = ("open_reply", "wrap_up_owed", "setup_depth", "continuations")
+    __slots__ = (
+        "open_reply", "wrap_up_owed", "setup_depth", "continuations",
+        "_text_arrivals", "_submitted_text", "_text_speech", "response_done_rotation", "_caption_waits",
+    )
     _slot = "_reply_turn"
 
     def __init__(self, host) -> None:
@@ -40,10 +50,309 @@ class ReplyTurnCoordinator(SessionCollaborator):
         self.wrap_up_owed = False
         self.setup_depth = 0
         self.continuations: dict[str, str] = {}
+        self._text_arrivals = 0
+        self._submitted_text = 0
+        self._caption_waits: dict[asyncio.Future, tuple[object, int | None]] = {}
+        self._text_speech: tuple[int, str] | None = None
+        self.response_done_rotation: tuple[str | None, str] | None = None
+
+    def next_text_input(self) -> int:
+        """Order text dispatch and voice takeover independently of text sid claim order."""
+        self._text_arrivals += 1
+        return self._text_arrivals
+
+    def text_superseded(self, order: int) -> bool:
+        """A later text, game launch or voice takeover supersedes pending input."""
+        return order <= self._submitted_text
+
+    async def wait_for_photos(self, session, order, uploads) -> bool:
+        """Stop waiting on takeover without cancelling a shared image upload."""
+        # Closing can precede the first scheduling of the caption task.
+        record = next((r for r in getattr(self._host, "_connection_records", ()) if r.session is session), None)
+        if record is not None and record.retired:
+            return False
+        remaining = set(uploads)
+        if not remaining:
+            return True
+        ready = asyncio.get_running_loop().create_future()
+
+        def finished(task):
+            remaining.discard(task)
+            if not remaining and not ready.done():
+                ready.set_result(True)
+
+        self._caption_waits[ready] = session, order
+        try:
+            for task in remaining:
+                task.add_done_callback(finished)
+            return await ready and (record is None or not record.retired)
+        finally:
+            del self._caption_waits[ready]
+            for task in remaining:
+                task.remove_done_callback(finished)
+
+    def retire_waiting_captions(self, *, closing=None) -> None:
+        for ready, (session, order) in self._caption_waits.items():
+            if not ready.done() and (
+                session is closing or (order is not None and self.text_superseded(order))
+            ):
+                ready.set_result(False)
+
+    def _commit_input(self, order: int) -> None:
+        self._submitted_text = order
+        self.retire_waiting_captions()
+
+    def commit_mini_game(self, order: int) -> bool:
+        """A command takes its place in input order only once it can launch."""
+        if self.text_superseded(order):
+            return False
+        self._commit_input(order)
+        return True
+
+    def note_text_speech(self, order: int, speech_id: str) -> None:
+        self._text_speech = order, speech_id
+
+    def claim_user_speech(self, order: int | None = None) -> str:
+        """Rotate and preempt proactive delivery together under the manager lock."""
+        from . import streaming
+
+        host = self._host
+        speech_id = streaming.rotate_manager_speech_id(host, str(streaming.uuid4()))
+        if order is not None:
+            self.note_text_speech(order, speech_id)
+        host.state.mark_user_input_preempt()
+        return speech_id
+
+    async def interrupt_and_claim_text(self, order: int, owner: SessionIdentity) -> str | None:
+        """If an earlier text won the same interrupt, stop its output before claiming ours."""
+        host = self._host
+        async with host.lock:
+            target = host.current_speech_id
+
+        def same_session() -> bool:
+            return owner.is_current(host)
+
+        # A first interrupt can follow the same reply across a hot swap.
+        # A second interrupt targets a different reply in the original session.
+        retry = False
+        while not self.text_superseded(order):
+            ready = await self._interrupt_speech(target, still_owned=same_session if retry else None)
+            before_claim = host.current_speech_id
+            async with host.lock:
+                if self.text_superseded(order) or (retry and not same_session()):
+                    return None
+                if ready and self.input_can_replace_speech(before_claim):
+                    return self.claim_user_speech(order)
+                # A and B can both be clearing the same old TTS queue. If A
+                # claimed first, B's clear deliberately spared A's new audio.
+                # Retry only for a different, earlier text in this session.
+                if not self._text_speech or not same_session():
+                    return None
+                current_order, current_id = self._text_speech
+                if current_order >= order or not self.same_reply_speech(current_id) or self.same_reply_speech(target):
+                    return None
+                target = host.current_speech_id
+                retry = True
+        return None
+
+    def _text_owns_speech(self, speech_id: str | None) -> bool:
+        # A second text can claim its id first and still be preparing. The
+        # earlier text may start until the later one actually reaches the
+        # client. A turn she started herself while this text was preparing
+        # (a plugin announcement, a touch reaction) yields to it. Speech
+        # taken by any other non-text turn is never ours to replace.
+        return self.input_can_replace_speech(speech_id) or (
+            self._text_speech is not None and self.same_reply_speech(self._text_speech[1])
+        )
+
+    def can_submit_text(self, order: int, speech_id: str) -> bool:
+        return not self.text_superseded(order) and self._text_owns_speech(speech_id)
+
+    def prepare_text_reply(self, order: int, speech_id: str, request_id: str | None) -> _ReplyTurn:
+        """A later text may already have bound its pending request during our setup."""
+        host = self._host
+        if order < self._text_arrivals and not self.same_reply_speech(speech_id):
+            return self._begin_reply_turn(speech_id=speech_id, request_id=request_id, bind=False)
+        host._active_text_request_id = request_id
+        return host._begin_reply_turn(speech_id=speech_id, request_id=request_id)
+
+    def note_text_submission(self, order: int, reply_turn: _ReplyTurn) -> Callable[[], None]:
+        self._commit_input(order)
+        host = self._host
+        # Keep the later request reserved while its preparation is suspended.
+        # On its own submission it reclaims both fields, even if an earlier
+        # completion has already retired the preceding snapshot.
+        if order == self._text_arrivals or getattr(host, "_open_reply_turn", None) is None:
+            host._open_reply_turn = reply_turn
+            host._active_text_request_id = reply_turn.request_id
+
+        def check_submission() -> None:
+            if order != self._submitted_text or not self._text_owns_speech(reply_turn.speech_id):
+                raise TextSubmissionSuperseded
+            if not self.same_reply_speech(reply_turn.speech_id) and self.input_can_replace_speech(None):
+                # She spoke up between the hand-over and the request. Take
+                # the speech back, or this reply's text would be dropped as
+                # belonging to another turn.
+                from . import streaming
+
+                streaming.rotate_manager_speech_id(host, reply_turn.speech_id)
+                self.note_text_speech(order, reply_turn.speech_id)
+
+        return check_submission
+
+    def release_text_for_voice(self) -> None:
+        """Retire in-flight text and keep its request id off unbound voice output."""
+        # A voice takeover commits immediately. Give it a distinct order so a
+        # subsequent text claim cannot revive even the last submitted text.
+        # Buffered inputs get their order only when dispatched from the FIFO.
+        self._commit_input(self.next_text_input())
+        host = self._host
+        pending = getattr(host, "_open_reply_turn", None)
+        if pending is not None and pending.request_id and (
+            pending.request_id == getattr(host, "_active_text_request_id", None)
+        ):
+            # The text still owns its snapshot and will send its own abandonment.
+            host._active_text_request_id = None
+
+    def input_can_replace_speech(self, speech_id: str | None) -> bool:
+        """An assistant-initiated greeting or proactive turn yields to user input."""
+        current = self._host.current_speech_id
+        return self.same_reply_speech(speech_id) or (
+            bool(current) and current == getattr(self._host, "_assistant_turn_speech_id", None)
+        )
+
+    def mini_game_speech_guard(self) -> Callable[[str | None], bool]:
+        """A no-VAD response terminal reserves a fresh id without starting another turn."""
+        from . import turn
+        from main_logic.session_state import session_reply_in_progress
+
+        host = self._host
+        session = host.session
+        if not isinstance(session, turn.OmniRealtimeClient):
+            return self.input_can_replace_speech
+        before = host.current_speech_id
+        user_turn = getattr(host, "_user_turn_serial", 0)
+        voice_input = getattr(session, "_voice_handoff_input_sequence", 0)
+
+        def current(speech_id):
+            if (
+                session is not host.session
+                or user_turn != getattr(host, "_user_turn_serial", 0)
+                or voice_input != getattr(session, "_voice_handoff_input_sequence", 0)
+            ):
+                return False
+            current_id = host.current_speech_id
+            if self.response_done_rotation != (before, current_id):
+                return self.input_can_replace_speech(speech_id)
+            # Once the next response starts using the reserved id the
+            # command must not seal its bubble, even without another rotation.
+            return not (
+                session_reply_in_progress(session)
+                or getattr(host, "_current_ai_turn_id", None) == current_id
+                or getattr(host, "_tts_done_queued_for_turn", False)
+                or getattr(host, "_tts_done_pending_until_ready", False)
+                or any(chunk[0] == current_id for chunk in getattr(host, "tts_pending_chunks", ()))
+            )
+
+        return current
 
     def defer_wrap_up(self) -> None:
         """Mark a skipped completion for the next live, idle owner."""
         self._host._turn_wrap_up_owed = True
+
+    def same_reply_speech(self, speech_id: str | None) -> bool:
+        """Recovery and hot swap can carry the same reply onto a fresh speech id."""
+        current = self._host.current_speech_id
+        return current == speech_id or (
+            bool(speech_id) and speech_id in self._toolkit_turn_lineage(current)
+        )
+
+    async def interrupt_for_text_input(
+        self, *, mini_game_command: bool = False, still_owned: Callable[[], bool] | None = None,
+    ) -> bool:
+        """Stop the previous reply and report whether this input can continue.
+
+        Ordinary text has already acquired an offline session. Mini-game commands
+        can run before session startup or during realtime voice, where only the
+        playing speech should be dropped. The caller holds any owed wrap-up
+        until its own reply or command completes.
+        """
+        async with self._host.lock:
+            interrupted_speech_id = self._host.current_speech_id
+        return await self._interrupt_speech(
+            interrupted_speech_id, mini_game_command=mini_game_command, still_owned=still_owned,
+        )
+
+    async def _interrupt_speech(
+        self, interrupted_speech_id: str | None, *, mini_game_command: bool = False,
+        still_owned: Callable[[], bool] | None = None,
+    ) -> bool:
+        from . import turn
+
+        host = self._host
+        speech_current = self.mini_game_speech_guard() if mini_game_command else self.input_can_replace_speech
+        if still_owned is not None and not still_owned():
+            return False
+        # Stop the producer before rotating the speech id. Otherwise late
+        # deltas can land on the next reply and either stream can end both.
+        if not mini_game_command or isinstance(host.session, turn.OmniOfflineClient):
+            try:
+                await host._interrupt_offline_reply(host.session)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                # A broken producer must not swallow the new input. Provider
+                # exception text may contain conversation data.
+                from . import streaming
+
+                log = turn.logger if mini_game_command else streaming.logger
+                log.warning(
+                    "[%s] %s could not interrupt the reply: %s",
+                    host.lanlan_name,
+                    "mini-game magic command" if mini_game_command else "text input",
+                    type(exc).__name__,
+                )
+
+        if still_owned is not None and not still_owned():
+            return False
+        # The producer can yield while sending its own close. Do not even
+        # begin a TTS interrupt if another input has already taken over.
+        if not speech_current(interrupted_speech_id):
+            return False
+        host.audio_resampler.clear()
+        # TTS protects audio by physical speech id. A changed id can
+        # invalidate its cleanup without superseding the input itself.
+        before_clear = host.current_speech_id
+        if still_owned is None:
+            cleared = await host._clear_tts_pipeline()
+        else:
+            cleared = await host._clear_tts_pipeline(still_owned=still_owned)
+        if cleared is False and host.current_speech_id == before_clear:
+            return False
+        if (cleared is False or mini_game_command) and not speech_current(before_clear):
+            return False
+        if still_owned is not None and not still_owned():
+            return False
+        speech_id = host.current_speech_id
+        await host.send_user_activity(interrupted_speech_id)
+        return speech_current(speech_id) and (still_owned is None or still_owned())
+
+    async def abandon_superseded_input(
+        self, request_id, *, context_job=None, reply_turn=None, source_socket=None,
+    ) -> None:
+        """Release only the displaced input. A turn end would seal the newer bubble."""
+        host = self._host
+        if context_job is not None:
+            context_job.cancel()
+        if (
+            reply_turn is not None and getattr(host, "_open_reply_turn", None) is reply_turn
+            and getattr(host, "_active_text_request_id", None) == request_id
+        ):
+            host._active_text_request_id = None
+        if request_id and source_socket is not None and source_socket is not host.websocket:
+            await self._send_turn_abandoned(request_id, websocket=source_socket)
+        elif request_id and request_id != getattr(host, "_active_text_request_id", None):
+            await host._send_turn_abandoned(request_id)
 
     async def _interrupt_offline_reply(self, session) -> bool:
         """Stop ``session``'s reply and close it as its own AI turn.
@@ -163,7 +472,7 @@ class ReplyTurnCoordinator(SessionCollaborator):
             return lambda: host._send_turn_abandoned(request_id)
         return None
 
-    async def _send_turn_abandoned(self, request_id) -> None:
+    async def _send_turn_abandoned(self, request_id, *, websocket=None) -> None:
         """Tell the frontend the reply to ``request_id`` was cut off.
 
         Not a ``turn end``: the reply was cut mid-stream, and the frontend
@@ -176,11 +485,14 @@ class ReplyTurnCoordinator(SessionCollaborator):
         """
         host = self._host
         try:
-            if host._has_connected_websocket():
-                await host.websocket.send_json(WsEventType.SYSTEM.frame(
-                    data='turn abandoned',
-                    request_id=request_id,
-                ))
+            if websocket is None:
+                if not host._has_connected_websocket():
+                    return
+                websocket = host.websocket
+            await websocket.send_json(WsEventType.SYSTEM.frame(
+                data='turn abandoned',
+                request_id=request_id,
+            ))
         except Exception as e:
             logger.debug("[%s] turn abandoned not sent: %s", host.lanlan_name, e)
 
@@ -416,6 +728,7 @@ class ReplyTurnCoordinator(SessionCollaborator):
         speech_id: str | None,
         request_id: str | None = None,
         meta: dict | None = None,
+        bind: bool = True,
     ) -> _ReplyTurn:
         """Open the snapshot for a reply Core is about to hand to the Offline client.
 
@@ -427,18 +740,48 @@ class ReplyTurnCoordinator(SessionCollaborator):
 
         host = self._host
         reply_turn = bridge._ReplyTurn(speech_id=speech_id, request_id=request_id, meta=meta)
-        host._open_reply_turn = reply_turn
+        if bind:
+            host._open_reply_turn = reply_turn
         return reply_turn
 
     def _end_reply_turn(self, reply_turn: _ReplyTurn) -> None:
         host = self._host
         if host._open_reply_turn is reply_turn:
+            if reply_turn.session is None and getattr(host, "_active_text_request_id", None) == reply_turn.request_id:
+                # Cancelled during preparation: no client completion can release it.
+                host._active_text_request_id = None
             host._open_reply_turn = None
             if getattr(host, "_pending_sticker_items", None):
                 is_speaking = getattr(host, "_is_speaking_for_sticker", None)
                 schedule_flush = getattr(host, "_schedule_deferred_sticker_flush", None)
                 if callable(schedule_flush) and (not callable(is_speaking) or not is_speaking()):
                     schedule_flush()
+
+    def _generating_reply(self) -> _ReplyTurn | None:
+        """The client's producer can still own A while the host prepares B."""
+        session = getattr(self._host, "session", None)
+        owner = getattr(session, "_active_reply_owner", None)
+        if isinstance(owner, _ReplyTurn) and owner.session is session:
+            return owner
+        return None
+
+    def owns_discard_output(self, reply_turn, request_id, *, request_bound: bool) -> bool:
+        host = self._host
+        if reply_turn is not None:
+            if reply_turn.taken_over or reply_turn.turn_ended or not host._reply_turn_is_current(reply_turn):
+                return False
+            generating = self._generating_reply()
+            if generating is not None:
+                # Output belongs to the live producer, not the pending request.
+                # A different speaker can take the audio without replacing the
+                # client, so also check the reply's own speech id.
+                return (
+                    generating is reply_turn
+                    and (not request_bound or reply_turn.request_id == request_id)
+                    and self.same_reply_speech(reply_turn.speech_id)
+                )
+        # Legacy callbacks and clients without a bound generation.
+        return not request_bound or host._active_text_request_id == request_id
 
     def _carry_reply_turn(self, previous_speech_id: str | None, *, reply_in_progress: bool = False) -> None:
         """Move the open reply onto the speech id that just replaced ``previous_speech_id``.
@@ -453,6 +796,8 @@ class ReplyTurnCoordinator(SessionCollaborator):
 
         host = self._host
         reply_turn = getattr(host, "_open_reply_turn", None)
+        if reply_turn is None or reply_turn.speech_id != previous_speech_id:
+            reply_turn = self._generating_reply()
         moved_open_reply = reply_turn is not None and reply_turn.speech_id == previous_speech_id
         if moved_open_reply:
             reply_turn.speech_id = host.current_speech_id
@@ -624,8 +969,19 @@ class ReplyTurnCoordinator(SessionCollaborator):
         host = self._host
         host._turn_wrap_up_owed = False
         # ── Hot-switch logic ─────────────────────────────────────────────────────────
-        # Skip all hot-switch checks while switching.
-        if not host.is_hot_swap_imminent:
+        # Duplex can archive completed turns, but it never has a second
+        # interaction waiting for a summary or a cache to transfer.
+        session = getattr(host, "session", None)
+        if getattr(session, "_is_gemini_duplex", False) is True:
+            archived = getattr(session, "_duplex_archived_turn", 0)
+            if host._session_turn_count - archived >= bridge.SESSION_TURN_THRESHOLD:
+                try:
+                    host.sync_message_queue.put({"type": "system", "data": "renew session"})
+                except Exception as exc:
+                    logger.warning("Duplex archive request failed (%s)", type(exc).__name__)
+                else:
+                    session._duplex_archived_turn = host._session_turn_count
+        elif not host.is_hot_swap_imminent:
             try:
                 # 1. Turn or context-token thresholds prepare new sessions and archive memory.
                 #    Removed elapsed>=40s time-only triggers: prolonged idle must not force
@@ -686,7 +1042,14 @@ class ReplyTurnCoordinator(SessionCollaborator):
                         })
 
                 # 2. Agent results trigger immediate warm-up for pending extra prompts, without 40s waits.
-                has_extra = bool(getattr(host, 'pending_extra_replies', None))
+                #    The rest of a split voice batch needs no new session: it goes out on
+                #    this one as soon as she has finished the part before it, and newer
+                #    notices follow it.
+                extras = getattr(host, 'pending_extra_replies', None) or []
+                has_extra = False
+                if extras:
+                    callbacks = ProactiveDeliveryCoordinator.for_manager(host).callbacks
+                    has_extra = bool(callbacks.ahead_of_voice_tail(extras))
                 if (has_extra and not host.is_preparing_new_session
                         and getattr(host.session, "_is_openai_live", False) is not True):
                     await host._trigger_immediate_preparation_for_extra()
@@ -719,7 +1082,7 @@ class ReplyTurnCoordinator(SessionCollaborator):
 
         # After each turn: deliver any queued agent task callbacks via LLM rephrase
         if host.pending_agent_callbacks:
-            host._fire_task(host.trigger_agent_callbacks())
+            ProactiveDeliveryCoordinator.for_manager(host).callbacks.wake()
 
         # Flush any non-interrupting stickers queued during this turn once TTS
         # generation is also complete (or immediately when TTS is disabled/unused).

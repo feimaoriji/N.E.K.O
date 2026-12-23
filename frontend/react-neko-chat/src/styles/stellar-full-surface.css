@@ -836,12 +836,18 @@
   gap: var(--nk-s-2);
   padding: 6px var(--nk-s-3);
   border: var(--nk-stroke) solid var(--nk-line);
-  border-radius: var(--nk-r-pill);
+  /* 只有一行时高度不到两个圆角，看着就是胶囊；内容多几行时是普通卡片，不会撑成椭圆 */
+  border-radius: var(--nk-r-card);
   background: var(--nts-chip-bg, var(--nk-surface-solid));
   color: var(--nts-chip-text, var(--nk-ink-2));
   box-shadow: var(--nk-shadow-1);
   font: var(--nk-type-note);
   letter-spacing: var(--nk-type-note-track);
+}
+
+/* 带按钮的、有好几段的：四周多留一点，按钮不贴着圆角 */
+:root .chat-window.chat-surface-mode-full .system-chip:not(.system-chip-card):has(.message-block-buttons, .message-block + .message-block) {
+  padding: 10px 14px 12px;
 }
 
 :root .chat-window.chat-surface-mode-full .system-chip.system-chip-card {

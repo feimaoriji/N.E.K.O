@@ -430,7 +430,7 @@ class ToolCallingMixin:
             return str(getattr(self, "current_speech_id", "") or "") != origin_turn_id
 
         raw_result = await self_settings_service.execute_tool_call(
-            lanlan_name=self.lanlan_name,
+            character_name=self.lanlan_name,
             lang=_lang,
             arguments=args_dict,
             raw_user_text=user_text or "",
@@ -703,15 +703,20 @@ class ToolCallingMixin:
         websocket = getattr(self, "websocket", None)
         if websocket is None:
             return {"output": _loc(ENABLE_UNAVAILABLE, lang), "is_error": True}
-        outcome, question_id = nekopower_enable.ask(self.lanlan_name, lang=lang, name=self.lanlan_name)
+        outcome, question_id = nekopower_enable.ask(self.lanlan_name, lang=lang, name=self.lanlan_name, manager=self)
+        if outcome == nekopower_enable.STALE:
+            return {"output": _loc(ENABLE_UNAVAILABLE, lang), "is_error": True}
         if outcome == nekopower_enable.COOLING_DOWN:
             minutes = nekopower_enable.cooldown_minutes_left(self.lanlan_name)
             return {"output": _loc(ENABLE_COOLDOWN, lang).format(minutes=minutes), "is_error": True}
         if outcome == nekopower_enable.WAITING:
             return {"output": _loc(ENABLE_WAITING, lang), "is_error": True}
+        card = nekopower_enable.confirmation(self.lanlan_name, question_id)
+        if card is None:
+            return {"output": _loc(ENABLE_UNAVAILABLE, lang), "is_error": True}
         sent = False
         try:
-            await websocket.send_json(nekopower_enable.card_frame(self.lanlan_name))
+            await websocket.send_json(card.frame())
             sent = True
         except Exception as e:
             logger.warning("[%s] enable_nekopower: card not sent: %s", self.lanlan_name, type(e).__name__)
@@ -720,27 +725,32 @@ class ToolCallingMixin:
             if not sent:
                 # Taken down whatever stopped the sending, a cancelled tool call too (the user
                 # speaking over her): a card left up with no expiry would block her for good.
-                nekopower_enable.withdraw(self.lanlan_name, question_id)
-        self._fire_task(self._expire_enable_nekopower_card(question_id))
+                nekopower_enable.withdraw(card.lanlan_name, question_id)
+        self._fire_task(self._expire_enable_nekopower_card(card, websocket))
         return _loc(ENABLE_ASKED, lang)
 
-    async def _close_enable_nekopower_card(self, question_id: str) -> None:
-        """Take the card down on the page (every window of it): answered, expired, or no longer needed."""
-        websocket = getattr(self, "websocket", None)
+    async def _close_enable_nekopower_card(self, question_id: str, *, name=None, original=None) -> None:
+        """One frame on the controller is mirrored to all read-only displays."""
+        name = name or self.lanlan_name
+        websocket = getattr(self, "websocket", None) if self.lanlan_name == name else None
+        if websocket is None:
+            websocket = original
         if websocket is None:
             return
         try:
-            await websocket.send_json(nekopower_enable.closed_frame(self.lanlan_name, question_id))
+            await websocket.send_json(nekopower_enable.closed_frame(name, question_id))
         except Exception as e:
             # The page is gone: it reads the cards that wait when it comes back (/api/agent/questions).
             logger.debug("[%s] enable_nekopower: card not taken down on the page: %s", self.lanlan_name, type(e).__name__)
 
-    async def _expire_enable_nekopower_card(self, question_id: str) -> None:
-        await asyncio.sleep(nekopower_enable.CARD_SECONDS)
-        if nekopower_enable.withdraw(self.lanlan_name, question_id) is None:
+    async def _expire_enable_nekopower_card(self, card, websocket) -> None:
+        if not await card.wait_for_expiry():
             return
-        await self._close_enable_nekopower_card(question_id)
-        self._report_enable_nekopower(_loc(ENABLE_REPORT_EXPIRED, self._enable_nekopower_lang()))
+        await self._close_enable_nekopower_card(card.question_id, name=card.lanlan_name, original=websocket)
+        # The report says two full minutes passed and the switch is still off.
+        # A reload or replacement question during the send must not inherit it.
+        if self.lanlan_name == card.lanlan_name and card.can_report_expiry() and not self._nekopower_master_on():
+            self._report_enable_nekopower(_loc(ENABLE_REPORT_EXPIRED, self._enable_nekopower_lang()))
 
     def _report_enable_nekopower(self, text: str, note: str = "") -> None:
         """Hand her a report; what the user typed beside a click (``note``) goes with it."""
@@ -760,7 +770,20 @@ class ToolCallingMixin:
         held = getattr(self, "_nekopower_renewal", None)
         if held is not None and held[0] == count:
             return held[1]
-        task = self._fire_task(self._renew_once_dropped())
+        session = getattr(self, "session", None)
+        if getattr(session, "_is_gemini_duplex", False) is True:
+            # The interaction's tools are immutable. Panel and card share
+            # one notice, without starting a second paid connection.
+            async def deferred():
+                if (self.session is session and self.is_active and self._nekopower_master_on()
+                        and getattr(self, "_nekopower_on_count", 0) == count
+                        and getattr(session, "waiting_for_voice_activation", False) is not True):
+                    await self.send_status('{"code":"GEMINI_DUPLEX_TOOLS_DEFERRED"}')
+                return False
+
+            task = self._fire_task(deferred())
+        else:
+            task = self._fire_task(self._renew_once_dropped())
         self._nekopower_renewal = (count, task)
         return task
 
@@ -803,7 +826,7 @@ class ToolCallingMixin:
 
         On "yes" the caller switches NekoPower on, then calls ``after_nekopower_enabled``.
         """
-        outcome = nekopower_enable.answer(self.lanlan_name, question_id, choice=choice, text=text)
+        outcome = nekopower_enable.answer(self.lanlan_name, question_id, choice=choice, text=text, manager=self)
         if outcome == nekopower_enable.STALE:
             return outcome
         await self._close_enable_nekopower_card(question_id)
@@ -818,12 +841,14 @@ class ToolCallingMixin:
             self._report_enable_nekopower(_loc(ENABLE_REPORT_WORDS, lang).format(text=(text or "").strip()))
         return outcome
 
-    async def after_nekopower_enabled(self, failure: str = "", *, note: str = "") -> None:
+    async def after_nekopower_enabled(self, failure: str = "", *, note: str = "", still_current=None) -> None:
         """After a "yes": renew the session so it opens with NekoPower on, then tell her (owner, 2026-11-27).
 
         ``failure`` says why switching it on failed (a key of ``ENABLE_FAILURE_REASONS``);
         empty when it came on. ``note``: what the user typed beside the click.
         """
+        if still_current and not still_current():
+            return
         lang = self._enable_nekopower_lang()
         if failure:
             reason = _loc(ENABLE_FAILURE_REASONS.get(failure) or ENABLE_FAILURE_REASONS["unknown"], lang)
@@ -838,6 +863,8 @@ class ToolCallingMixin:
         # Waited for without taking on its fate: a renewal dropped because NekoPower went off
         # again is not this report's cancellation.
         await asyncio.wait({renewal}, timeout=nekopower_enable.RENEWAL_WAIT_SECONDS)
+        if still_current and not still_current():
+            return
         renewed = False
         if renewal.done() and not renewal.cancelled():
             if renewal.exception() is not None:
@@ -943,8 +970,10 @@ class ToolCallingMixin:
         if user_text is None:
             user_text = getattr(self, "_latest_user_utterance", "") if dispatch_turn == current_turn else ""
         input_mode = str(getattr(self, "input_mode", "") or "").strip().lower()
-        data, may_have_arrived = await self._post_to_task_system(
-            "/nekopower/dispatch",
+        from main_logic.role_runtime.execution import dispatch_task
+
+        data, may_have_arrived = await dispatch_task(
+            self,
             {
                 "text": task,
                 "lanlan_name": self.lanlan_name,
@@ -1075,10 +1104,12 @@ class ToolCallingMixin:
         self._fire_task(self._sync_tools_to_active_session())
 
     async def _handle_public_knowledge_call(self, arguments: dict) -> str:
+        live = getattr(getattr(self, "session", None), "_is_openai_live", False) is True
         return await public_knowledge.query_public_knowledge(
             arguments,
             memory_server_port=self.memory_server_port,
             language=self.user_language,
+            max_tokens=public_knowledge.LIVE_REPLY_MAX_TOKENS if live else None,
         )
 
     async def _handle_recall_memory_call(self, arguments: dict) -> str:
@@ -1093,9 +1124,7 @@ class ToolCallingMixin:
           INFO persists to ``D:/Documents/N.E.K.O/logs/N.E.K.O_Main_<date>.log``
           and may be bundled and shipped out; raw memory text (containing user
           privacy) must not appear there.
-        - **DEBUG**: only here do the raw query / recalled id list / full args
-          land. DEBUG is hidden from the console by default and only goes to the
-          project-dir _debug_ file, never shipped out.
+        - **DEBUG**: never echo a transcript passed in by a voice lookup.
 
         Failure fallback: if HTTP dies at any stage → return "no relevant
         memories found" as an empty result, letting the model continue the
@@ -1123,7 +1152,6 @@ class ToolCallingMixin:
                 "→ empty query, no fetch",
                 self.lanlan_name, self.input_mode, session_kind, _lang,
             )
-            logger.debug("[recall_memory] empty-query args=%s", args_dict)
             return _loc(RECALL_MEMORY_TOOL_NO_RESULT, _lang)
 
         # POST to memory_server. Always forward query unchanged; do not clear it when time is present
@@ -1156,17 +1184,11 @@ class ToolCallingMixin:
                 timeout=RECALL_MEMORY_TOOL_TIMEOUT_SECONDS,
             )
             if not resp.is_success:
-                # WARNING logs include only status + body length (non-sensitive metadata); the raw body
-                # is a string returned across a process boundary and may include echoed query / error details
-                # or other contextual content, so log it at DEBUG under the privacy-tier policy established by PR #1384.
+                # The remote body may contain the transcript. Only log its length.
                 body_text = resp.text or ""
                 logger.warning(
                     "[recall_memory] memory_server returned status=%s body_len=%d",
                     resp.status_code, len(body_text),
-                )
-                logger.debug(
-                    "[recall_memory] non-success response body=%r",
-                    body_text[:500],
                 )
             else:
                 result_payload = resp.json()
@@ -1184,17 +1206,11 @@ class ToolCallingMixin:
 
         # INFO records only has_time (boolean), never the original time_arg — time_arg is raw user
         # input, and under the privacy-tier policy documented in this function's docstring (INFO may be packaged and sent externally)
-        # The raw text goes only to DEBUG below.
         logger.info(
             "[recall_memory] called by name=%s mode=%s session=%s lang=%s "
             "has_time=%s → hits=%d elapsed=%.0fms",
             self.lanlan_name, self.input_mode, session_kind, _lang,
             bool(time_arg), len(results), elapsed_ms,
-        )
-        logger.debug(
-            "[recall_memory] args=%s query=%r time=%r ids=%s",
-            args_dict, query, time_arg,
-            [r.get("id") for r in results],
         )
 
         if not results:
@@ -1230,6 +1246,7 @@ class ToolCallingMixin:
             _lang,
             fallback_nearest=fallback_nearest,
             window_listing=window_listing,
+            live_read=getattr(session_ref, "_is_openai_live", False) is True,
         )
         if recall_request_ok and kept_ids:
             sink = _recall_memory_ids_sink.get()
@@ -1250,6 +1267,7 @@ class ToolCallingMixin:
         *,
         fallback_nearest: bool = False,
         window_listing: bool = False,
+        live_read: bool = False,
     ) -> tuple[str, list[str]]:
         """Render recall hits through the shared entry point and return the ids
         that survived the token budget (so passive turn context only excludes
@@ -1271,6 +1289,9 @@ class ToolCallingMixin:
                 else RECALL_MEMORY_TOOL_FOUND_HEADER
             )
             budget = RECALL_RENDER_TOTAL_MAX_TOKENS
+        if live_read:
+            # Leave room for the tool name, JSON envelope and escaping.
+            budget = min(budget, 420)
         block = render_recall_block(
             results, _lang,
             header_template=_loc(header_table, _lang),

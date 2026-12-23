@@ -121,6 +121,17 @@ type Glide = {
 };
 // 换排的几颗一颗比一颗晚多少出发
 const REHANG_STEP_MS = 45;
+
+// 提示条的字折成两行时，把这段字收到最宽那一行的宽度。不收的话提示条一直是最大宽度，右边空出一大块
+function fitHintText(node: HTMLSpanElement | null) {
+  if (!node) return;
+  const range = document.createRange();
+  // jsdom 里没有这个方法
+  if (typeof range.getBoundingClientRect !== 'function') return;
+  range.selectNodeContents(node);
+  const lines = Math.ceil(range.getBoundingClientRect().width);
+  if (lines > 0 && lines < node.offsetWidth - 1) node.style.width = `${lines}px`;
+}
 type DragState = {
   id: CompactToolbarItemId;
   pointerId: number;
@@ -332,7 +343,7 @@ export default function CompactToolHangers({
       return undefined;
     }
     const name = entries.get(heldId)?.label ?? '';
-    showHint(i18n('chat.toolbarPropHeld', '{{name}} in hand: click her, Esc to put it down', { name }), false);
+    showHint(i18n('chat.toolbarPropHeld', '{{name}}: click her, Esc to put it down', { name }), false);
     if (prefersReducedMotion()) return undefined;
     setJustLit(true);
     const timer = window.setTimeout(() => setJustLit(false), 1000);
@@ -942,6 +953,7 @@ export default function CompactToolHangers({
         type="button"
         aria-label={label}
         data-tray-id={id}
+        data-nk-hover-row=""
         tabIndex={trayOpen ? 0 : -1}
         onMouseDown={event => event.preventDefault()}
         onClick={event => addItem(id, event.currentTarget, event.detail === 0)}
@@ -950,7 +962,7 @@ export default function CompactToolHangers({
           <span className="compact-tool-orb-face" aria-hidden="true" />
           <EntryArt entry={entry} className="compact-tool-orb-art" />
         </span>
-        <span className="compact-tool-tray-label">{entry.label}</span>
+        <span className="compact-tool-tray-label" data-nk-hover-line="">{entry.label}</span>
       </button>
     );
   };
@@ -1160,7 +1172,7 @@ export default function CompactToolHangers({
           {hint ? (
             <div key={hint.key} className={`nk-toast compact-tool-hint${hint.warn ? ' nk-toast--warn' : ''}`} role="status">
               <span className="nk-toast__dot"><NekoIcon name={hint.warn ? 'info' : 'check'} className="nk-icon--sm" /></span>
-              <span className="compact-tool-hint-text">{hint.text}</span>
+              <span ref={fitHintText} className="compact-tool-hint-text">{hint.text}</span>
             </div>
           ) : null}
           {trayMounted ? (

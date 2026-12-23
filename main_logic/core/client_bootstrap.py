@@ -46,10 +46,27 @@ def _voice_model(provider, model, base_url=None, *, is_custom=None):
     if (provider == "openai" and model == "gpt-realtime-2.1"
             and os.getenv("NEKO_OPENAI_LIVE") == "1"):
         return "gpt-live-1.2"
-    if (provider == "gemini" and model == "gemini-3.8-live"
-            and os.getenv("NEKO_GEMINI_LIVE_1") == "1"):
-        return "gemini-live-1"
+    if provider == "gemini" and model == "gemini-3.8-live":
+        if os.getenv("NEKO_GEMINI_LIVE_DUPLEX") == "1":
+            return "gemini-live-duplex-1"
+        if os.getenv("NEKO_GEMINI_LIVE_1") == "1":
+            return "gemini-live-1"
     return model
+
+
+async def duplex_selected(host) -> bool:
+    """Whether a voice start opens Duplex, before it gets to build its client."""
+    manager = host._config_manager
+    core = await manager.aget_core_config()
+    realtime = await manager.aget_model_api_config("realtime", core_config=core)
+    provider = realtime.get("api_type") or core.get("CORE_API_TYPE") or ""
+    model = _voice_model(
+        provider, realtime.get("model") or "", realtime.get("base_url", ""), is_custom=realtime.get("is_custom"),
+    )
+    return (
+        provider.strip().lower() == "gemini"
+        and model.strip().lower().removeprefix("models/") == "gemini-live-duplex-1"
+    )
 
 
 def _live_delegate(host, session):
@@ -232,7 +249,7 @@ class ClientBootstrapCoordinator(SessionCollaborator):
             on_response_discarded=host.handle_response_discarded,
             on_status_message=host.send_status,
             max_response_length=max_response_length,
-            lanlan_name=host.lanlan_name,
+            character_name=host.lanlan_name,
             master_name=host.master_name,
             user_language_provider=lambda: host.user_language,
             on_tool_call=None,
@@ -284,7 +301,7 @@ class ClientBootstrapCoordinator(SessionCollaborator):
             model=model,
             voice=host._resolve_realtime_voice(realtime_config),
             # Copied frames are shared across characters and need owner attribution.
-            lanlan_name=host.lanlan_name,
+            character_name=host.lanlan_name,
             on_text_delta=host.handle_text_data,
             on_audio_delta=host.handle_audio_data,
             on_audio_done=host.handle_audio_done,
@@ -310,5 +327,15 @@ class ClientBootstrapCoordinator(SessionCollaborator):
             turn_admission_lock=host._voice_proactive_inject_lock,
         )
         if getattr(session, "_is_openai_live", False) is True:
+            from main_logic import live_plugin
+            from main_logic.live_intent import bind_live_intent
+            from main_logic.live_lookup import bind_live_lookup
+
+            session.on_live_intent = bind_live_intent(host, session)
+            session.on_live_lookup = bind_live_lookup(host, session)
             session.on_live_delegation = _live_delegate(host, session)
+
+            if live_plugin.enabled():
+                session.supports_live_plugin_proposals = True
+                session.capture_live_plugin = live_plugin.bind_live_plugin(host, session)
         return session

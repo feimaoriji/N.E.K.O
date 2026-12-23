@@ -112,6 +112,7 @@ class _PureStartGuardHost:
         self.reload_generation = 0
         self.reload_pending = False
         self.voice_lease_connection_id = "lease-1"
+        self.duplex_conflict = False
         self.input_cache_lock = asyncio.Lock()
         self.stage2_lifecycle: _FakeStage2Lifecycle | None = None
         self.asyncio_module: Any = asyncio
@@ -128,7 +129,7 @@ class _PureStartGuardHost:
         self.checked_ops = 0
         self.on_reroute: Any = None
 
-    def get_lanlan_name(self) -> str:
+    def get_character_name(self) -> str:
         return self.lanlan_name
 
     def get_websocket(self) -> Any:
@@ -193,6 +194,9 @@ class _PureStartGuardHost:
 
     def is_reload_pending(self) -> bool:
         return self.reload_pending
+
+    async def duplex_asr_conflict(self, handshake: bool | None) -> bool:
+        return self.duplex_conflict
 
     def get_voice_lease_connection_id(self) -> str:
         return self.voice_lease_connection_id
@@ -352,7 +356,7 @@ class _PureRenewalHost:
         if item.get("data") == "memory flush" and self.auto_ack_flush is not None:
             item["_memory_flush_done"].set_result(self.auto_ack_flush)
 
-    def get_lanlan_name(self) -> str:
+    def get_character_name(self) -> str:
         return self.lanlan_name
 
     def get_session(self) -> Any:

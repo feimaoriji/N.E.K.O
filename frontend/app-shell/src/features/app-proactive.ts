@@ -562,19 +562,19 @@ export function init(): void {
         }
     }
 
-    function _applyProactiveLanguagePayload(payload: LanguagePayload, lanlanName: string) {
+    function _applyProactiveLanguagePayload(payload: LanguagePayload, characterName: string) {
         // Durable preference and request-only rendering fallback are deliberately
         // separate. In particular, never promote the latter to i18n_language.
         var explicitConversationLanguage = '';
         var renderConversationLanguage = '';
         try {
             if (typeof window.getExplicitConversationLanguagePreference === 'function') {
-                explicitConversationLanguage = window.getExplicitConversationLanguagePreference(lanlanName);
+                explicitConversationLanguage = window.getExplicitConversationLanguagePreference(characterName);
             }
         } catch (_) { explicitConversationLanguage = ''; }
         try {
             if (typeof window.getConversationLanguagePreference === 'function') {
-                renderConversationLanguage = window.getConversationLanguagePreference(lanlanName);
+                renderConversationLanguage = window.getConversationLanguagePreference(characterName);
             }
         } catch (_) { renderConversationLanguage = ''; }
         if (explicitConversationLanguage) {
@@ -780,6 +780,7 @@ export function init(): void {
     mod.receiveReviewedInputActivity = receiveReviewedInputActivity;
     function recordReviewedInputActivity(fromPeer = false, timestamp = Date.now()) {
         reviewedInputAt = Math.max(reviewedInputAt, timestamp);
+        window.nekoActions?.input();
         const manager = window.pngtuberManager;
         if (manager?.hasReviewedActions?.()) manager._reviewedIdleSince = null;
         if (fromPeer) return;
@@ -881,6 +882,7 @@ export function init(): void {
         if (suppressed === _lastProactiveSuppression) return;
         _lastProactiveSuppression = suppressed;
         if (suppressed) {
+            window.nekoActions?.invalidate();
             // follower 的定时器是接班 recheck，不能清掉；它接班后的调度仍会被闸门拦下。
             if (isProactiveLeader()) stopProactiveChatSchedule();
             return;
@@ -1588,6 +1590,7 @@ export function init(): void {
         try {
             // Capture before any await: clearing chat or switching character retires
             // this response's card offers even when its dialogue already committed.
+            const musicAction = window.nekoActions?.capture('music');
             var canOfferRecommendations = window.nekoRecommendations
                 && typeof window.nekoRecommendations.captureOfferContext === 'function'
                 ? window.nekoRecommendations.captureOfferContext() : function () { return false; };
@@ -1622,7 +1625,7 @@ export function init(): void {
             }
             // ── 语音模式快速路径：直接发 voice_mode 请求，后端注入文本触发 ──
             if (S.isRecording) {
-                var lanlanName = (window.lanlan_config && window.lanlan_config.lanlan_name) || '';
+                var characterName = (window.lanlan_config && window.lanlan_config.lanlan_name) || '';
                 var voiceModes: ProactiveMode[] = [];
                 if (canProactiveVisionRunDuringSpeech()) {
                     voiceModes.push('vision');
@@ -1636,13 +1639,13 @@ export function init(): void {
                 // 既然两边都不读，发了也是冗余字段。
                 var voiceProactiveSec = window.nekoLocalMutationSecurity;
                 var voiceProactivePayload: VoicePayload = {
-                    lanlan_name: lanlanName,
+                    lanlan_name: characterName,
                     enabled_modes: voiceModes,
                     voice_mode: true,
                     // 小剧场邀请的用户级 toggle；后端与 source-driven sources 解耦，不进 enabled_modes 数组。
                     theater_invite_enabled: !!S.proactiveTheaterInviteEnabled
                 };
-                _applyProactiveLanguagePayload(voiceProactivePayload, lanlanName);
+                _applyProactiveLanguagePayload(voiceProactivePayload, characterName);
                 async function _sendVoiceProactive() {
                     var hdrs = { 'Content-Type': 'application/json' };
                     if (voiceProactiveSec && typeof voiceProactiveSec.getMutationHeaders === 'function') {
@@ -1807,9 +1810,9 @@ export function init(): void {
 
             console.log('主动搭话：启用模式 [' + availableModes.join(', ') + ']，将并行获取所有信息源');
 
-            var lanlanName = (window.lanlan_config && window.lanlan_config.lanlan_name) || '';
+            var characterName = (window.lanlan_config && window.lanlan_config.lanlan_name) || '';
             var requestBody: TextPayload = {
-                lanlan_name: lanlanName,
+                lanlan_name: characterName,
                 enabled_modes: availableModes,
                 is_playing_music: (typeof window.isMusicPlaying === 'function') ? window.isMusicPlaying() : false,
                 is_music_occupied: isMusicOccupiedNow(),
@@ -1822,7 +1825,7 @@ export function init(): void {
                 // 时忽略此字段。
                 base_interval_seconds: S.proactiveChatInterval
             };
-            _applyProactiveLanguagePayload(requestBody, lanlanName);
+            _applyProactiveLanguagePayload(requestBody, characterName);
 
             // 独立计时器：确保 vision/window 模式的屏幕感知间隔不低于 proactiveVisionInterval
             if (availableModes.includes('vision') || availableModes.includes('window')) {
@@ -2109,7 +2112,8 @@ export function init(): void {
                             window.nekoRecommendations!.offer(item, result.turn_id);
                         });
                     }
-                    if (canOfferRecommendations() && (result.source_mode === 'music' || result.source_mode === 'both')) {
+                    if (canOfferRecommendations('music') && (!musicAction || musicAction.current())
+                        && (result.source_mode === 'music' || result.source_mode === 'both')) {
                         var normalizedLinks = (result.source_links || []).filter(Boolean);
                         var musicLinks = normalizedLinks.filter(function (link) {
                             return link.url && (link.artist || link.source === '音乐推荐');
@@ -2182,7 +2186,7 @@ export function init(): void {
      */
     function _showProactiveSourceCards(otherLinks: Attachment[], targetTurnId: TurnId, localOnly: boolean) {
         try {
-            if (window.realisticGeminiCurrentTurnId !== targetTurnId) return;
+            if (window.assistantReplyCurrentTurnId !== targetTurnId) return;
             var host = window.reactChatWindowHost;
             if (!host || typeof host.appendMessage !== 'function' || !otherLinks.length) return;
             var message: AttachmentMessage = {
@@ -2256,7 +2260,7 @@ export function init(): void {
     mod._appendReactImageBubble = _appendReactImageBubble;
 
     function _showMemeBubbles(memeLinks: Attachment[], targetTurnId: TurnId) {
-        if (window.realisticGeminiCurrentTurnId !== targetTurnId) return;
+        if (window.assistantReplyCurrentTurnId !== targetTurnId) return;
         // [优化] 不再此处手动 addToHistory，因为正向的对话流(response_text) 已经由 finish_proactive_delivery 记录。
         // 表情包作为 UI 侧挂件展示，无需单独污染 LLM 上下文。
         if (!memeLinks || !Array.isArray(memeLinks) || memeLinks.length === 0) {
@@ -2264,7 +2268,7 @@ export function init(): void {
         }
 
         // 表情包绑定它所属主动搭话轮的 turn_id（与同轮台词共享同一个值：flush 条件是
-        // realisticGeminiCurrentTurnId === captureTurnId，而台词的 turnId 也是 String(turn_id)）。
+        // assistantReplyCurrentTurnId === captureTurnId，而台词的 turnId 也是 String(turn_id)）。
         // compact overlay 靠它判定「新一轮发言才换场、同轮台词不顶掉」。turn_id 缺失（'fallback'/空）
         // 时留 undefined，React 侧回退到旧的「只有用户开口才收起」逻辑。
         var memeTurnId = (targetTurnId !== undefined && targetTurnId !== null
@@ -2302,6 +2306,7 @@ export function init(): void {
      * @param {boolean} [opts._fromIpc] 标记本次调用源自 IPC 消息，避免回环广播。
      */
     function resetProactiveChatBackoff(opts?: { _fromIpc?: boolean }) {
+        window.nekoActions?.input();
         // 重置退避级别
         S.proactiveChatBackoffLevel = 0;
         // 语音模式：用户说话了，重置无回复计数

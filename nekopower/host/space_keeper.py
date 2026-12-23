@@ -58,12 +58,13 @@ import re
 import shutil
 import sqlite3
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
 from nekopower.host import call_audit
 from nekopower.host.decision import TIER_ARCHIVE, TIER_CONSOLIDATE, TIER_REVIEW
+from nekopower.host.journal.fulltext import JOURNAL_DIR_NAME
 from nekopower.host.ledger import ACTIVE_STATUSES, CARD_FIELDS, ENDED_STATUSES, Commission, Ledger, LedgerEvent, Session
 from nekopower.host.paths import (
     DEFAULT_PROJECT,
@@ -88,6 +89,7 @@ from nekopower.host.space import (
     _shown,
     redact,
 )
+
 
 logger = logging.getLogger(__name__)
 
@@ -667,10 +669,10 @@ class SpaceKeeper:
     that is in use is not held. ``hold_files`` and ``release_files`` are
     the manager's too, and about a session: while its files are held for
     cleaning, no commission is started in it, and a session in use is not
-    held. ``forget_dsh_session`` removes what dsh kept of the session a
-    session directory belongs to (blocking;
-    ``DshInstallation.forget_session``): for a session that ran in dsh,
-    what was said is there and not in a transcript.
+    held. ``forget_runtime_session`` removes what an optional runtime kept
+    of the session a session directory belongs to (blocking;
+    ``ManagedRuntimeDriver.forget_session``): for a session that ran in
+    dsh, say, what was said is there and not in a transcript.
     """
 
     def __init__(
@@ -684,7 +686,8 @@ class SpaceKeeper:
         release_session: Callable[[str], None] | None = None,
         hold_files: Callable[[str], bool] | None = None,
         release_files: Callable[[str], None] | None = None,
-        forget_dsh_session: Callable[[Path], bool] | None = None,
+        written_out: Callable[[], Awaitable[None]] | None = None,
+        forget_runtime_session: Callable[[Path], bool] | None = None,
         reap_work_dirs: Callable[[float, dict[str, Any]], Any] | None = None,
         reap_worktrees: Callable[[float, dict[str, Any]], Any] | None = None,
         reap_governance: Callable[[], Any] | None = None,
@@ -703,7 +706,10 @@ class SpaceKeeper:
         self._release_session = release_session
         self._hold_files = hold_files
         self._release_files = release_files
-        self._forget_dsh_session = forget_dsh_session
+        # Waits for what was handed to be written into sessions' directories (the whole of
+        # long texts of their journals) to be written: nothing comes after the cleaning.
+        self._written_out = written_out
+        self._forget_runtime_session = forget_runtime_session
         self._reap_work_dirs = reap_work_dirs
         self._reap_worktrees = reap_worktrees
         self._reap_governance = reap_governance
@@ -2591,7 +2597,18 @@ class SpaceKeeper:
         except OSError:
             failed = True
             logger.warning("the system snapshot of an old session could not be removed", exc_info=True)
-        outputs = directory / _OUTPUTS_NAME
+        for kept_dir in (_OUTPUTS_NAME, JOURNAL_DIR_NAME):
+            outputs = directory / kept_dir
+            removed, failed, freed = SpaceKeeper._remove_kept_dir(outputs, measure_fn, removed, failed, freed)
+        if failed:
+            return _NOT_REMOVED, freed
+        return (_REMOVED if removed else _NOTHING), freed
+
+    @staticmethod
+    def _remove_kept_dir(
+        outputs: Path, measure_fn: Any, removed: bool, failed: bool, freed: int
+    ) -> tuple[bool, bool, int]:
+        """Remove a directory a session's record keeps beside its transcript (tool output, the whole of its journal's texts)."""
         try:
             if outputs.is_dir() and not outputs.is_symlink():
                 out_before = 0
@@ -2616,9 +2633,7 @@ class SpaceKeeper:
         except OSError:
             failed = True
             logger.warning("old tool output could not be removed", exc_info=True)
-        if failed:
-            return _NOT_REMOVED, freed
-        return (_REMOVED if removed else _NOTHING), freed
+        return removed, failed, freed
 
     @staticmethod
     def _clean_session(directory: Path, session_id: str) -> str:
@@ -2639,7 +2654,7 @@ class SpaceKeeper:
     ) -> tuple[str, int]:
         """Remove what was said in a session, returning ``(outcome, freed_bytes)``."""
         outcome, freed = self._clean_session_with_bytes(directory, session_id, measure_fn=measure_fn)
-        forget = self._forget_dsh_session
+        forget = self._forget_runtime_session
         if forget is None or not self._is_trusted_session_dir(directory, session_id):
             return outcome, freed
         try:
@@ -2658,7 +2673,7 @@ class SpaceKeeper:
         of dsh, which never removes it: the host does, here.
         """
         outcome = self._clean_session(directory, session_id)
-        forget = self._forget_dsh_session
+        forget = self._forget_runtime_session
         if forget is None or not self._is_trusted_session_dir(directory, session_id):
             return outcome
         try:
@@ -2697,6 +2712,10 @@ class SpaceKeeper:
             return _NOT_REMOVED, 0
         copies_freed = 0
         try:
+            if self._written_out is not None:
+                # Held: nothing more is handed over for it. What was handed over before is
+                # written first, and does not bring back what is removed below.
+                await self._written_out()
             current = await self._ledger.get_session(session_id)
             if current is None or current.status == "cleared" or current.last_active_at > until:
                 return _NOTHING, 0

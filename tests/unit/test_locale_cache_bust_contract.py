@@ -9,11 +9,11 @@ file, so i18next finds no entry and renders the raw token - "errors.SOMETHING"
 straight into the UI, which is exactly the class of bug the new keys were added
 to fix.
 
-What this module can and cannot enforce, stated plainly so nobody mistakes it
-for more than it is. A static test reads the working tree, and the working tree
-is entirely under the author's control, so no assertion here can force a human
-to bump a version they have decided not to bump. What it can do is remove every
-*silent* path to the bug:
+The signature covers locale key paths, including array indices. Editing only
+the wording of an existing translation leaves it unchanged. Authors who need
+those edits to reach cached clients immediately must bump LOCALE_VERSION too.
+
+The checks catch several ways a key change can leave clients with stale data.
 
   * change the locale key set and LOCALE_KEY_SIGNATURE goes red, which drags the
     author into this file and in front of the instruction to bump;
@@ -24,9 +24,8 @@ to bump a version they have decided not to bump. What it can do is remove every
   * drop the ?v= from a load site, or add a third load site without it, and the
     load-site assertion goes red.
 
-The hole left is an author who reads the failure message, refreshes the
-signature, and deliberately leaves the version alone. That is a decision rather
-than an oversight, and it is visible in the diff.
+An author can still refresh the signature without changing the version.
+Reviewers can spot that omission in the diff.
 
 A git-based ratchet ("locales changed versus merge-base, therefore
 LOCALE_VERSION must differ from merge-base") would close that hole, and it was
@@ -66,6 +65,12 @@ LOCALE_VERSION_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}-[a-z0-9][a-z0-9._-]*$")
 # When incrementing LOCALE_VERSION, append old value here.
 RETIRED_LOCALE_VERSIONS = frozenset(
     {
+        "2026-12-22-single-line-labels-leftover-text",
+        "2026-12-21-male-persona-character-terms-merge",
+        "2026-12-20-role-actions-card-panel-merge",
+        "2026-12-20-role-action-confirmations",
+        "2026-12-20-card-panel-follows-stored",
+        "2026-12-20-avatar-code-live-notices-merge",
         "2026-12-20-task-hud-live-notices",
         "2026-12-20-my-profile-avatar-long-code-merge",
         "2026-12-20-live-plaintext-notice",
@@ -942,6 +947,30 @@ RETIRED_LOCALE_VERSIONS = frozenset(
         "2026-12-19-avatar-crop-workshop-memory",
         "2026-12-20-bubble-text-setting",
         "2026-12-20-chat-sync-delete-avatar-crop-merge",
+        "2026-12-21-pinned-role-persona-merge",
+        "2026-12-21-long-translations-fit",
+        "2026-12-21-pinned-role-reselection",
+        "2026-12-21-male-persona-copy",
+        "2026-12-21-legacy-lanlan-terms",
+        "2026-12-21-duplex-asr",
+        "2026-12-21-duplex-character-merge",
+        "2026-12-21-duplex-persona-merge",
+        "2026-12-21-duplex-pinned-role-merge",
+        "2026-12-21-duplex-translations-merge",
+        "2026-12-21-pinned-role-translations-merge",
+        "2026-12-21-duplex-handoffs",
+        "2026-12-22-untranslated-model-manager-text",
+        "2026-12-22-model-manager-text-duplex-merge",
+        "2026-12-22-single-line-labels",
+        "2026-12-22-single-line-labels-merge",
+        "2026-12-22-leftover-chinese-text",
+        "2026-12-22-single-line-labels-leftover-text",
+        "2026-12-22-model-preview-settings-skipped",
+        "2026-12-22-model-preview-translations-merge",
+        "2026-12-22-model-save-timeout",
+        "2026-12-22-model-write-confirmation",
+        "2026-12-22-model-write-confirmation-labels-merge",
+        "2026-12-23-acp-work-limit-notice",
     }
 )
 
@@ -954,7 +983,7 @@ RETIRED_LOCALE_VERSIONS = frozenset(
 #
 # Arrays expand by index too, so appending badminton.lines.* dialogue also fails:
 # stale caches yield undefined, equivalent to missing keys.
-LOCALE_KEY_SIGNATURE = "f2eac1c987c42e9e165c441f87f6df0339c43bc18f0116ae784ca7b334595ddb"
+LOCALE_KEY_SIGNATURE = "1b9f6e0e84d22fb2aa3174865bb39f9348b85080ab6214c08a4befed4a12759a"
 
 
 _BUMP_INSTRUCTIONS = (

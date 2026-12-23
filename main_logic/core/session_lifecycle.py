@@ -20,7 +20,7 @@ from main_logic.session_state import (
 from ._shared import FRONTEND_START_SESSION_TIMEOUT_SECONDS, logger
 from .session_shutdown import SessionShutdownCoordinator
 from .session_records import (
-    MAX_LIVE_LLM_CONNECTIONS, ConnectionRecord, StartOperation, _start_context,
+    MAX_LIVE_LLM_CONNECTIONS, ConnectionRecord, StartOperation, _start_context, discard_buffered_inputs,
 )
 
 
@@ -31,8 +31,8 @@ class SessionOwnershipMixin:
             return state
         fallback = self.__dict__.get("_fallback_stage2_sm")
         if fallback is None:
-            lanlan_name = self.__dict__.get("lanlan_name") or ""
-            fallback = SessionStateMachine(lanlan_name=str(lanlan_name))
+            character_name = self.__dict__.get("lanlan_name") or ""
+            fallback = SessionStateMachine(lanlan_name=str(character_name))
             self.__dict__["_fallback_stage2_sm"] = fallback
         return fallback
 
@@ -125,8 +125,8 @@ class SessionOwnershipMixin:
             # Stage-2 values in _fallback_stage2_sm without ever re-opening
             # pre-state migration onto a future SessionStateMachine.
             if isinstance(prev_state, SessionStateMachine):
-                lanlan_name = self.__dict__.get("lanlan_name") or prev_state.lanlan_name
-                fallback = SessionStateMachine(lanlan_name=str(lanlan_name))
+                character_name = self.__dict__.get("lanlan_name") or prev_state.lanlan_name
+                fallback = SessionStateMachine(lanlan_name=str(character_name))
                 self._copy_stage2_state(prev_state, fallback)
                 self.__dict__["_fallback_stage2_sm"] = fallback
             if value is not None or was_bound:
@@ -140,8 +140,8 @@ class SessionOwnershipMixin:
     def state(self) -> None:
         prev_state = self.__dict__.pop("_state", None)
         if isinstance(prev_state, SessionStateMachine):
-            lanlan_name = self.__dict__.get("lanlan_name") or prev_state.lanlan_name
-            fallback = SessionStateMachine(lanlan_name=str(lanlan_name))
+            character_name = self.__dict__.get("lanlan_name") or prev_state.lanlan_name
+            fallback = SessionStateMachine(lanlan_name=str(character_name))
             self._copy_stage2_state(prev_state, fallback)
             self.__dict__["_fallback_stage2_sm"] = fallback
 
@@ -394,7 +394,13 @@ class SessionOwnershipMixin:
             input_mode, deadline, asyncio.current_task(),
             previous_session=getattr(self, "session", None),
         )
-        self._start_operation = operation
+        previous, self._start_operation = getattr(self, "_start_operation", None), operation
+        if input_mode == "audio":
+            # Never awaited: a slow settings read must not hold up a start or a stop.
+            operation.duplex_lookup = asyncio.create_task(self._expect_duplex(operation))
+        elif previous is not None:
+            # A window can still report trouble with that voice after text took over.
+            operation.duplex_expected = previous.uses_duplex
         operation.pending_inputs = tuple(self.pending_input_data)
         begin_manager_session_start(self, input_mode, count=1)
         self._notify_lifecycle_changed()
@@ -407,11 +413,20 @@ class SessionOwnershipMixin:
             notify_tts_state()
         return operation, _start_context.set(operation)
 
+    async def _expect_duplex(self, operation):
+        from .client_bootstrap import duplex_selected
+
+        try:
+            operation.duplex_expected = await duplex_selected(self)
+        except Exception as exc:
+            # Without an answer, windows follow the ordinary rules.
+            logger.warning("Voice model lookup failed (%s)", type(exc).__name__)
+
     async def _discard_start_reservation_inputs(self, operation):
         async with self.input_cache_lock:
             if self._start_operation is operation:
                 previous_ids = {id(item) for item in operation.pending_inputs}
-                self.pending_input_data[:] = [item for item in self.pending_input_data if id(item) in previous_ids]
+                discard_buffered_inputs(self.pending_input_data, discard_if=lambda item: id(item) not in previous_ids)
                 self._clear_pending_context_appends()
 
     def _consume_start_retirement_cancellation(self, error):
@@ -425,6 +440,10 @@ class SessionOwnershipMixin:
 
     def _finish_start_operation(self, operation, token):
         operation.finished.set()
+        # A failed start can finish before constructing any voice client.
+        operation.voice_target_ready.set()
+        if operation.duplex_lookup is not None:
+            operation.duplex_lookup.cancel()
         operation.previous_session = None
         if self._start_operation is operation:
             end_manager_session_start(self, reset_count=True)
@@ -529,6 +548,9 @@ class SessionOwnershipMixin:
 
     def _close_connection_record(self, record, *, initiating_task=None):
         record.retired = True
+        coordinator = self.__dict__.get("_reply_turn")
+        if coordinator is not None:
+            coordinator.retire_waiting_captions(closing=record.session)
         # A failed close leaves the physical state unknown and therefore keeps
         # capacity reserved. A later retirement attempt may retry the provider
         # close and release that slot only after a confirmed success.
@@ -712,6 +734,9 @@ class SessionOwnershipMixin:
         finally:
             if registered_here:
                 record.callbacks.discard(task)
+
+    def cancel_waiting_replacement(self, operation: StartOperation) -> None:
+        SessionShutdownCoordinator.for_manager(self).cancel_waiting_replacement(operation)
 
     def request_end_session(
         self, by_server=False, *, expected_session=None, reset_starting_count=True,

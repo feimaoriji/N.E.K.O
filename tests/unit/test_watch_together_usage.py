@@ -100,7 +100,7 @@ def live_role(monkeypatch):
     monkeypatch.setattr(composition, "install", lambda owner: None)
     pool = resources.InferenceBudget(max_concurrent=2)
     monkeypatch.setattr(resources, "inference_budget", pool)
-    manager = SimpleNamespace(lanlan_name="Cat", lanlan_basic_config={
+    manager = SimpleNamespace(lanlan_name="Cat", character_basic_config={
         "Cat": {"_reserved": {"character_uid": "c" * 32}},
     })
     owner = runtime.get_runtime(manager)
@@ -308,7 +308,7 @@ async def test_busy_pool_does_not_abort_timeline_or_change_disabled_live(live_ro
         run.receipts.append(_reply({"prompt_tokens": 4, "completion_tokens": 3}, '{"events":[]}'))
         assert await engine.llm([], job) == {"events": []}
         assert job["usage"]["total_tokens"] == 7
-        monkeypatch.delenv("NEKO_ROLE_RUNTIME")
+        monkeypatch.setenv("NEKO_ROLE_RUNTIME", "0")
         run.receipts.append(_reply({"prompt_tokens": 2, "completion_tokens": 5}))
         with llm_call_context("parent"):
             assert await run.compose() == ["Nice!"]
@@ -325,7 +325,7 @@ async def test_drawing_guess_and_viewing_yield_the_last_slot_to_a_question(live_
     from main_routers.game_router._drawing_guess_models import _request_persona_line
 
     run = live_role
-    artist = runtime.get_runtime(SimpleNamespace(lanlan_name="Yui", lanlan_basic_config={
+    artist = runtime.get_runtime(SimpleNamespace(lanlan_name="Yui", character_basic_config={
         "Yui": {"_reserved": {"character_uid": "a" * 32}},
     }))
     role = artist.kernel.role_id

@@ -16,21 +16,49 @@
 import asyncio
 from collections.abc import Iterator
 from contextlib import contextmanager
+from contextvars import ContextVar
+from itertools import takewhile
 from typing import Any, Optional
 
 from ._shared import logger
+from .callback_render import has_split_tail, mark_split_tail, split_callbacks_by_instruction_budget
 from .callback_voice import VoiceCallbackAttempt
+
+
+# How long the rest of a voice batch waits for the first part to become audible.
+# Speech can start well after the provider finished the reply, or never, when
+# the reply had no audio or the browser is gone.
+_VOICE_TAIL_AUDIO_WAIT_S = 12.0
+
+# Set by every wake-up from inside the core. Only a page that connects or calls
+# her back from a goodbye, which triggers delivery directly, may open a session
+# for the rest of a split batch.
+_woken_internally: ContextVar[bool] = ContextVar("callback_woken_internally", default=False)
 
 
 class CallbackDelivery:
     """Share the manager's live queues across voice, text and passive delivery."""
 
-    __slots__ = ("_host", "_takeover_wait", "_text_claimed")
+    __slots__ = (
+        "_host", "_takeover_wait", "_text_claimed", "_tail_since", "_tail_timer", "_not_asked",
+        "_voice_tail", "_voice_tail_idle_since", "_voice_tail_timer",
+    )
 
     def __init__(self, host: Any) -> None:
         self._host = host
         self._takeover_wait: tuple[asyncio.AbstractEventLoop, set[str]] | None = None
         self._text_claimed = False
+        # Since when the rest of a batch split over several text turns is queued.
+        self._tail_since: float | None = None
+        self._tail_timer: asyncio.TimerHandle | None = None
+        # The current text turn stopped because someone else took it over.
+        self._not_asked = False
+        # (when the part before it was sent, delivery ids) of the rest of a
+        # voice batch. Those cues never left the queue.
+        self._voice_tail: tuple[float, frozenset] | None = None
+        # When the reply to that part was first seen complete.
+        self._voice_tail_idle_since: float | None = None
+        self._voice_tail_timer: asyncio.TimerHandle | None = None
 
     def submit_proactive_callback(
         self,
@@ -112,25 +140,51 @@ class CallbackDelivery:
             if consumed:
                 callback["_task_outcome_sink_owned"] = True
                 return
-        # Mark older queued cues for the exact same commission as superseded ONLY
-        # when the incoming callback also carries a replacement companion card.
-        if _key and bridge.ProactiveMixin._callback_has_task_outcome(callback):
+        has_card = bridge.ProactiveMixin._callback_has_task_outcome(callback)
+        replaced_cue = None
+        if _key and has_card:
             for queued_cue in getattr(host.proactive_manager, "_queue", ()) or ():
                 old_cb = getattr(queued_cue, "callback", None)
                 if (
                     getattr(queued_cue, "coalesce_key", None) == _key
                     and bridge.ProactiveMixin._is_same_commission_card_replacement(old_cb, callback)
                 ):
-                    old_cb["_task_outcome_superseded"] = True
+                    replaced_cue = queued_cue
+                    break
+        bridge.ProactiveDeliveryCoordinator.for_manager(host).bind_callback_action(callback)
+        action = callback.get(bridge.CALLBACK_ACTION_KEY)
+        options = {}
+        if (
+            has_card and not callback.get("_task_outcome_committed")
+            and action is not None and action.scope == "role"
+        ):
+            # A role result outlives the pacing TTL. Give just its card a
+            # one-shot fallback without settling the speech acknowledgement.
+            options["on_wait_timeout"] = lambda: self._recover_waiting_card(callback)
         evicted_keys = host.proactive_manager.submit(
-            callback, priority=priority, coalesce_key=coalesce_key
+            callback, priority=priority, coalesce_key=coalesce_key, **options
         )
+        # An already-expired replacement leaves the original in the queue.
+        if replaced_cue is not None and replaced_cue not in host.proactive_manager._queue:
+            replaced_cue.callback["_task_outcome_superseded"] = True
         # The manager coalesces on submit, so an over-budget eviction can drop
         # the very cue that just displaced an older same-key one. Without this
         # the key's recorded seq still points at the evicted cue and retracts
         # the survivor too, losing both.
         for evicted_key in (evicted_keys or ()):
             host._recompute_coalesce_latest(evicted_key)
+
+    def _recover_waiting_card(self, callback: dict) -> None:
+        """Use normal card commit, supersession and reconnect handling while speech waits."""
+        from . import proactive as bridge
+
+        host = self._host
+        action = callback[bridge.CALLBACK_ACTION_KEY]
+        if (action.owner is not None and action.owner.manager is not host) or not action.current():
+            return
+        if bridge.ProactiveMixin._is_task_outcome_superseded_by_newer_card(host, callback):
+            callback["_task_outcome_superseded"] = True
+        bridge.ProactiveMixin._schedule_callback_task_outcome_commit(host, callback, mode="auto")
 
     def _watch_task_outcome_ack(self, callback: dict) -> None:
         """Observe a companion card once, even if a sink resolves it during submit."""
@@ -276,7 +330,7 @@ class CallbackDelivery:
         # path (manager release / reconnect redelivery / turn-end retry),
         # instead of streaming into a possibly-None / about-to-be-swapped
         # session at release time (Codex P2).
-        await host.trigger_agent_callbacks()
+        await self._trigger_internally()
 
     @staticmethod
     def _delivery_ids(callbacks: list) -> set:
@@ -301,15 +355,30 @@ class CallbackDelivery:
         survivors = host.filter_deliverable_callbacks(callbacks)
         host.pending_agent_callbacks.extend(survivors)
 
-    def _active_proactive_callbacks(self) -> list:
+    def _defer_for_input(self, callbacks: list) -> bool:
+        """Onset can precede a transcript and may produce no response.done."""
+        from . import proactive as bridge
+
+        host = self._host
+        if not bridge.ProactiveDeliveryCoordinator.for_manager(host).callback_input_busy(callbacks):
+            return False
+        self.schedule_retry(callbacks, max(0.5, host.proactive_manager.min_gap_s))
+        return True
+
+    def _active_proactive_callbacks(self, callbacks: list | None = None) -> list:
         from . import proactive as bridge
 
         # Passive cues are reserved for a natural turn, including after a retry.
         return [
-            cb for cb in self._host.pending_agent_callbacks
+            cb for cb in (self._host.pending_agent_callbacks if callbacks is None else callbacks)
             if cb.get("delivery_mode") != "passive"
             and not cb.get(bridge.DELIVERY_RETRACTED_KEY)
         ]
+
+    def only_split_tail(self, callbacks: list) -> bool:
+        """Whether nothing but the rest of a split batch is left to say here."""
+        active = self._active_proactive_callbacks(callbacks)
+        return bool(active) and all(has_split_tail([cb]) for cb in active)
 
     async def trigger_agent_callbacks(self) -> bool:
         """Only text uses the state machine claim. Voice serializes with nudges."""
@@ -335,9 +404,151 @@ class CallbackDelivery:
                 host.lanlan_name, len(host.pending_agent_callbacks),
             )
             return False
+        if self._defer_for_input(proactive_cbs):
+            return False
         if isinstance(host.session, bridge.OmniRealtimeClient):
             return await self._deliver_voice_callbacks()
+        if self._tail_since is not None and not has_split_tail(proactive_cbs):
+            # The rest expired or was withdrawn. Other notices do not wait for it.
+            self._tail_since = None
+        if self._tail_since is not None:
+            if (
+                host.state.phase is not bridge.ProactivePhase.IDLE
+                or bridge.session_reply_in_progress(host.session)
+            ):
+                # Someone else talks now. The wait for the audio starts over
+                # once that reply is complete, as it does in a voice session.
+                self._tail_since = bridge.time.monotonic()
+            # A new speech id drops the audio TTS still owes for the last one.
+            # Give up on that after a while: a broken worker never says it is done.
+            generating = (
+                host._is_tts_generating()
+                and bridge.time.monotonic() - self._tail_since < host._VOICE_PLAYBACK_STALE_S
+            )
+            if generating or host._is_voice_playing():
+                # Do not talk over the first part of the batch. voice_play_end
+                # wakes this too, but a browser that is gone never sends it.
+                self._retry_tail()
+                return False
+            # A wake-up left over from an earlier part can come at any time.
+            gap = host.proactive_manager.gap_remaining_s
+            if gap > 0:
+                self._arm_tail(gap)
+                return False
         return await self._claim_text_callbacks(proactive_cbs)
+
+    def _retry_tail(self) -> None:
+        self._arm_tail(max(0.5, self._host.proactive_manager.min_gap_s))
+
+    def _arm_tail(self, delay: float) -> None:
+        if self._tail_timer is not None:
+            self._tail_timer.cancel()
+        self._tail_timer = self._host._schedule_proactive_retry(delay)
+
+    def schedule_retry(self, callbacks: list, delay: float) -> None:
+        """Look at the queue again later. With the rest of a split batch in it,
+        one timer is enough however many events ask."""
+        if has_split_tail(callbacks):
+            self._arm_tail(delay)
+        else:
+            self._host._schedule_proactive_retry(delay)
+
+    def wake(self) -> None:
+        """Look at the queue, unless that would open a session just for leftovers.
+
+        A timer decides only when it fires: meanwhile the session may have closed
+        and an ordinary notice may have joined the rest of a split batch. That
+        rest waits for the next session, which looks at the queue when it starts.
+        """
+        host = self._host
+        host._purge_undeliverable_callbacks()
+        if host.session is None and self.only_split_tail(host.pending_agent_callbacks):
+            return
+        host._fire_task(self._trigger_internally())
+
+    async def _trigger_internally(self) -> None:
+        token = _woken_internally.set(True)
+        try:
+            await self._host.trigger_agent_callbacks()
+        finally:
+            _woken_internally.reset(token)
+
+    def forget_tails(self) -> None:
+        """The part before the rest belongs to a session that is over. Timers stay:
+        an ordinary notice may be waiting for the same one."""
+        self._tail_since = None
+        self._voice_tail = None
+
+    def defer_voice_tail(self, callbacks: list, sent_at: float) -> None:
+        """Hold the cues a voice inject had no room for until she has said it."""
+        self.forget_voice_tail()
+        if callbacks:
+            self._voice_tail = (sent_at, frozenset(self._delivery_ids(callbacks)))
+            self._voice_tail_idle_since = None
+            # response.done and voice_play_end look at the queue as well, but
+            # neither is certain to arrive.
+            self._wake_voice_tail()
+
+    def forget_voice_tail(self) -> None:
+        """Leave whatever is still queued to the ordinary wake-ups."""
+        self._voice_tail = None
+        timer, self._voice_tail_timer = self._voice_tail_timer, None
+        if timer is not None:
+            timer.cancel()
+
+    def ahead_of_voice_tail(self, extras: list) -> list:
+        """The mirrors a new session may carry: what came after the tail waits behind it."""
+        return list(takewhile(lambda extra: not self.is_voice_tail(extra), extras))
+
+    def is_voice_tail(self, extra: Any) -> bool:
+        """Whether this mirror belongs to a cue the next voice inject will carry."""
+        return (
+            self._voice_tail is not None and isinstance(extra, dict)
+            and extra.get("_callback_delivery_id") in self._voice_tail[1]
+        )
+
+    def _wake_voice_tail(self, delay: float | None = None) -> None:
+        # One timer however many events find her busy: each would otherwise
+        # start a retry chain of its own.
+        if self._voice_tail_timer is not None:
+            return
+        host = self._host
+        if delay is None:
+            delay = max(0.5, host.proactive_manager.min_gap_s)
+
+        def wake() -> None:
+            self._voice_tail_timer = None
+            self.wake()
+
+        self._voice_tail_timer = asyncio.get_running_loop().call_later(delay, wake)
+
+    def _voice_tail_must_wait(self) -> bool:
+        """Whether the part before the tail has yet to be heard to its end."""
+        from . import proactive as bridge
+
+        if self._voice_tail is None:
+            return False
+        host = self._host
+        sent_at = self._voice_tail[0]
+        now = bridge.time.monotonic()
+        if self._voice_tail_idle_since is None:
+            self._voice_tail_idle_since = now
+        idle = now - self._voice_tail_idle_since
+        # The caller has checked that nothing plays now. Without a start since
+        # the inject, its audio is still on the way: response.done comes before
+        # that whenever a separate TTS voices the reply. While that TTS says it
+        # owes audio, wait as long as a text turn does.
+        if (
+            getattr(host, "_voice_playback_started_ts", 0.0) <= sent_at
+            and idle < _VOICE_TAIL_AUDIO_WAIT_S
+        ) or (host._is_tts_generating() and idle < host._VOICE_PLAYBACK_STALE_S):
+            self._wake_voice_tail()
+            return True
+        gap = host.proactive_manager.gap_remaining_s
+        if gap > 0:
+            self._wake_voice_tail(gap)
+            return True
+        return False
 
     def _output_blocked(self, *, text_snapshot: list | None = None) -> bool:
         """Keep callbacks queued while ordinary output is muted."""
@@ -353,12 +564,18 @@ class CallbackDelivery:
         if text_snapshot is not None:
             # The text claim checked out these cues. Restore the whole batch
             # before collecting wake IDs or committing cards for silence.
-            overflow = getattr(host, "_proactive_image_overflow", None)
+            overflow = getattr(host, "_proactive_turn_overflow", None)
             if overflow:
                 text_snapshot.extend(overflow)
-                host._proactive_image_overflow = []
+                host._proactive_turn_overflow = []
+            # The sweep at voice start cannot see a topic hook checked out here.
+            host._retract_unavailable_topic_hook_snapshots(text_snapshot)
             survivors = self._current_callbacks(text_snapshot)
-            host.pending_agent_callbacks.extend(survivors)
+            if overflow or has_split_tail(survivors):
+                # As after a failed split turn: ahead of what arrived meanwhile.
+                host.pending_agent_callbacks[:0] = survivors
+            else:
+                host.pending_agent_callbacks.extend(survivors)
             text_snapshot.clear()
             host.proactive_manager.release_inflight_noop()
         if silent:
@@ -406,10 +623,11 @@ class CallbackDelivery:
         self._takeover_wait = None
         if host.is_goodbye_silent():
             return
-        if not waiting.isdisjoint(self._delivery_ids(self._active_proactive_callbacks())):
+        active = self._active_proactive_callbacks()
+        if not waiting.isdisjoint(self._delivery_ids(active)):
             # The normal trigger rechecks expiry, ownership and playback after
             # the gap. No timer runs while a controller holds the session.
-            host._schedule_proactive_retry(host.proactive_manager.min_gap_s)
+            self.schedule_retry(active, host.proactive_manager.min_gap_s)
 
     async def _deliver_voice_callbacks(self) -> bool:
         """Re-read the session and queue after waiting, then hold the lock through pruning."""
@@ -424,7 +642,7 @@ class CallbackDelivery:
             # injected+pruned these cbs while we waited on the lock.
             host._purge_undeliverable_callbacks()
             proactive_cbs = self._active_proactive_callbacks()
-            if not proactive_cbs:
+            if not proactive_cbs or self._defer_for_input(proactive_cbs):
                 return False
             if getattr(voice_sess, "supports_callback_media", True) is False:
                 # Keep each unsupported image and its text together for a
@@ -439,6 +657,10 @@ class CallbackDelivery:
                     if not proactive_cbs:
                         host.proactive_manager.release_inflight_noop()
                         return False
+            if self._voice_tail is not None and self._voice_tail[1].isdisjoint(self._delivery_ids(proactive_cbs)):
+                # The rest expired, was withdrawn or replaced. Other notices do
+                # not wait for the part before it.
+                self.forget_voice_tail()
             # Playback-aware gate: ``_voice_playback_active`` is True
             # between the FRONTEND's voice_play_start and voice_play_end,
             # i.e. while buffered audio is still AUDIBLY playing — which
@@ -466,16 +688,23 @@ class CallbackDelivery:
                     host._voice_playback_active,
                     len(proactive_cbs),
                 )
+                if self._voice_tail is not None:
+                    # The wait for its audio starts once the reply is complete.
+                    self._voice_tail_idle_since = None
                 if recent_activity_remaining > 0.0:
                     # Recent PCM can arrive without ever producing
                     # response.done / voice_play_end (noise, partial ASR,
                     # cancelled turn). The callback has already left the
                     # pacing manager, so arm its own wake-up at the exact
                     # activity-window boundary instead of waiting forever.
-                    host._schedule_proactive_retry(
-                        recent_activity_remaining
-                    )
+                    self.schedule_retry(proactive_cbs, recent_activity_remaining)
+                elif self._voice_tail is not None:
+                    self._wake_voice_tail()
                 return False
+            if self._voice_tail_must_wait():
+                return False
+            # From here this attempt decides what is left over.
+            self.forget_voice_tail()
 
             return await VoiceCallbackAttempt(self, voice_sess, proactive_cbs).deliver()
 
@@ -492,6 +721,10 @@ class CallbackDelivery:
                 "[%s] trigger_agent_callbacks: SM denied claim (phase=%s), re-queuing",
                 host.lanlan_name, host.state.phase.value,
             )
+            if self._tail_since is not None:
+                # This was its only wake-up. Whoever holds the turn may not
+                # look at the queue when done.
+                self._retry_tail()
             return False
 
         # A takeover can end while we are still retracting a visible hint.
@@ -508,7 +741,10 @@ class CallbackDelivery:
 
         host = self._host
         callbacks_snapshot = host.filter_deliverable_callbacks(callbacks_snapshot)
-        if not callbacks_snapshot or self._output_blocked():
+        # Checked again right before a session could be opened: it may have closed,
+        # or the ordinary notice may be gone, since the wake-up.
+        leftovers = _woken_internally.get() and host.session is None and self.only_split_tail(callbacks_snapshot)
+        if not callbacks_snapshot or leftovers or self._output_blocked():
             await host.state.fire(bridge.SessionEvent.PROACTIVE_DONE)
             host.proactive_manager.release_inflight_noop()
             return False
@@ -522,11 +758,14 @@ class CallbackDelivery:
         ]
 
         delivered = False
-        # Image-budget overflow parked by _deliver_agent_callbacks_text. It is
+        # What one turn cannot carry, parked by _fit_text_turn. It is
         # re-queued in the finally below rather than at the split, so it lands
         # AFTER the exception path restores callbacks_snapshot and the queue
         # keeps the order the cues arrived in.
-        host._proactive_image_overflow = []
+        host._proactive_turn_overflow = []
+        resuming_tail = has_split_tail(callbacks_snapshot)
+        self._tail_since = None
+        self._not_asked = False
         try:
             auto_start = not isinstance(host.session, bridge.OmniOfflineClient)
             if auto_start:
@@ -553,24 +792,63 @@ class CallbackDelivery:
                 raise
         finally:
             # Runs after the except-path restore above, so the deferred tail
-            # lands behind the prefix it was split from either way.
-            _overflow = getattr(host, "_proactive_image_overflow", None)
-            if _overflow:
-                host.pending_agent_callbacks.extend(_overflow)
-            host._proactive_image_overflow = []
+            # lands behind the prefix it was split from, if that went back too.
+            # Both are older than what arrived meanwhile: a steady stream of
+            # new cues must not keep pushing them back.
+            _overflow = getattr(host, "_proactive_turn_overflow", None) or []
+            _restored = [cb for cb in host.pending_agent_callbacks if id(cb) in snapshot_ids]
+            if _overflow or resuming_tail:
+                # The sweep at voice start cannot see a topic hook parked here.
+                host._retract_unavailable_topic_hook_snapshots(_overflow)
+                host.pending_agent_callbacks = _restored + _overflow + [
+                    cb for cb in host.pending_agent_callbacks if id(cb) not in snapshot_ids
+                ]
+            host._proactive_turn_overflow = []
+            # A prefix that went back to the queue brings its own wake-up or
+            # waits for the next event. The tail waits with it: a retry here
+            # would ask a failing provider again every few seconds. Losing the
+            # turn is no failure, and the user's turn may end without a reply
+            # that would look at the queue. Neither is a prompt held back here
+            # because one of its cues was withdrawn: nobody was asked.
+            if _restored:
+                _wake_tail = (bool(_overflow) or resuming_tail) and (
+                    self._not_asked or host.state.is_proactive_preempted()
+                )
+            else:
+                _wake_tail = bool(_overflow)
+            # Closed meanwhile: do not open a session just for the leftovers.
+            _wake_tail = _wake_tail and host.session is not None
+            if _wake_tail:
+                self._tail_since = bridge.time.monotonic()
             await host.state.fire(bridge.SessionEvent.PROACTIVE_DONE)
-            if _overflow:
+            if _wake_tail:
                 # Nothing else re-drives a deferred tail on the TEXT path: the
                 # manager's queue is already empty and, unlike voice, no
                 # response.done / voice_play_end arrives to re-fire trigger. So
                 # the ninth cue of a nine-image batch would sit until some
                 # unrelated event happened along. Armed AFTER PROACTIVE_DONE so
                 # the retry is not denied by our own still-held claim (Codex P2).
-                host._schedule_proactive_retry(host.proactive_manager.min_gap_s)
+                self._arm_tail(host.proactive_manager.min_gap_s)
         if delivered:
             for cb in callbacks_snapshot:
                 bridge.resolve_callback_delivery_ack(cb, True)
         return delivered
+
+    def _defer_text(self, snapshot: list, *, before_output: bool = False) -> None:
+        """Restore only live cues without resolving an owed delivery as failed."""
+        host = self._host
+        if self._output_blocked(text_snapshot=snapshot):
+            return  # Takeover owns the wake, silence waits for ordinary input.
+        survivors = self._current_callbacks(snapshot)
+        host.pending_agent_callbacks.extend(survivors)
+        parked = getattr(host, "_proactive_turn_overflow", None) or []
+        snapshot.clear()
+        if before_output:
+            host.proactive_manager.release_inflight_noop()
+        # The user took over before anything was said, so the rest is owed again.
+        self._not_asked = True
+        if survivors:
+            self.schedule_retry(survivors + parked, max(0.5, host.proactive_manager.min_gap_s))
 
     async def _stop_if_preempted(
         self, callbacks_snapshot: list, proactive_sid: str, *, stage: str, cancel_hint: bool = False,
@@ -593,7 +871,51 @@ class CallbackDelivery:
         host.pending_agent_callbacks.extend(callbacks_snapshot)
         callbacks_snapshot.clear()
         host.proactive_manager.release_inflight_noop()
+        self._not_asked = True
         return True
+
+    def _render_text_batch(self, callbacks: list, *, truncate: bool = True) -> tuple[Any, str]:
+        """Return the tools a text turn on exactly this batch may use, and its prompt."""
+        from . import proactive as bridge
+
+        host = self._host
+        # Preserve the full language code until callback rendering.
+        _lang = bridge.normalize_language_code(host.user_language, format='full')
+        tool_scope = bridge.push_scope(callbacks, getattr(host, "tool_registry", None))
+        return tool_scope, bridge._build_callback_instruction(
+            callbacks,
+            lang=_lang,
+            character_name=host.lanlan_name,
+            master_name=host.master_name,
+            passive=False,
+            spoken=bridge.ProactiveMixin._is_spoken_callback_delivery(host),
+            tool_scope=tool_scope.kind,
+            truncate=truncate,
+        )
+
+    def _fit_text_turn(self, callbacks: list) -> list:
+        """Keep the oldest cues one turn can carry whole and park the rest.
+
+        Only what is kept gets acknowledged. Whatever the prompt's own limit cut
+        off afterwards would count as delivered without her ever seeing it.
+        """
+        from . import proactive as bridge
+
+        host = self._host
+        taken, over_images = bridge.split_callbacks_by_image_budget(callbacks)
+        taken, over_text = split_callbacks_by_instruction_budget(
+            taken, lambda batch, truncate: self._render_text_batch(batch, truncate=truncate)[1],
+        )
+        overflow = over_text + over_images
+        if overflow:
+            mark_split_tail(overflow)
+            # Restored after the prefix on failure, preserving FIFO order.
+            host._proactive_turn_overflow = overflow + (getattr(host, "_proactive_turn_overflow", None) or [])
+            logger.info(
+                "[%s] proactive turn budget: delivering %d cb(s), deferring %d (text) + %d (images) to the next turn",
+                host.lanlan_name, len(taken), len(over_text), len(over_images),
+            )
+        return taken
 
     async def _deliver_agent_callbacks_text(self, callbacks_snapshot: list) -> bool:
         """Hold the proactive write lock from speech-id claim through text publication."""
@@ -657,6 +979,9 @@ class CallbackDelivery:
                 isinstance(cb, dict) and cb.get("channel") == "topic_hook"
                 for cb in active_callbacks
             ):
+                if bridge.ProactiveDeliveryCoordinator.for_manager(host).callback_input_busy(active_callbacks):
+                    self._defer_text(callbacks_snapshot, before_output=True)
+                    return False
                 topic_hint_sent = await host.send_topic_hint(turn_id=proactive_sid)
                 if await self._stop_if_preempted(
                     callbacks_snapshot, proactive_sid, stage="during topic hint send", cancel_hint=topic_hint_sent,
@@ -671,19 +996,8 @@ class CallbackDelivery:
                 active_callbacks
             )
             # Split before checking the teaser: a topic hook can be deferred
-            # to the next image budget even if it remains otherwise eligible.
-            active_callbacks, _image_overflow = bridge.split_callbacks_by_image_budget(
-                active_callbacks
-            )
-            if _image_overflow:
-                # Restore this tail after the prefix on failure, preserving FIFO order.
-                host._proactive_image_overflow = list(_image_overflow)
-                logger.info(
-                    "[%s] proactive image budget: delivering %d cb(s), deferring %d to the next turn",
-                    host.lanlan_name,
-                    len(active_callbacks),
-                    len(_image_overflow),
-                )
+            # to the next turn's budget even if it remains otherwise eligible.
+            active_callbacks = self._fit_text_turn(active_callbacks)
             callbacks_snapshot[:] = active_callbacks
             if topic_hint_sent and not any(
                 isinstance(cb, dict) and cb.get("channel") == "topic_hook"
@@ -693,8 +1007,9 @@ class CallbackDelivery:
                 topic_hint_sent = False
                 # No topic hook survived the split. The cancellation write
                 # still yielded, so recheck expiry for the other callbacks.
-                active_callbacks = host.filter_deliverable_callbacks(
-                    active_callbacks
+                # Fewer callbacks can get another header, so fit them again.
+                active_callbacks = self._fit_text_turn(
+                    host.filter_deliverable_callbacks(active_callbacks)
                 )
                 callbacks_snapshot[:] = active_callbacks
                 if await self._stop_if_preempted(
@@ -768,18 +1083,14 @@ class CallbackDelivery:
         for _cb in active_callbacks:
             if isinstance(_cb, dict):
                 _proactive_images.extend(_cb.get("media_images") or [])
-        # Preserve the full language code until callback rendering.
-        _lang = bridge.normalize_language_code(host.user_language, format='full')
-        tool_scope = bridge.push_scope(active_callbacks, getattr(host, "tool_registry", None))
-        instruction = bridge._build_callback_instruction(
-            active_callbacks,
-            lang=_lang,
-            lanlan_name=host.lanlan_name,
-            master_name=host.master_name,
-            passive=False,
-            spoken=bridge.ProactiveMixin._is_spoken_callback_delivery(host),
-            tool_scope=tool_scope.kind,
-        )
+        tool_scope, instruction = self._render_text_batch(active_callbacks)
+        coordinator = bridge.ProactiveDeliveryCoordinator.for_manager(host)
+        action = coordinator.callback_attempt(active_callbacks)
+        if action is not None and (coordinator.callback_input_busy(active_callbacks) or not action.claim()):
+            if topic_hint_sent:
+                await host.send_cancel_topic_hint(turn_id=proactive_sid)
+            self._defer_text(callbacks_snapshot, before_output=True)
+            return False
         ack_resolved = False
         # Whether visible text came out. A callback whose tool call ran
         # with nothing said is still delivered (its side effect happened),
@@ -806,34 +1117,55 @@ class CallbackDelivery:
 
         from main_logic.toolkit.turn_check import bind_grant
 
-        def _report_can_send() -> bool:
-            # The combined instruction cannot lose a single stale report.
-            # Reject it before dispatch and let the usual receipt path run.
-            host._retract_unavailable_topic_hook_snapshots(active_callbacks)
-            return all(not cb.get(bridge.DELIVERY_RETRACTED_KEY) for cb in active_callbacks)
+        deferred = False
 
-        def _push_can_send() -> bool:
-            # Asked before each attempt, and not between the rounds of one:
-            # once a tool ran, the turn finishes what it began.
-            # A turn whose calls were dropped may ask again: not with a push that
-            # expired or was superseded while the first answer streamed.
-            return len(self._current_callbacks(active_callbacks)) == len(active_callbacks)
+        def _can_speak() -> bool:
+            nonlocal deferred
+            if action is not None and (
+                host._takeover_active or host.is_goodbye_silent() or not action.can_speak()
+            ):
+                deferred = True
+            return not deferred
 
+        def _before_request() -> bool:
+            admitted = _still_current()
+            self._not_asked = not admitted
+            return admitted
+
+        def _still_current() -> bool:
+            nonlocal deferred
+            if not _can_speak():
+                return False
+            if speech_only:
+                host._retract_unavailable_topic_hook_snapshots(active_callbacks)
+                if action is None:
+                    return all(not cb.get(bridge.DELIVERY_RETRACTED_KEY) for cb in active_callbacks)
+            # A rendered prompt cannot drop a single stale member. Recheck
+            # before each attempt, never between rounds after a tool ran.
+            if len(self._current_callbacks(active_callbacks)) != len(active_callbacks):
+                deferred = action is not None
+                return False
+            return True
+
+        delivered = False
         with self._text_output(active_callbacks, proactive_sid):
-            if not speech_only:
-                bind_grant(host, active_callbacks, proactive_sid, instruction=instruction)
             try:
+                if action is not None:
+                    host._proactive_publish_guard = (proactive_sid, _can_speak)
+                if not speech_only:
+                    bind_grant(host, active_callbacks, proactive_sid, instruction=instruction)
                 delivered = await host.session.prompt_ephemeral(
                     instruction,
                     images=_proactive_images or None,
                     on_committed=lambda: _resolve_text_delivery_ack(True),
                     on_committed_text=_mark_text_committed,
-                    **({"allow_tools": False, "_before_request": _report_can_send} if speech_only else {}),
+                    **({"allow_tools": False} if speech_only else {}),
                     **({
                         "may_call": tool_scope.may_call,
                         "lookup_tools": tool_scope.lookups,
-                        "_before_request": _push_can_send,
                     } if tool_scope.may_call is not None else {}),
+                    **({"_before_request": _before_request}
+                       if action is not None or speech_only or tool_scope.may_call is not None else {}),
                 )
             except bridge.asyncio.CancelledError:
                 # If prompt_ephemeral already acknowledged delivery before
@@ -879,6 +1211,10 @@ class CallbackDelivery:
                         expected_generation=text_outcome_gen,
                     )
                     raise
+            finally:
+                if action is not None:
+                    host._proactive_publish_guard = None
+                    action.finish("done" if delivered or ack_resolved else "failed")
         logger.debug("[%s] trigger_agent_callbacks: prompt_ephemeral delivered=%s", host.lanlan_name, delivered)
         if delivered or ack_resolved:
             _resolve_text_delivery_ack(True)
@@ -902,7 +1238,8 @@ class CallbackDelivery:
                 self._drop_paired_extras(delivered_ids)
             return True
         else:
-            _resolve_text_delivery_ack(False)
+            if not deferred:
+                _resolve_text_delivery_ack(False)
             await host._acommit_callbacks_task_outcomes(
                 active_callbacks,
                 mode="standalone",
@@ -913,5 +1250,8 @@ class CallbackDelivery:
             # send its own fresh teaser).
             if topic_hint_sent:
                 await host.send_cancel_topic_hint(turn_id=proactive_sid)
-            self._requeue_text_callbacks(active_callbacks)
+            if deferred:
+                self._defer_text(callbacks_snapshot)
+            else:
+                self._requeue_text_callbacks(active_callbacks)
             return False

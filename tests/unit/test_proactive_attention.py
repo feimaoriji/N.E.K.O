@@ -15,7 +15,7 @@ from main_logic.session_state import SessionStateMachine
 
 def _manager(name="Yui", key="a"):
     return SimpleNamespace(
-        lanlan_name=name, lanlan_basic_config={name: {"_reserved": {"character_uid": key * 32}}},
+        lanlan_name=name, character_basic_config={name: {"_reserved": {"character_uid": key * 32}}},
         state=SessionStateMachine(name), is_active=False,
         last_user_engagement_time=None, last_user_message_time=None, current_speech_id="s",
         user_language="en", _user_language_explicit=False, _conversation_render_language=None,
@@ -32,9 +32,19 @@ def pool(monkeypatch):
     return budget
 
 
+def test_default_opening_tracks_its_role_and_turn(pool, monkeypatch):
+    monkeypatch.delenv("NEKO_ROLE_RUNTIME")
+    mgr = _manager()
+    opening = Opportunity.capture(mgr)
+    assert opening is not None and opening.owner is runtime.get_runtime(mgr)
+    assert opening.current()
+    runtime.interrupt(mgr)
+    assert not opening.current()
+
+
 @pytest.mark.parametrize("pending", [False, True])
 def test_disabled_opening_does_not_create_a_role_or_read_work(monkeypatch, pending):
-    monkeypatch.delenv("NEKO_ROLE_RUNTIME", raising=False)
+    monkeypatch.setenv("NEKO_ROLE_RUNTIME", "0")
     mgr = _manager()
     mgr._reload_pending = pending
     assert Opportunity.capture(mgr) is None
@@ -185,7 +195,7 @@ async def test_phase_one_reserves_only_the_actual_call(pool, monkeypatch, cause)
 
     async def run():
         return await generation._llm_call_with_retry(
-            dispatch=dispatch, model_config=None, proactive_lang="en", lanlan_name="Yui",
+            dispatch=dispatch, model_config=None, proactive_lang="en", character_name="Yui",
             system_prompt="Synthetic", label="test",
         )
 
@@ -243,7 +253,7 @@ async def test_stream_skips_busy_or_stale_opening_without_user_preemption(pool, 
     monkeypatch.setattr(generation, "should_use_messenger_proactive", lambda *args, **kwargs: False)
     result = await generation._run_phase2_generation(
         dispatch=dispatch, round_is_current=dispatch.current, mgr=mgr, proactive_sid="s",
-        model_config=SimpleNamespace(conversation_model="synthetic", vision_model="", image_choice=None), lanlan_name="Yui",
+        model_config=SimpleNamespace(conversation_model="synthetic", vision_model="", image_choice=None), character_name="Yui",
         proactive_lang="en", master_name="Local", system_prompt="test", dynamic_context="",
         screenshot_b64=None, focus_thinking=False, expects_source_tag=True, active_channels=[],
         selected_music_link=None, selected_meme_link=None, music_content=None, meme_content=None,
@@ -343,7 +353,7 @@ async def test_messenger_respects_shared_slot_and_releases_before_fallback(pool,
         on_model_reply=model_reply,
         dispatch=dispatch, round_is_current=dispatch.current if dispatch else None, mgr=mgr, proactive_sid="s",
         model_config=SimpleNamespace(conversation_model="synthetic", vision_model="", image_choice=None),
-        lanlan_name="Yui", proactive_lang="en", master_name="Local", system_prompt="test",
+        character_name="Yui", proactive_lang="en", master_name="Local", system_prompt="test",
         dynamic_context="", screenshot_b64=None, focus_thinking=False, expects_source_tag=True,
         active_channels=[], selected_music_link=None, selected_meme_link=None, music_content=None,
         meme_content=None, is_playing_music=False, music_cooldown=False,
@@ -441,7 +451,7 @@ async def test_phase_one_records_only_reported_usage_per_attempt(pool, monkeypat
     monkeypatch.setattr(generation, "_proactive_llm_retry_error_types", lambda: (TimeoutError,))
     answer = await generation._llm_call_with_retry(
         dispatch=ProactiveDispatch("A", lambda: True), model_config=None, proactive_lang="en",
-        lanlan_name="Yui", system_prompt="Synthetic", label="test",
+        character_name="Yui", system_prompt="Synthetic", label="test",
     )
     row = pool.snapshot()["proactive"]
     assert answer == "ok" and row["active"] == 0
@@ -481,7 +491,7 @@ async def test_phase_two_records_last_snapshot_even_when_stream_stops(pool, monk
     monkeypatch.setattr(generation, "_release_proactive_turn", release)
     monkeypatch.setattr(generation, "count_tokens", len)
     result = await generation._generate_phase2_stream(
-        current=dispatch.current, mgr=_manager(), proactive_sid="s", lanlan_name="Yui",
+        current=dispatch.current, mgr=_manager(), proactive_sid="s", character_name="Yui",
         messages=[], make_llm=dispatch.wrap(AsyncMock(return_value=client())),
         phase2_use_vision=False, phase2_disable_thinking=True, conversation_model="synthetic",
         expects_source_tag=True, proactive_lang="en", master_name="Local", human_text="test", screenshot_b64=None,
@@ -528,7 +538,7 @@ async def test_output_guard_rechecks_work_revision_after_preload(pool, monkeypat
     try:
         assert opening.allowed()
         output = await generation._guard_phase2_output(
-            current=opening.current, mgr=mgr, proactive_sid="s", lanlan_name="Yui",
+            current=opening.current, mgr=mgr, proactive_sid="s", character_name="Yui",
             response_text="Draft", full_text="[CHAT] Draft", source_tag="CHAT", active_channels=[],
             selected_music_link=None, selected_meme_link=None, music_content=None, meme_content=None,
             is_playing_music=False, music_cooldown=False, expects_source_tag=True, make_llm=build,
@@ -627,7 +637,7 @@ def test_reload_cannot_revive_an_expired_role(reload_role, reason):
         runtime.retire(mgr)
         assert Opportunity.capture(_manager()).owner is not before.owner
     else:
-        mgr.lanlan_basic_config["Yui"]["_reserved"]["character_uid"] = "c" * 32
+        mgr.character_basic_config["Yui"]["_reserved"]["character_uid"] = "c" * 32
     mgr._reload_pending = False
     assert not before.current() and runtime.get_runtime(mgr) is None
     assert before.owner.closed
@@ -713,3 +723,36 @@ async def test_session_change_expires_only_its_opening_and_unread_facts(reload_r
         assert peer_fact() == "peer"
     finally:
         await runtime.close_all([mgr, peer])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("line, mode", [
+    ("陪我玩游戏吧", "game"), ("陪我看视频吧", "game"), ("一起工作吧", "work"),
+])
+@pytest.mark.parametrize("explicit", [False, True])
+async def test_asking_for_company_does_not_silence_openings_for_good(pool, monkeypatch, line, mode, explicit):
+    """Nothing ends "play with me", and a real game already holds openings back."""
+    from main_logic.role_runtime import install_work
+
+    if not explicit:
+        monkeypatch.delenv("NEKO_ROLE_RUNTIME")
+    mgr = _manager()
+    owner = runtime.get_runtime(mgr)
+    install_work.install(owner)
+    try:
+        runtime.interrupt(mgr)
+        expression.begin(owner, line, "text")
+        desk = owner.component("work")
+        assert desk.mode == mode
+        opening = Opportunity.capture(mgr)
+        assert opening.current()
+        if mode == "game" and not explicit:
+            opening.admit_candidate()
+            desk.control("feedback", ("less", None, None))
+            with pytest.raises(DispatchSkipped):
+                Opportunity.capture(mgr).admit_candidate()
+        else:
+            with pytest.raises(DispatchSkipped):
+                opening.admit_candidate()
+    finally:
+        await owner.aclose()

@@ -5,10 +5,7 @@ import pytest
 
 from tests.static_app_parts import resolve_migrated_part_path
 from tests.unit.test_voice_start_failure_static import _mic_button_start_flow
-from tests.unit.websocket_static._scenarios import (
-    _block_after,
-)
-from tests.support.websocket_source_harness import read_websocket_source
+from tests.support.websocket_source_harness import _block_after, read_websocket_source
 
 
 APP_STATE_PATH = Path(__file__).resolve().parents[3] / "frontend/app-shell/src/foundation/app-state.ts"
@@ -54,6 +51,18 @@ def test_every_start_session_send_carries_a_request_id():
     state_source = APP_STATE_PATH.read_text(encoding="utf-8")
     assert re.search(r"window\.sessionStartRequestId = function \(owner(?:: [^)]+)?\) \{", state_source)
     assert "startRequestIdByOwner.get(owner)" in state_source
+
+
+def test_voice_timeout_and_failure_cleanup_name_their_own_start():
+    buttons = _mic_button_start_flow(APP_BUTTONS_PATH.read_text(encoding="utf-8"))
+    restart = read_websocket_source()
+    for source, owner in ((buttons, "micStartOwner"), (restart, "restartStartOwner")):
+        marker = f"failed_start_request_id: window.sessionStartRequestId({owner})"
+        # Both the deadline and the rejected-promise cleanup run after
+        # releasing the shared slot, so read from the original owner.
+        assert source.count(marker) == 2
+    failure = buttons.split("console.sessionStartFailedEndSession", 1)[1]
+    assert "window.stopRecording({ notifyServer: false });" in failure
 
 
 def test_pending_request_id_is_claimed_and_released_with_the_slot():
