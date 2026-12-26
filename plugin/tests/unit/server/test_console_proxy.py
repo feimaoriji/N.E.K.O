@@ -262,11 +262,17 @@ async def test_the_routes_that_wait_for_the_user_or_a_model_are_given_the_time(a
     async with _client(app, _page_changes()) as client:
         await client.post("/console/space/pick-directory", json={})
         await client.post("/console/familiars/draft", json={"text": "x"})
+        await client.post("/console/familiars/one/rename", json={"name": "x"})
+        await client.delete("/console/runtimes/codex/accounts/acc_1")
         await client.post("/console/permissions", json={})
-    picked, drafted, other = agent.requests
+    picked, drafted, renamed, removed, other = agent.requests
     # The dialog stays open for two minutes, a draft is given 45 seconds.
     assert picked.extensions["timeout"]["read"] > 120
     assert drafted.extensions["timeout"]["read"] > 45
+    # Another program may have to be started for it.
+    assert renamed.extensions["timeout"]["read"] > 120
+    # And whatever is read of an account is waited for before it is changed.
+    assert removed.extensions["timeout"]["read"] > 180
     assert other.extensions["timeout"]["read"] < 45
 
 
@@ -684,6 +690,22 @@ async def test_console_proxy_streams_raster_artifact_with_nosniff(monkeypatch: p
         await upstream.aclose()
 
 
+async def test_a_pdf_goes_through_with_the_same_headers_and_a_file_read_out_as_data(app, agent):
+    agent.answer = httpx.Response(200, content=b"%PDF-1.7", headers={"Content-Type": "application/pdf"})
+    async with _client(app, _page_reads()) as client:
+        given = await client.get("/console/commissions/c_1/artifacts/a0-1/content")
+    assert (given.status_code, given.content, given.headers["content-type"]) == (200, b"%PDF-1.7", "application/pdf")
+    assert given.headers["x-content-type-options"] == "nosniff"
+    assert given.headers["content-security-policy"] == "default-src 'none'; sandbox"
+    agent.answer = httpx.Response(200, json={"success": True, "kind": "text", "text": "<b>x</b>", "truncated": False})
+    async with _client(app, _page_reads()) as client:
+        seen = await client.get("/console/commissions/c_1/artifacts/a0-1/view")
+        # Showing its directory does something on this machine: a page that only reads may not.
+        opened = await client.post("/console/commissions/c_1/artifacts/a0-1/open-folder")
+    assert seen.headers["content-type"] == "application/json" and seen.json()["kind"] == "text"
+    assert opened.status_code == 403
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("bad_mime", ["image/svg+xml", "text/html; charset=utf-8", "application/javascript"])
 async def test_console_proxy_blocks_scriptable_mime_types(monkeypatch: pytest.MonkeyPatch, bad_mime: str) -> None:
@@ -723,3 +745,16 @@ async def test_console_proxy_forwards_404_json_for_missing_artifact(monkeypatch:
         assert res.json()["detail"]["code"] == "no_artifact"
     finally:
         await upstream.aclose()
+
+
+async def test_what_the_servers_own_account_has_in_other_programs_is_not_told_to_a_page_elsewhere(app, agent, monkeypatch):
+    agent.answer = httpx.Response(200, json={"success": True, "sessions": []})
+    async with _client(app, _page_reads()) as client:
+        assert (await client.get("/console/outside")).status_code == 200
+        monkeypatch.setattr(console_proxy, "_remote", lambda: True)
+        for path in ("/console/outside", "/console/outside/one", "/console/outside?days=0"):
+            answer = await client.get(path)
+            assert answer.status_code == 501 and "remote_backend" in answer.text
+        # What the host itself keeps is read as before.
+        assert (await client.get("/console/sessions")).status_code == 200
+    assert [request.url.path for request in agent.requests] == ["/console/outside", "/console/sessions"]

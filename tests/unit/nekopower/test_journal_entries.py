@@ -21,6 +21,11 @@ into entries, and calls paired and bounded; and the lengths a page counts
 
 from __future__ import annotations
 
+import asyncio
+import errno
+import os
+import threading
+from pathlib import Path
 from typing import Any
 
 from nekopower.host.journal import kinds
@@ -65,6 +70,72 @@ def test_tools_go_by_kind_and_not_by_name():
     assert kinds.subject_of("shell", {"command": "python wind.py"}) == "python wind.py"
     assert kinds.subject_of("read", {"file_path": "notes/a.md"}) == "notes/a.md"
     assert kinds.subject_of("edit", {"path": "x"}, title="Edit the header") == "Edit the header"
+
+
+def test_what_a_commission_was_given_is_there_while_it_waits_and_is_the_same_entry_in_the_turn_it_begins():
+    waits = _rows(("created", {}), ("queued", {"ahead": 1}), ("told", {"text": "the kitchen first", "queued": True}))
+    facts = _facts(source="console", user_text="weigh them", status="queued")
+    given, more = _by_type(normalize(facts, waits), "brief")
+    assert (given["text"], given["given"], given["turn"], given["cursor"]) == ("weigh them", True, None, waits[0].rowid)
+    # As new as anything of it: a page that is told of a later row only has it as well.
+    assert given["rev"] == waits[-1].rowid
+    assert (more["text"], more["turn"], "given" in more) == ("the kitchen first", None, False)
+    begun = normalize(_facts(source="console", user_text="weigh them"), [*waits, Row(200, 9, 2000.0, "turn_start", {})])
+    assert [(entry["id"], entry["turn"]) for entry in _by_type(begun, "brief")] == [(given["id"], begun.outlines[0]["turn"]), (more["id"], begun.outlines[0]["turn"])]
+    # Of one that is over without a turn (from before those were written), nothing is made up.
+    assert not _by_type(normalize(_facts(status="done"), waits[:1]), "brief")
+
+
+def test_what_the_user_took_back_before_it_began_leaves_nothing_in_the_journal():
+    rows = _rows(
+        ("created", {}), ("queued", {"ahead": 1}), ("told", {"text": "the kitchen first", "queued": True}),
+        ("status", {"from": "queued", "to": "cancelled", "reason": "stopped"}), ("taken_back", {"all": True}),
+        # Whatever comes of the stop after that is not told either.
+        ("ended", {"reason": "error", "error": "closed"}),
+    )
+    stopped = normalize(_facts(status="cancelled"), rows[:-2])
+    assert [entry["end"] for entry in _by_type(stopped, "turn")] == ["stopped"]
+    assert normalize(_facts(status="cancelled"), rows).entries == []
+    # Begun by then, it is one that was stopped.
+    at_work = _rows(("created", {}), ("turn_start", {}), ("status", {"from": "working", "to": "cancelled"}), ("taken_back", {"all": True}), ("ended", {"reason": "closed"}))
+    assert [entry["end"] for entry in _by_type(normalize(_facts(status="cancelled"), at_work), "turn")] == ["stopped"]
+
+
+def test_what_a_commission_handed_over_is_with_its_last_report_from_when_it_ended():
+    made_then = [{"filename": "map.png", "mime": "image/png", "size_bytes": 2048, "sha256": "ab" * 32}, {"filename": None, "mime": None}]
+    rows = _rows(
+        ("turn_start", {}), ("report", {"status": "ready", "summary": "first"}), ("report", {"status": "ready", "summary": "drawn"}),
+        ("report", {"status": "progress", "summary": "tidying up"}), ("ended", {"reason": "done"}), ("status", {"from": "working", "to": "done", "_made": made_then}),
+    )
+    made = normalize(_facts(status="done"), rows)
+    first, last, progress = _by_type(made, "report")
+    assert (first["artifacts"], progress["artifacts"]) == ([], [])
+    assert last["artifacts"] == [
+        {"id": "a0-" + "ab" * 8, "name": "map.png", "mime": "image/png", "bytes": 2048},
+        {"id": "a1-item", "name": "image", "mime": "", "bytes": 0},
+    ]
+    # On record as it ended: a page that has the report from before is told of it anew.
+    assert last["rev"] == rows[-1].rowid > progress["rev"]
+    # Not while it is still at work, nor where there is no report to show it with.
+    assert _by_type(normalize(_facts(), rows[:-1]), "report")[1]["artifacts"] == []
+    assert _by_type(normalize(_facts(status="done"), [rows[0], *rows[4:]]), "report") == []
+
+
+def test_what_was_handed_over_stays_with_the_end_it_came_with():
+    drawn = [{"filename": "map.png", "mime": "image/png", "size_bytes": 2048, "sha256": "ab" * 32}]
+    rows = _rows(
+        ("turn_start", {}), ("report", {"status": "blocked", "summary": "stuck"}), ("ended", {"reason": "blocked"}),
+        ("status", {"from": "working", "to": "blocked", "_made": drawn}),
+        ("told", {"text": "go on", "resumed": True}), ("status", {"from": "blocked", "to": "working"}), ("turn_start", {}),
+        ("report", {"status": "ready", "summary": "done"}), ("ended", {"reason": "done"}), ("status", {"from": "working", "to": "done"}),
+    )
+    for upto in (4, 8, 10):
+        first, *second = _by_type(normalize(_facts(status="done"), rows[:upto]), "report")
+        assert ([item["name"] for item in first["artifacts"]], first["rev"]) == (["map.png"], rows[3].rowid)
+        assert [entry["artifacts"] for entry in second] == ([] if upto == 4 else [[]])
+    # Nor is it told of a report from before that end, where there is none of this one.
+    again = [*rows[:7], *_rows(("ended", {"reason": "done"}), ("status", {"from": "working", "to": "done", "_made": [*drawn, *drawn]}), start=107)]
+    assert [len(entry["artifacts"]) for entry in _by_type(normalize(_facts(status="done"), again), "report")] == [1]
 
 
 def test_a_request_for_approval_is_said_by_its_command_alone():
@@ -118,6 +189,132 @@ def test_a_run_comes_to_a_turn_with_what_was_said_thought_and_done_in_it():
     outline = made.outlines[0]
     assert outline["kinds"] == {"thinking": 1, "shell": 1} and outline["has_reply"] and outline["rev"] == turn["rev"]
     assert made.rev == turn["rev"]
+
+
+def test_that_it_tries_again_is_an_entry_of_its_own_between_what_came_before_and_after():
+    rows = _rows(
+        ("turn_start", {}),
+        ("retrying", {}),
+        ("reply_start", {}),
+        ("text", {"text": "Half a sen"}),
+        ("retrying", {}),
+        ("text", {"text": "A whole one."}),
+        ("ended", {"reason": "completed"}),
+    )
+    made = normalize(_facts(), rows)
+    assert [entry["type"] for entry in made.entries] == ["turn", "brief", "retrying", "reply", "retrying", "reply"]
+    first = _by_type(made, "retrying")[0]
+    # What stands of it is when, and in which turn: a page has the words.
+    assert first == {
+        "type": "retrying", "id": f"{CID}:2", "cursor": rows[1].rowid, "rev": rows[1].rowid, "at": rows[1].ts, "turn": f"{CID}/1", "commission": CID,
+    }
+    # No step of the work.
+    assert made.outlines[0]["steps"] == 0 and made.outlines[0]["kinds"] == {}
+
+
+def test_what_the_user_said_and_it_was_not_told_as_it_ended_is_marked_until_it_goes_on():
+    started = [("turn_start", {}), ("told", {"text": "make it blue"}), ("told", {"text": "keep the logo"})]
+    failed = [("status", {"from": "working", "to": "failed", "reason": "gone", "_untold": [3]}), ("ended", {"reason": "error"})]
+    goes_on = [("status", {"from": "failed", "to": "queued", "reason": "again"}), ("status", {"from": "queued", "to": "working", "reason": "taken up"})]
+
+    def said(made: Any) -> list[tuple[str, bool, int]]:
+        return [(entry["text"], entry.get("unsaid", False), entry["rev"]) for entry in _by_type(made, "brief")[1:]]
+
+    rows = _rows(*started, *failed, *goes_on)
+    stuck = normalize(_facts(), rows[:5])
+    # (As new as the row that says so: a page that looks on is told.)
+    assert said(stuck) == [("make it blue", False, rows[1].rowid), ("keep the logo", True, rows[3].rowid)]
+    assert _by_type(stuck, "turn")[0]["end"] == "failed"
+    again = normalize(_facts(), rows)
+    assert said(again) == [("make it blue", False, rows[1].rowid), ("keep the logo", False, rows[5].rowid)]
+    # What it was redirected with is shown only from the turn it begins.
+    redirected = normalize(_facts(), _rows(
+        ("turn_start", {}), ("redirected", {"text": "write a summary"}),
+        ("status", {"from": "working", "to": "failed", "reason": "gone", "_untold": [2]}), ("ended", {"reason": "error"}),
+    ))
+    assert [(text, unsaid) for text, unsaid, _rev in said(redirected)] == [("write a summary", True)]
+    # An answer is shown with what it answers, and so is that it was not told.
+    asked = [
+        ("turn_start", {}), ("status", {"from": "working", "to": "waiting_user", "reason": "asks"}),
+        ("asked", {"question_id": "q1", "kind": "report", "summary": "Which colour?"}),
+        ("status", {"from": "waiting_user", "to": "queued", "reason": "answered"}), ("answered", {"text": "blue", "resumed": True}),
+        ("status", {"from": "queued", "to": "failed", "reason": "gone", "_untold": [5]}),
+    ]
+    rows = _rows(*asked, ("status", {"from": "failed", "to": "queued", "reason": "again"}))
+    assert [(ask["answer"], ask.get("unsaid")) for ask in _by_type(normalize(_facts(), rows[:6]), "ask")] == [("blue", True)]
+    assert [(ask["answer"], ask.get("unsaid")) for ask in _by_type(normalize(_facts(), rows), "ask")] == [("blue", None)]
+    # Given to the tool that asked, which came to nothing with it: it is the answer it was, and no second thing the user said.
+    given = [
+        *asked[:3], ("tool_answered", {"text": "blue", "choice": ""}), ("status", {"from": "waiting_user", "to": "working", "reason": "answered"}),
+        ("answered", {"text": "blue", "resumed": True, "_question": "q1"}), ("status", {"from": "working", "to": "failed", "reason": "gone", "_untold": [6]}),
+    ]
+    made = normalize(_facts(), _rows(*given))
+    assert [(ask["answer"], ask.get("unsaid")) for ask in _by_type(made, "ask")] == [("blue", True)] and said(made) == []
+    # So it is where the next was asked by then, which waits on for an answer of its own.
+    late = [
+        *given[:5], ("status", {"from": "working", "to": "waiting_user", "reason": "asks"}),
+        ("asked", {"question_id": "q2", "kind": "report", "summary": "Which font?"}),
+        ("answered", {"text": "blue", "resumed": True, "_question": "q1"}),
+    ]
+    for ends, stands, state in (("failed", {"_untold": [8]}, "withdrawn"), ("working", {}, "answered")):
+        made = normalize(_facts(), _rows(*late, ("status", {"from": "waiting_user", "to": ends, "reason": "so", **stands})))
+        assert [(ask.get("answer"), ask.get("unsaid"), ask["state"]) for ask in _by_type(made, "ask")] == [
+            ("blue", True if stands else None, "answered"), (None, None, state),
+        ]
+        assert said(made) == []
+    # Done, nobody is told it any more.
+    done = normalize(_facts(), _rows(*started, ("status", {"from": "working", "to": "done", "reason": "ok", "_untold": [2, 3]}), ("ended", {"reason": "completed"})))
+    assert [unsaid for _text, unsaid, _rev in said(done)] == [True, True]
+
+
+def test_what_the_user_said_is_shown_as_not_heard_until_it_is_on_record_that_it_waits_no_more():
+    said = [("told", {"text": text, "_waits": True}) for text in ("make it blue", "keep the logo", "mind the margins")]
+
+    def shown(made: Any) -> list[tuple[str, bool, int]]:
+        return [(entry["text"], entry.get("unheard", False), entry["rev"]) for entry in _by_type(made, "brief")[1:]]
+
+    rows = _rows(("turn_start", {}), *said, ("waits_no_more", {"of": [2, 4]}), ("status", {"from": "working", "to": "failed", "reason": "gone", "_untold": [3]}))
+    at_work = normalize(_facts(), rows[:4])
+    assert shown(at_work) == [(text, True, row.rowid) for text, row in zip(("make it blue", "keep the logo", "mind the margins"), rows[1:4], strict=True)]
+    # As new as the row that says so: a page that looks on is told.
+    heard = normalize(_facts(), rows[:5])
+    assert shown(heard) == [("make it blue", False, rows[4].rowid), ("keep the logo", True, rows[2].rowid), ("mind the margins", False, rows[4].rowid)]
+    # Over, or stuck, nobody is about to hear the rest: that it was not said is told by another mark.
+    over = normalize(_facts(), rows)
+    assert [(text, unheard) for text, unheard, _rev in shown(over)] == [(text, False) for text in ("make it blue", "keep the logo", "mind the margins")]
+    assert [entry["text"] for entry in _by_type(over, "brief") if entry.get("unsaid")] == ["keep the logo"]
+    # Taken up again it is about to be heard, and is to be had back; not what the agent was handed, whatever came of that.
+    goes_on = ("status", {"from": "failed", "to": "queued", "reason": "again"})
+    again = normalize(_facts(), _rows(("turn_start", {}), *said, ("waits_no_more", {"of": [2, 4]}), ("status", {"from": "working", "to": "failed", "reason": "gone", "_untold": [3, 4]}), goes_on))
+    assert [(text, unheard) for text, unheard, _rev in shown(again)] == [("make it blue", False), ("keep the logo", True), ("mind the margins", False)]
+    # What was handed over may be put on record only once it is over: that says nothing of the rest.
+    late = _rows(("turn_start", {}), *said, ("status", {"from": "working", "to": "failed", "reason": "gone", "_untold": [3, 4]}), ("waits_no_more", {"of": [2]}))
+    assert not any(unheard for _text, unheard, _rev in shown(normalize(_facts(), late)))
+    # Nor is any of it newer for that: a page is told of nothing.
+    assert _by_type(normalize(_facts(), late), "brief") == _by_type(normalize(_facts(), late[:-1]), "brief")
+    # Of one that was done nothing is still to be said.
+    done = normalize(_facts(), _rows(("turn_start", {}), *said, ("status", {"from": "working", "to": "done", "reason": "ok"}), ("status", {"from": "done", "to": "queued", "reason": "again"})))
+    assert not any(unheard for _text, unheard, _rev in shown(done))
+    # What was put on record before anybody kept that is shown as it was.
+    assert shown(normalize(_facts(), _rows(("turn_start", {}), ("told", {"text": "make it blue"}))))[0][1] is False
+
+
+def test_what_the_user_took_back_is_gone_from_its_turn_and_a_page_that_has_it_is_told():
+    said = ("taken_back", {"text": "make it blue", "_waits": True})
+    more = ("told", {"text": "keep the logo", "_waits": True})
+    rows = _rows(("turn_start", {}), said, more, ("taken_back", {"of": 2}))
+    made = normalize(_facts(), rows)
+    gone, stays = _by_type(made, "brief")[1:]
+    # In its place still, with nothing of what was said, and as new as its being taken back.
+    assert (gone["id"], gone["gone"], gone["text"], gone["turn"], gone["cursor"], gone["rev"]) == (f"{CID}:2", True, "", f"{CID}/1", rows[1].rowid, rows[3].rowid)
+    assert "unheard" not in gone and (stays["text"], stays["unheard"], stays["rev"]) == ("keep the logo", True, rows[2].rowid)
+    assert made.outlines[0]["rev"] == rows[3].rowid
+    # It began the turn it was said before: a page has it in that by now.
+    before = normalize(_facts(), _rows(said, ("turn_start", {}), ("taken_back", {"of": 1})))
+    assert [entry["turn"] for entry in _by_type(before, "brief") if entry.get("gone")] == [f"{CID}/2"]
+    # Taken back before any began, it is nowhere, nor in the one that does.
+    never = normalize(_facts(), _rows(said, ("taken_back", {"of": 1}), more, ("turn_start", {})))
+    assert [entry["text"] for entry in _by_type(never, "brief")][1:] == ["keep the logo"]
 
 
 def test_a_call_without_an_end_is_interrupted_with_its_turn_and_one_without_a_start_is_passed_over():
@@ -336,9 +533,46 @@ def test_those_a_team_call_starts_are_all_on_it_and_none_on_a_call_that_starts_n
         ("subagent_started", {"name": "A", "commission_id": "k1", "tool_call_id": "t"}),
         ("subagent_started", {"name": "B", "commission_id": "k2", "tool_call_id": "t"}),
     )
-    message, started = _by_type(normalize(_facts(), rows), "tool")
+    made = normalize(_facts(), rows)
+    message, started = _by_type(made, "tool")
     assert "child" not in message
     assert started["child"]["name"] == "A" and [each["name"] for each in started["children"]] == ["A", "B"]
+    # The line that sums it up counts all of a team; the note to another session is one of its own.
+    assert made.outlines[0]["kinds"]["agent"] == 2 + (message["tool_kind"] == "agent")
+
+
+def test_the_line_that_sums_a_turn_up_counts_no_file_as_changed_that_could_not_be():
+    def edit(number: int, *, wrong: bool) -> list[tuple[str, dict[str, Any]]]:
+        call_id = f"e{number}"
+        return [
+            ("tool_start", {"tool_call_id": call_id, "tool_name": "edit", "args": {"file_path": "a.md"}}),
+            ("tool_end", {"tool_call_id": call_id, "tool_name": "edit", "is_error": wrong, "text": "held open" if wrong else "ok"}),
+        ]
+
+    kinds_of = lambda *items: normalize(_facts(), _rows(("turn_start", {}), *items)).outlines[0]["kinds"]  # noqa: E731
+    assert kinds_of(*edit(1, wrong=True)) == {}
+    assert kinds_of(*edit(1, wrong=True), *edit(2, wrong=False)) == {"edit": 1}
+
+
+def test_those_a_piece_of_code_starts_are_all_on_the_call_it_is():
+    """An agent of another maker calls the host's tools from code, as often as it likes in one call of its own."""
+    code = {"code": "for (const part of parts) await tools.host.hand_to_partner(part)"}
+    rows = _rows(
+        ("turn_start", {}),
+        ("tool_start", {"tool_call_id": "c", "tool_name": "execute", "args": code}),
+        ("subagent_started", {"name": "A", "commission_id": "k1", "tool_call_id": "c"}),
+        ("subagent_started", {"name": "B", "commission_id": "k2", "tool_call_id": "c"}),
+        ("tool_end", {"tool_call_id": "c", "tool_name": "execute", "is_error": False, "text": "done"}),
+        # Of the next call of that id, which is not written yet.
+        ("subagent_started", {"name": "C", "commission_id": "k3", "tool_call_id": "c"}),
+        # A tool that starts one: a second said of the same call is none of its.
+        ("tool_start", {"tool_call_id": "d", "tool_name": "subagent", "args": {"description": "count"}}),
+        ("subagent_started", {"name": "D", "commission_id": "k4", "tool_call_id": "d"}),
+        ("subagent_started", {"name": "E", "commission_id": "k5", "tool_call_id": "d"}),
+    )
+    started, one = _by_type(normalize(_facts(), rows), "tool")
+    assert started["child"]["name"] == "A" and [each["name"] for each in started["children"]] == ["A", "B"]
+    assert one["child"]["name"] == "D" and "children" not in one
 
 
 def test_a_task_agent_said_to_be_started_by_a_call_not_written_yet_is_on_that_call_once_it_is():
@@ -645,8 +879,8 @@ def test_a_runtime_of_another_kind_is_heard_out_by_what_it_says():
     first, second = _by_type(made, "tool")
     assert (first["tool_kind"], first["subject"], first["files"][0]["added"]) == ("edit", "Edit main.py", 3)
     assert second["state"] == "denied"
-    # Two calls on two things: two of a kind (one thing done twice is counted once).
-    assert made.outlines[0]["files_changed"] == 1 and made.outlines[0]["kinds"]["edit"] == 2
+    # The one that was not allowed changed nothing.
+    assert made.outlines[0]["files_changed"] == 1 and made.outlines[0]["kinds"]["edit"] == 1
 
 
 def test_a_long_text_is_a_preview_with_where_its_whole_is():
@@ -936,5 +1170,186 @@ async def test_a_whole_written_at_once_is_never_there_in_part_under_its_name(tmp
         monkeypatch.undo()
         assert await texts.read(session, CID, 6, "result", 0) is None
         assert not (session / fulltext.JOURNAL_DIR_NAME / fulltext.name_of(CID, 6, "result")).exists()
+    finally:
+        texts.close()
+
+
+async def _moved(texts: Any, commission_id: str, was: Any, now: Any) -> None:
+    texts.move(commission_id, lambda: (was, now))
+    await texts.written_out()
+    # What each of the two holds is known to have changed on the event loop, once told so.
+    await asyncio.sleep(0)
+
+
+async def test_what_was_handed_over_before_a_commission_moved_goes_with_it_and_nothing_of_another(tmp_path):
+    from nekopower.host.journal import fulltext
+    from nekopower.host.journal.fulltext import FullTexts
+
+    texts = FullTexts()
+    held = threading.Event()
+    try:
+        was, now = tmp_path / "s1", tmp_path / "s2"
+        texts._pool().submit(held.wait)
+        # The writing thread is behind: all of it is handed over, and none of it written yet.
+        texts.put(was, CID, 3, "args", "its arguments")
+        texts.put(was, CID, 3, "output", "first ", append=True, opens=True)
+        # One whose id begins with the other's.
+        texts.put(was, f"{CID}-4", 5, "args", "another's")
+        texts.move(CID, lambda: (was, now))
+        texts.put(now, CID, 9, "result", "written in the other")
+        held.set()
+        assert (await texts.read(now, CID, 3, "args", 0))["text"] == "its arguments"
+        assert (await texts.read(now, CID, 3, "output", 0))["text"] == "first "
+        assert (await texts.read(now, CID, 9, "result", 0))["text"] == "written in the other"
+        assert [item.name for item in (was / fulltext.JOURNAL_DIR_NAME).iterdir()] == [fulltext.name_of(f"{CID}-4", 5, "args")]
+        # Nothing kept of it there: nothing is made of that here.
+        await _moved(texts, CID, was, tmp_path / "s3")
+        assert not (tmp_path / "s3").exists()
+    finally:
+        held.set()
+        texts.close()
+
+
+async def test_a_whole_goes_to_another_volume_whole_and_one_that_cannot_go_stays_where_it_is(tmp_path, monkeypatch):
+    from nekopower.host.journal import fulltext
+    from nekopower.host.journal.fulltext import FullTexts
+
+    texts = FullTexts()
+    replace = os.replace
+    try:
+        was, now = tmp_path / "s1", tmp_path / "s2"
+        texts.put(was, CID, 3, "args", "its arguments")
+        await texts.written_out()
+
+        def across(source: Any, target: Any) -> None:
+            if Path(source).parent != Path(target).parent:
+                raise OSError(errno.EXDEV, "another volume")
+            replace(source, target)
+
+        monkeypatch.setattr(fulltext.os, "replace", across)
+        await _moved(texts, CID, was, now)
+        assert (await texts.read(now, CID, 3, "args", 0))["text"] == "its arguments"
+        assert not list((was / fulltext.JOURNAL_DIR_NAME).iterdir())
+        assert [item.name for item in (now / fulltext.JOURNAL_DIR_NAME).iterdir()] == [fulltext.name_of(CID, 3, "args")]
+
+        def refused(source: Any, target: Any) -> None:
+            raise PermissionError("held open elsewhere")
+
+        monkeypatch.setattr(fulltext.os, "replace", refused)
+        await _moved(texts, CID, now, was)
+        assert await texts.read(was, CID, 3, "args", 0) is None
+        assert (await texts.read(now, CID, 3, "args", 0))["text"] == "its arguments"
+    finally:
+        monkeypatch.undo()
+        texts.close()
+
+
+async def test_a_whole_that_comes_back_to_where_one_of_it_was_left_behind_is_read_again(tmp_path, monkeypatch):
+    from nekopower.host.journal import fulltext
+    from nekopower.host.journal.fulltext import FullTexts
+
+    texts = FullTexts()
+    replace, unlink = os.replace, Path.unlink
+    try:
+        was, now = tmp_path / "s1", tmp_path / "s2"
+        texts.put(was, CID, 3, "args", "its arguments")
+        await texts.written_out()
+        left = was / fulltext.JOURNAL_DIR_NAME / fulltext.name_of(CID, 3, "args")
+
+        def across(source: Any, target: Any) -> None:
+            if Path(source).parent != Path(target).parent:
+                raise OSError(errno.EXDEV, "another volume")
+            replace(source, target)
+
+        def held_open(self: Path, *args: Any, **kwargs: Any) -> None:
+            if self == left:
+                raise PermissionError("held open elsewhere")
+            unlink(self, *args, **kwargs)
+
+        monkeypatch.setattr(fulltext.os, "replace", across)
+        monkeypatch.setattr(Path, "unlink", held_open)
+        await _moved(texts, CID, was, now)
+        # Copied to the other volume, and the one it was copied from could not be removed: known to be none.
+        assert (await texts.read(now, CID, 3, "args", 0))["text"] == "its arguments"
+        assert left.exists() and await texts.read(was, CID, 3, "args", 0) is None
+        monkeypatch.undo()
+        await _moved(texts, CID, now, was)
+        assert (await texts.read(was, CID, 3, "args", 0))["text"] == "its arguments"
+    finally:
+        monkeypatch.undo()
+        texts.close()
+
+
+async def test_what_came_with_a_commission_counts_in_what_its_session_holds(tmp_path, monkeypatch):
+    from config import nekopower_settings
+    from nekopower.host.journal.fulltext import FullTexts
+
+    monkeypatch.setattr(nekopower_settings, "JOURNAL_SESSION_MAX_BYTES", 100)
+    texts = FullTexts()
+    try:
+        was, now = tmp_path / "s1", tmp_path / "s2"
+        for place, seq in ((was, 3), (now, 4)):
+            assert await texts.keeps(place, "x" * 60)
+            texts.put(place, f"{CID}{seq}", seq, "args", "x" * 60)
+        await _moved(texts, f"{CID}3", was, now)
+        # 120 of 100 in the one: all that came stays, and nothing more is kept; the other is empty again.
+        assert (await texts.read(now, f"{CID}3", 3, "args", 0))["size"] == 60
+        assert not await texts.keeps(now, "y")
+        assert await texts.keeps(was, "z" * 100)
+    finally:
+        texts.close()
+
+
+async def test_what_is_on_its_way_with_a_commission_counts_in_what_its_session_holds_already(tmp_path, monkeypatch):
+    from config import nekopower_settings
+    from nekopower.host.journal.fulltext import FullTexts
+
+    monkeypatch.setattr(nekopower_settings, "JOURNAL_SESSION_MAX_BYTES", 100)
+    texts = FullTexts()
+    held = threading.Event()
+    try:
+        was, now = tmp_path / "s1", tmp_path / "s2"
+        for place, seq in ((was, 3), (now, 4)):
+            assert await texts.keeps(place, "x" * 60)
+            texts.put(place, f"{CID}{seq}", seq, "args", "x" * 60)
+        await texts.written_out()
+        texts._pool().submit(held.wait)
+        # The writing thread is behind: what comes is not there yet, and no room is given away that it takes.
+        texts.move(f"{CID}3", lambda: (was, now))
+        asked = asyncio.ensure_future(texts.keeps(now, "y" * 30))
+        await asyncio.sleep(0)
+        assert not asked.done()
+        held.set()
+        assert not await asked
+        # One that was being counted as the commission moved was counted without what came: not gone by either.
+        held.clear()
+        there = tmp_path / "s3"
+        texts.put(there, f"{CID}5", 5, "args", "x" * 30)
+        texts._pool().submit(held.wait)
+        asked = asyncio.ensure_future(texts.keeps(there, "y" * 5))
+        await asyncio.sleep(0)
+        texts.move(f"{CID}3", lambda: (now, there))
+        held.set()
+        assert await asked
+        await texts.written_out()
+        await asyncio.sleep(0)
+        assert not await texts.keeps(there, "y" * 10)
+    finally:
+        held.set()
+        texts.close()
+
+
+async def test_one_known_to_be_there_in_part_is_not_taken_for_a_whole_where_its_commission_goes(tmp_path):
+    from nekopower.host.journal import fulltext
+    from nekopower.host.journal.fulltext import FullTexts
+
+    texts = FullTexts()
+    try:
+        was, now = tmp_path / "s1", tmp_path / "s2"
+        texts.put(was, CID, 5, "output", "first ", append=True, opens=True)
+        await texts.written_out()
+        fulltext._broken_mark(was / fulltext.JOURNAL_DIR_NAME / fulltext.name_of(CID, 5, "output")).touch()
+        await _moved(texts, CID, was, now)
+        assert await texts.read(now, CID, 5, "output", 0) is None
     finally:
         texts.close()

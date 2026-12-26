@@ -98,7 +98,14 @@ _SLOW = {
 _SLOW_SUFFIXES: tuple[tuple[str, httpx.Timeout], ...] = (
     ("/ask_ephemeral", httpx.Timeout(70.0, connect=3.0)),
     ("/land", httpx.Timeout(90.0, connect=3.0)),
+    # What is new of a session of another program is read before the user's word goes to it.
+    ("/commissions", httpx.Timeout(150.0, connect=3.0)),
+    # One that goes on with a session of another program is renamed there too, and that may have to be started first.
+    ("/rename", httpx.Timeout(180.0, connect=3.0)),
 )
+# Reading a session of another program, or doing something with one, may have that program started first.
+# (A session is read for up to five minutes: ``AcpTalk.loaded``.)
+_OUTSIDE = httpx.Timeout(330.0, connect=3.0)
 
 
 def _console_url(path: str) -> str:
@@ -122,8 +129,9 @@ def _console_url(path: str) -> str:
     return str(url)
 
 
+# A PDF is drawn by the browser's own viewer, also under the headers below.
 _ALLOWED_BINARY_MEDIA_TYPES: frozenset[str] = frozenset(
-    {"image/png", "image/jpeg", "image/webp", "image/gif"}
+    {"image/png", "image/jpeg", "image/webp", "image/gif", "application/pdf"}
 )
 
 
@@ -145,9 +153,9 @@ def _normalize_content_type(raw: str | None) -> str:
 
 
 async def _forward_binary(request: Request, path: str) -> Response:
-    """Stream a validated raster image artifact from the agent process.
+    """Stream a validated raster image or PDF artifact from the agent process.
 
-    Enforces a strict raster-image MIME allowlist (blocking SVG/HTML/script
+    Enforces a strict raster-image and PDF MIME allowlist (blocking SVG/HTML/script
     responses) and attaches ``X-Content-Type-Options: nosniff`` plus sandbox CSP.
     """
     url = _console_url(path)
@@ -215,6 +223,9 @@ async def _forward(request: Request, path: str) -> Response:
     options: dict[str, Any] = {"params": list(request.query_params.multi_items()), "headers": {TOKEN_HEADER: csrf_token()}}
     if path in _SLOW:
         options["timeout"] = _SLOW[path]
+    elif request.method != "GET" and (path.startswith("outside/") or (path.startswith("runtimes/") and "/accounts" in path)):
+        # (Changing an account waits for what is being read of its sessions.)
+        options["timeout"] = _OUTSIDE
     else:
         for suffix, timeout in _SLOW_SUFFIXES:
             if path.endswith(suffix):
@@ -601,6 +612,9 @@ async def stream_console(request: Request) -> Response:
 @router.get("/{path:path}", dependencies=[Depends(require_plugin_token_bootstrap_access)])
 async def read_console(request: Request, path: str) -> Response:
     """Read something of the task agents for a console page."""
+    if _remote() and (path == "outside" or path.startswith("outside/")):
+        # What the account the server runs as has in other programs: that is not the user's who looks on from elsewhere.
+        raise HTTPException(501, {"code": "remote_backend"})
     return await _forward(request, path)
 
 

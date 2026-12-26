@@ -10,20 +10,29 @@ import { getKinds, getSessions, markRead, openStream, startCommission } from './
 import type { Line } from './journal/client'
 import { openJournal } from './journal/journal'
 import type { Journal } from './journal/journal'
-import type { AskEvent, KindAbilities, SessionRow } from './journal/types'
+import type { AskEvent, BriefEntry, KindAbilities, SessionRow } from './journal/types'
+import { useOutsideStore } from './outside/store'
 import { HOLD_MS } from './sessions/groups'
-import { askEphemeralCommission, consoleErrorCode, redirectCommission, tellCommission } from '@/api/console'
+import { askEphemeralCommission, consoleErrorCode, getCommissionDetail, getCommissionEvents, redirectCommission, takeBackCommission, tellCommission } from '@/api/console'
 
 const POLL_MS = 3000
 const DRAFTS_KEY = 'neko-agency-drafts'
-function draftsKept(): Record<string, string> {
+const TAKING_KEY = 'neko-agency-taking'
+function kept(key: string): unknown {
   try {
-    const kept: unknown = JSON.parse(sessionStorage.getItem(DRAFTS_KEY) ?? '{}')
-    return Object.fromEntries(Object.entries(kept ?? {}).filter((each): each is [string, string] => typeof each[1] === 'string'))
+    return JSON.parse(sessionStorage.getItem(key) ?? 'null')
   } catch {
-    return {}
+    return null
   }
 }
+function keep(key: string, what: unknown) {
+  try {
+    sessionStorage.setItem(key, JSON.stringify(what))
+  } catch {
+    // Nowhere to keep it: it lasts as long as the page.
+  }
+}
+const draftsKept = () => Object.fromEntries(Object.entries(kept(DRAFTS_KEY) ?? {}).filter((each): each is [string, string] => typeof each[1] === 'string'))
 /** A connection that comes back within this long was never missed. */
 const PATIENCE_MS = 2500
 /** What the built-in runtime can do, until the host says so itself. */
@@ -32,9 +41,39 @@ const HOUSE: KindAbilities = {
   steer_mid_turn: true, host_compacts: true, images: true, resume: true, usage: 'full', asks_before: 'every_tool', model_route: 'host',
 }
 
+/** Something to do that another is to take over; `kind`: what the one before was. `spent`: the sign-in it used up, until `at` where that is known, as was found out at `since`. */
+export interface Handing { session: string; kind: string; text: string; workdir: string; spent: { id: string; at: number | null; since: number } | null }
 export type Say = 'tell' | 'redirect' | 'aside'
-/** Something the user said that is not among the entries yet. */
-export interface Sent { id: number; session: string; text: string; how: Say | 'start'; state: 'going' | 'there' | 'failed'; after: number; failure?: unknown }
+/**
+ * Something the user said that is not among the entries yet. `back`: they took it back while nobody could tell whether the host
+ * has it. It is not shown any more; where it turns out that it has, that is stopped. `commission`: what was made of it.
+ */
+export interface Sent { id: number; session: string; text: string; how: Say | 'start'; state: 'going' | 'there' | 'failed' | 'back'; at: number; after: number; commission?: string; run?: number | null; failure?: unknown }
+/**
+ * Something that waits for its turn and is wanted back: from when the user said so until it is known what became of it, and what is
+ * shown is of after that. It says only that this was asked for. What became of it the host is asked, each time.
+ * `asked`: on its way to the host. `unsure`: nobody could say yet, or it waited still and may yet be taken back; `failure`: why, as long
+ * as that is said; null: not any more, undefined: not yet. `back`: it is in the input again, and may stand among the entries still.
+ */
+export interface Taking { id: string; session: string; commission: string; given: boolean; text: string; state: 'asked' | 'unsure' | 'back'; failure: unknown }
+/** Of before the page was loaded anew: the answers to all of these are lost. */
+function takingKept(): [string, Taking][] {
+  const all = kept(TAKING_KEY)
+  return (Array.isArray(all) ? all as Partial<Taking>[] : []).flatMap((each) => {
+    const { id, session, commission, given, text } = each ?? {}
+    if (![id, session, commission, text].every((word) => typeof word === 'string')) return []
+    return [[id!, shallowReactive<Taking>({ id: id!, session: session!, commission: commission!, given: given === true, text: text!, state: 'unsure', failure: undefined })]]
+  })
+}
+/** The host said no: none of it is under way. Anything else that goes wrong may have gone wrong on the way back. */
+const refused = (failure: unknown) => {
+  const status = (failure as { response?: { status?: number } } | undefined)?.response?.status ?? 0
+  return status >= 400 && status < 500
+}
+/** How the host says a commission stands, with why it could not be stopped. */
+const standsAs = (failure: unknown) => (failure as { response?: { data?: { detail?: { status?: string } } } } | undefined)?.response?.data?.detail?.status
+/** Something to do of which it is not known whether the host has it. */
+const isOpen = (each: Sent) => each.state !== 'failed' || (each.how === 'start' && !refused(each.failure))
 /** A question asked beside the work: it and its answer are not kept. */
 export interface Aside { id: number; session: string; question: string; answer: string; state: 'asking' | 'answered' | 'failed'; failure?: unknown }
 
@@ -42,23 +81,34 @@ export const useAgencyStore = defineStore('agency', () => {
   const rows = shallowReactive(new Map<string, SessionRow>())
   const loaded = ref(false)
   const failure = shallowRef<unknown>(null)
+  const outside = useOutsideStore()
   const live = ref(false)
   const abilities = shallowReactive(new Map<string, KindAbilities>())
+  /** Kinds in which the user has more than one sign-in: only there is it said with which one a familiar works. */
+  const several = shallowReactive(new Set<string>())
+  /** Something to do that another familiar is to take over, on its way to the page where that one is summoned. It stays in this window. */
+  const handing = shallowRef<Handing | null>(null)
+  /** The sessions whose work is being given to another just now: once is enough, whichever page began it. */
+  const handingOver = shallowReactive(new Set<string>())
   const journal = shallowRef<Journal | null>(null)
   /** Those answered a moment ago, kept among the waiting for that moment. */
   const held = shallowReactive(new Set<string>())
   const holding = new Map<string, ReturnType<typeof setTimeout>>()
   /** What was typed for each and not sent. Kept by the window, which may be sent to another familiar's address from outside. */
   const drafts = reactive(draftsKept())
-  watch(drafts, () => {
-    try {
-      sessionStorage.setItem(DRAFTS_KEY, JSON.stringify(Object.fromEntries(Object.entries(drafts).filter(([, text]) => text))))
-    } catch {
-      // Nowhere to keep them: they last as long as the page.
-    }
-  })
   const sent = ref<Sent[]>([])
   const aside = ref<Aside | null>(null)
+  /** Something the user took back that could not be stopped: whoever shows what is in hand says so. */
+  const unstopped = shallowRef<{ commission: string; run: number | null; failure: unknown } | null>(null)
+  /** What waits for its turn and is wanted back, by its entry. The words are kept as what was typed is: they may be nowhere else. */
+  const takings = shallowReactive(new Map<string, Taking>(takingKept()))
+  watch([() => [...takings.values()], drafts], ([all]) => {
+    // Those first: going back into the input they make room there for the same words, which there may be only once.
+    keep(TAKING_KEY, all.filter((each) => each.state !== 'back').map(({ id, session, commission, given, text }) => ({ id, session, commission, given, text })))
+    keep(DRAFTS_KEY, Object.fromEntries(Object.entries(drafts).filter(([, text]) => text)))
+  })
+  /** The sessions in which something is being taken back just now. */
+  const taking = computed(() => new Set([...takings.values()].filter((each) => each.state !== 'unsure').map((each) => each.session)))
   /** What became of a question, as it was pushed: the last one of each session. */
   const settled = shallowReactive(new Map<string, AskEvent>())
 
@@ -138,9 +188,20 @@ export const useAgencyStore = defineStore('agency', () => {
       shelfFailure.value = reason
     }
   }
+  let kindsAsked = 0
+  let kindsTaken = 0
   async function loadKinds(): Promise<boolean> {
+    const mine = ++kindsAsked
     try {
-      for (const kind of (await getKinds()).runtimes) abilities.set(kind.name, kind.capabilities)
+      const { runtimes } = await getKinds()
+      // One that was asked for later is here already. (One that is not may never come: until then this is the best there is.)
+      if (mine < kindsTaken) return true
+      kindsTaken = mine
+      for (const kind of runtimes) {
+        abilities.set(kind.name, kind.capabilities)
+        if ((kind.accounts?.count ?? 0) > 1) several.add(kind.name)
+        else several.delete(kind.name)
+      }
       return true
     } catch {
       return false
@@ -154,13 +215,19 @@ export const useAgencyStore = defineStore('agency', () => {
   let polling: ReturnType<typeof setTimeout> | null = null
   /** No connection for longer than a moment. */
   let lost = false
+  /** What the host was told of whether this window is on the screen: then she leaves a question to the user, who reads it here. */
+  let visible = false
 
   /**
    * Everything anew: after something was missed, while nothing is pushed, and until it could be read.
    * It may run beside what is pushed, and beside itself: each row and each entry says how new it is.
    */
-  async function catchUp() {
-    const [list, entries, kinds] = await Promise.all([loadSessions(), journal.value?.load() ?? true, abilities.size ? true : loadKinds()])
+  async function catchUp(polled = false) {
+    // Those of other programs as well, where a page has them.
+    if (polled) outside.poll(journal.value?.session ?? null)
+    else outside.changed()
+    void lookAgain()
+    const [list, entries, kinds] = await Promise.all([loadSessions(), journal.value ? read(journal.value) : true, abilities.size ? true : loadKinds()])
     if (lost || !list || !entries || !kinds) poll()
   }
   /** Once more in a while. Nobody calls off what another asked for: one that went well may have been on its way before the other began. */
@@ -168,19 +235,36 @@ export const useAgencyStore = defineStore('agency', () => {
     if (started) polling ??= setTimeout(() => {
       polling = null
       if (document.hidden) poll()
-      else void catchUp()
+      else void catchUp(true)
     }, POLL_MS)
   }
-  function connect() {
-    line?.close()
-    line = openStream(journal.value?.session ?? null, {
+  /** The connection there was before the last, for as long as that one does not stand: a word is told as it is said, and never again. */
+  let before: Line | null = null
+  function closeBefore() {
+    before?.close()
+    before = null
+  }
+  /** `on`: the same is listened to as before, and nothing of it is to be missed. */
+  function connect(on = false) {
+    const from = line?.last() || (listedTo ? String(listedTo) : '')
+    if (!on) closeBefore()
+    // One that does not stand yet has nothing that would be missed.
+    if (on && !before) before = line
+    else line?.close()
+    visible = !document.hidden
+    const mine: Line = openStream(journal.value?.session ?? null, {
       open: () => {
+        // The one before may be taken up again meanwhile.
+        if (line !== mine) return
+        closeBefore()
         if (patience) clearTimeout(patience)
         patience = null
         live.value = true
         if (!lost) return
         lost = false
         void catchUp()
+        // How many sign-ins there are may have changed meanwhile.
+        void loadKinds()
       },
       lost: () => {
         // Every try that fails says so: asking for it instead has begun already.
@@ -195,6 +279,8 @@ export const useAgencyStore = defineStore('agency', () => {
       gap: () => void catchUp(),
       sessions: (event) => {
         for (const row of event.sessions) putRow(row)
+        // Whatever becomes of something said, the row of its session is told anew with it.
+        lookSoon()
         if (!event.gone?.length) return
         for (const id of event.gone) rows.delete(id)
         listedTo = Math.max(listedTo, Number(line?.last()) || 0)
@@ -203,46 +289,89 @@ export const useAgencyStore = defineStore('agency', () => {
         if (journal.value?.session === session) journal.value.put(entry)
       },
       delta: (event) => { if (journal.value?.session === event.session) journal.value.add(event) },
+      outside: (event) => {
+        if ('listed' in event) outside.changed()
+        else void readOn(event.session)
+      },
+      removed: (event) => {
+        void readOn(event.session)
+        void lookAgain()
+      },
       ask: (event) => {
         if (event.state === 'open') settled.delete(event.session)
         else settled.set(event.session, event)
       },
-    }, line?.last() || (listedTo ? String(listedTo) : ''))
+    }, from, visible)
+    line = mine
   }
+  const looked = () => { if (line && journal.value && visible === document.hidden) connect(true) }
 
+  /** Accounts are looked after in the console as well: back from there, it may be another number. */
+  const back = () => void loadKinds()
   async function start() {
     if (started) return
     started = true
+    window.addEventListener('focus', back)
+    document.addEventListener('visibilitychange', looked)
     // The list first: the connection goes on from where it ends, and the journal is read after that. Nothing falls between.
     const [list, kinds] = await Promise.all([loadSessions(), loadKinds()])
     if (!started || line) return
     connect()
-    const entries = await (journal.value?.load() ?? true)
+    void lookAgain()
+    const entries = await (journal.value ? read(journal.value) : true)
     if (lost || !list || !entries || !kinds) poll()
   }
   function stop() {
     started = false
+    window.removeEventListener('focus', back)
+    document.removeEventListener('visibilitychange', looked)
+    closeBefore()
     line?.close()
     line = null
     if (polling) clearTimeout(polling)
     polling = null
+    if (looking) clearTimeout(looking)
+    looking = null
     if (patience) clearTimeout(patience)
     patience = null
     journal.value?.close()
     journal.value = null
     for (const id of [...held]) release(id)
   }
+  /** How often what is shown was begun again, its own program having written it anew. */
+  const again = ref(0)
+  function begun(session: string): Journal {
+    return openJournal(session, reconcile, () => {
+      if (journal.value?.session !== session) return
+      journal.value = begun(session)
+      again.value += 1
+      void readOn(session)
+    })
+  }
+  /** Have what is shown as it is by now: what was given back before that stands there no more. */
+  async function read(at: Journal): Promise<boolean> {
+    const back = [...takings.values()].filter((each) => each.session === at.session && each.state === 'back')
+    const done = await at.load()
+    // (One that was closed meanwhile has read nothing.)
+    if (done && journal.value === at) for (const each of back) if (takings.get(each.id) === each) takings.delete(each.id)
+    return done
+  }
+  /** There is more to read of a session, if it is the one that is shown. */
+  async function readOn(session: string) {
+    const at = journal.value
+    if (at?.session === session && !(await read(at)) && journal.value === at) poll()
+  }
   /** Show one session (null: none), and listen to what happens in it. */
   function show(session: string | null) {
     if ((journal.value?.session ?? null) === session) return
     journal.value?.close()
     aside.value = null
-    journal.value = session ? openJournal(session, reconcile) : null
+    journal.value = session ? begun(session) : null
     // Before there is a connection, `start` does it.
     if (!line) return
     connect()
     const mine = journal.value
-    void mine?.load().then((read) => { if (!read && journal.value === mine) poll() })
+    if (mine) void read(mine).then((done) => { if (!done && journal.value === mine) poll() })
   }
 
   // -- what the user does -----------------------------------------------------------------------
@@ -250,16 +379,20 @@ export const useAgencyStore = defineStore('agency', () => {
   /** What the user said is written down now, however that came to be known: the copy shown meanwhile goes. */
   function reconcile() {
     const at = journal.value
-    const open = sent.value.filter((each) => each.session === at?.session && each.state !== 'failed')
+    const open = sent.value.filter((each) => each.session === at?.session && isOpen(each))
     if (!at || !open.length) return
     const said = at.said()
     const known = new Set<number>()
     for (const mine of open) {
-      const found = said.find((brief) => brief.cursor > mine.after && brief.text.trim() === mine.text.trim())
+      const same = (each: { text: string }) => each.text.trim() === mine.text.trim()
+      // Said again in the same words since, what turns up is that: this went nowhere, or its own reply still tells what it became.
+      if ((mine.state === 'back' || mine.state === 'failed') && open.some((other) => other.id > mine.id && same(other))) continue
+      const found = said.find((brief) => same(brief) && (mine.commission ? brief.commission === mine.commission : brief.cursor > mine.after))
       if (found) {
         known.add(mine.id)
+        if (mine.state === 'back' && found.commission) void callOff(mine.session, found.commission)
         // Said twice in the same words: each has an entry of its own.
-        for (const other of open) if (other.id > mine.id && other.text.trim() === mine.text.trim()) other.after = Math.max(other.after, found.cursor)
+        for (const other of open) if (other !== mine && same(other)) other.after = Math.max(other.after, found.cursor)
         // Taken by the host, and more than a page has happened since: it stands further up.
       } else if (mine.state === 'there' && at.since() > mine.after) known.add(mine.id)
     }
@@ -286,13 +419,22 @@ export const useAgencyStore = defineStore('agency', () => {
       }
       return
     }
+    // Of what was taken back and never heard of again, in the same words: taken for this, this would be stopped. In other words
+    // it is still to be stopped, should it turn up.
+    sent.value = sent.value.filter((each) => each.state !== 'back' || each.session !== session || !each.failure || each.text.trim() !== text.trim())
     // The journal may not be read yet: then the list knows how far the session has come.
-    const mine: Sent = { id: ++count, session, text, how, state: 'going', after: Math.max(journal.value?.last.value ?? 0, row?.cursor ?? 0) }
+    const mine: Sent = { id: ++count, session, text, how, state: 'going', at: Date.now() / 1000, after: Math.max(journal.value?.last.value ?? 0, row?.cursor ?? 0) }
     sent.value.push(mine)
     const now = () => sent.value.find((each) => each.id === mine.id)
     try {
-      if (how === 'start') await startCommission(session, text)
-      else if (!commission) throw new Error('nothing in hand')
+      if (how === 'start') {
+        const { commission_id: made, run } = await startCommission(session, text)
+        const shown = now()
+        if (shown?.state === 'back') {
+          forget(mine.id)
+          void callOff(session, made, run)
+        } else if (shown) Object.assign(shown, { commission: made, run })
+      } else if (!commission) throw new Error('nothing in hand')
       else if (how === 'redirect') await redirectCommission(commission, text)
       // From the input, which gives way to a question: none was seen.
       else await tellCommission(commission, text, { question_id: null })
@@ -302,17 +444,174 @@ export const useAgencyStore = defineStore('agency', () => {
       if (!live.value) void catchUp()
     } catch (reason) {
       const shown = now()
-      if (shown) Object.assign(shown, { state: 'failed', failure: reason })
-      // Written down already, it was let go of here. The host says itself that it went nowhere all the same.
-      else if (consoleErrorCode(reason) === 'not_taken') sent.value.push({ ...mine, state: 'failed', failure: reason })
+      if (shown?.state === 'back') {
+        if (refused(reason)) forget(mine.id)
+        else shown.failure = reason
+      } else if (shown) Object.assign(shown, { state: 'failed', failure: reason })
+      // Written down already, it was let go of here. The host says itself that it went nowhere all the same, and why.
+      else if (mine.state !== 'back' && refused(reason)) sent.value.push({ ...mine, state: 'failed', failure: reason })
     }
   }
-  /** Back into the input, where the user sees to whom it goes now: something else may be in hand than when it was said. */
+  /**
+   * Back into the input, where the user sees to whom it goes now: something else may be in hand than when it was said. Nobody is
+   * to go on with it: what the host made of it is stopped, as soon as it is known that it made anything of it.
+   */
   function takeBack(id: number) {
     const mine = sent.value.find((each) => each.id === id)
     if (!mine) return
-    forget(id)
-    drafts[mine.session] = [drafts[mine.session], mine.text].filter(Boolean).join('\n')
+    draft(mine.session, mine.text)
+    const { commission, run } = mine
+    if (mine.how === 'start' && isOpen(mine) && !commission) mine.state = 'back'
+    else forget(id)
+    if (commission) void callOff(mine.session, commission, run)
+  }
+  const draft = (session: string, text: string) => { drafts[session] = [drafts[session], text].filter(Boolean).join('\n') }
+  /**
+   * The same of what waits for its turn. All that was said to the commission where it is what that was given: it is stopped then,
+   * and nobody hears the rest either. Fails where that is not so, or nobody can say yet: then it stays where it is, and where nobody
+   * can say, that is found out as soon as somebody can (`unsureOf`: why nobody could).
+   * Once at a time in a session, whichever page of it began it, and until what is shown is of after that: what stands there still
+   * could be taken back twice, and would be in the input twice.
+   */
+  async function takeBackWaiting(session: string, entry: BriefEntry) {
+    const { commission } = entry
+    if (!commission || taking.value.has(session)) return
+    const words = entry.given ? journal.value?.said().filter((each) => each.commission === commission && each.turn === null) ?? [entry] : [entry]
+    const before = words.some((each) => takings.has(each.id))
+    const marks = words.map(({ id, given, text }) => shallowReactive<Taking>({ id, session, commission, given: given === true, text, state: 'asked', failure: undefined }))
+    for (const each of marks) {
+      // (In the order they were said, also where one was wanted back before.)
+      takings.delete(each.id)
+      takings.set(each.id, each)
+    }
+    const held = rows.get(session)?.commission
+    let failure: unknown = null
+    /** Whether nobody goes on with it, by the answer. Null: that does not say. */
+    let told: boolean | null
+    /** The host answered that it is heard, or will be: of one that is at work, nothing more is to come of it. */
+    let sure = false
+    try {
+      const { stopped } = await takeBackCommission(commission, entry.given ? { run: held?.id === commission ? held.run : null } : { entry: entry.id })
+      // Over before that came, it was done: there is nothing to say again.
+      told = stopped !== false
+    } catch (reason) {
+      failure = reason
+      const code = consoleErrorCode(reason)
+      // Down as stopped, though something of it is still to be closed: nobody goes on with it. Where not even that was written, it goes on.
+      if (code === 'stop_unclosed') told = standsAs(reason) === 'cancelled'
+      // That there is nothing to take back is said as well where that was done before, and the answer to that was lost.
+      else told = !refused(reason) || code === 'begun' || code === 'kept' || code === 'no_commission' ? null : false
+      sure = !before && (code === 'begun' || code === 'kept')
+    }
+    // Nor does it say what became of it where it was wanted back before, and nobody could say.
+    if (told === false && before) told = null
+    if (told) giveBack(marks)
+    else if (told === false) for (const each of marks) takings.delete(each.id)
+    const back = told ?? await lookUp(marks, failure, sure)
+    if (!back) {
+      void readOn(session)
+      // What was told of it on the way of that answer went by unheard.
+      lookSoon()
+    }
+    if (failure && !(told === null && back)) throw failure
+  }
+  function giveBack(marks: readonly Taking[]) {
+    for (const each of marks) {
+      draft(each.session, each.text)
+      // Shown anew, a session is read anew.
+      if (journal.value?.session === each.session) takings.set(each.id, shallowReactive<Taking>({ ...each, state: 'back', failure: null }))
+      else takings.delete(each.id)
+    }
+    for (const session of new Set(marks.map((each) => each.session))) void readOn(session)
+  }
+  /**
+   * What became of what is wanted back of one commission, as the host has it on record; and what follows from that. Whether nobody goes on with any of it.
+   * While it waits, a request the answer to which was lost may still be on its way: what it comes to is looked up again then.
+   */
+  async function lookUp(marks: readonly Taking[], failure?: unknown, sure = false): Promise<boolean> {
+    let found: Awaited<ReturnType<typeof onRecord>> | null = null
+    try {
+      found = await onRecord(marks)
+    } catch (reason) {
+      failure ??= reason
+    }
+    // Wanted back once more meanwhile, it is for that one to say.
+    const mine = marks.filter((each) => takings.get(each.id) === each)
+    const gone = mine.filter((each) => found?.gone.has(each.id))
+    giveBack(gone)
+    for (const each of mine) {
+      if (gone.includes(each)) continue
+      if (found && !found.waits && (sure || !found.unheard.has(each.id))) takings.delete(each.id)
+      else {
+        each.state = 'unsure'
+        if (each.failure === undefined) each.failure = failure ?? null
+      }
+    }
+    if (!found) lookSoon()
+    return gone.length === mine.length
+  }
+  /**
+   * Which of these nobody goes on with, whether their commission waits for its turn still, and which its familiar does not have yet. What is shown does not tell: a
+   * commission goes from one session to another, and no two things are read at the same moment. Fails where that cannot be told.
+   */
+  async function onRecord(marks: readonly Taking[]): Promise<{ gone: ReadonlySet<string>; waits: boolean; unheard: ReadonlySet<string> }> {
+    const all = new Set(marks.map((each) => each.id))
+    const commission = marks[0]!.commission
+    try {
+      const { status, session_id: at, unheard: said } = await getCommissionDetail(commission)
+      // What it was given is taken back by stopping it, and of one that is stopped nobody hears a word.
+      if (status === 'cancelled') return { gone: all, waits: false, unheard: new Set() }
+      const gone = new Set<string>()
+      for (const { id, given } of marks) {
+        if (given) continue
+        const seq = Number(id.slice(id.lastIndexOf(':') + 1))
+        // The row of a word that was taken back is not among them any more.
+        const { items } = await getCommissionEvents(commission, { after: seq - 1, limit: 1 })
+        if (items[0]?.seq !== seq) gone.add(id)
+      }
+      // (Nor has it begun while the user is asked who is to do it: it is in no session then. At work, it asks from one.)
+      return { gone, waits: status === 'queued' || (status === 'waiting_user' && !at), unheard: new Set((said ?? []).map((seq) => `${commission}:${seq}`)) }
+    } catch (failure) {
+      if (consoleErrorCode(failure) === 'no_commission') return { gone: all, waits: false, unheard: new Set() }
+      throw failure
+    }
+  }
+  const unsure = () => [...takings.values()].filter((each) => each.state === 'unsure')
+  /** Of all of which nobody could say. */
+  async function lookAgain() {
+    if (looking) clearTimeout(looking)
+    looking = null
+    const open = unsure()
+    await Promise.all([...new Set(open.map((each) => each.commission))].map((commission) => lookUp(open.filter((each) => each.commission === commission))))
+  }
+  let looking: ReturnType<typeof setTimeout> | null = null
+  function lookSoon() {
+    if (started && unsure().length) looking ??= setTimeout(() => {
+      looking = null
+      if (document.hidden) lookSoon()
+      else void lookAgain()
+    }, POLL_MS)
+  }
+  /** Why nobody could say yet what became of something that is wanted back there. */
+  const unsureOf = (session: string) => unsure().find((each) => each.session === session && each.failure)?.failure ?? null
+  /** The user goes on with something else: that is not said any more. It is looked up all the same. */
+  function hush(session: string) {
+    for (const each of unsure()) if (each.session === session) each.failure = null
+  }
+  /** `run`: the one that began with what is taken back, where its reply told. Gone on with elsewhere since, it is another one. */
+  async function callOff(session: string, commission: string, run?: number | null) {
+    const held = () => rows.get(session)?.commission
+    let of = run ?? null
+    try {
+      // Else the list says which run of it that is, and may not have it yet.
+      if (of === null && held()?.id !== commission) await loadSessions()
+      if (of === null && held()?.id === commission) of = held()?.run ?? null
+      await takeBackCommission(commission, { run: of })
+      if (!live.value) void catchUp()
+    } catch (failure) {
+      // Over, and taken up again since: that was somebody else.
+      if (consoleErrorCode(failure) !== 'not_taken') unstopped.value = { commission, run: of, failure }
+    }
   }
   const forget = (id: number) => { sent.value = sent.value.filter((each) => each.id !== id) }
 
@@ -332,7 +631,7 @@ export const useAgencyStore = defineStore('agency', () => {
   }
 
   return {
-    rows, sessions, archived, rowOf, loadArchived, loaded, failure, shelfFailure, live, journal, held, drafts, sent, aside, settled, abilitiesOf,
-    start, stop, show, loadSessions, say, takeBack, forget, seen,
+    rows, sessions, archived, rowOf, loadArchived, loaded, failure, shelfFailure, live, journal, held, drafts, sent, aside, unstopped, taking, unsureOf, hush, settled, abilitiesOf, several, handing, handingOver,
+    again, readOn, start, stop, show, loadSessions, loadKinds, say, takeBack, takeBackWaiting, forget, seen,
   }
 })
